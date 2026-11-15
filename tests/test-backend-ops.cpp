@@ -7203,9 +7203,14 @@ struct test_exl3_mul_mat_id : public test_case {
     const int64_t ne11;       // 1: x broadcast over the slots, n_used: one x per slot
     const int64_t n_tokens;
     const bool    swiglu;     // x = swiglu(gate, up), as the MoE down projection reads it (fused on HIP's GEMM path)
+    const double  max_nmse;   // 0: the default limit
 
     std::string vars() override {
         return VARS_TO_STR9(k, n, n_exp, tile_words, codebook, n_used, ne11, n_tokens, swiglu);
+    }
+
+    double max_nmse_err() override {
+        return max_nmse > 0.0 ? max_nmse : test_case::max_nmse_err();
     }
 
     bool run_whole_graph() override { return swiglu; }
@@ -7216,9 +7221,9 @@ struct test_exl3_mul_mat_id : public test_case {
     }
 
     test_exl3_mul_mat_id(int64_t k = 256, int64_t n = 384, int64_t n_exp = 8, int64_t tile_words = 32, int codebook = 2,
-            int64_t n_used = 2, int64_t ne11 = 1, int64_t n_tokens = 13, bool swiglu = false)
+            int64_t n_used = 2, int64_t ne11 = 1, int64_t n_tokens = 13, bool swiglu = false, double max_nmse = 0.0)
         : k(k), n(n), n_exp(n_exp), tile_words(tile_words), codebook(codebook), n_used(n_used), ne11(ne11), n_tokens(n_tokens),
-          swiglu(swiglu) {}
+          swiglu(swiglu), max_nmse(max_nmse) {}
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
         ggml_tensor * trellis = ggml_new_tensor_4d(ctx, GGML_TYPE_I16, tile_words, n/16, k/16, n_exp);
@@ -16757,6 +16762,10 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     for (int64_t n_tokens : {32, 64, 128, 129}) {
         test_cases.emplace_back(new test_exl3_mul_mat_id(2048, 768, 128, 64, 1, 8, 8, n_tokens));
     }
+    // GEMM products per expert, not per batch: at 512 tokens every expert here has about 32 rows, so hi + lo (NMSE ~1e-13,
+    // one product would be ~4e-8); one expert with 600 rows takes one product
+    test_cases.emplace_back(new test_exl3_mul_mat_id(2048, 768, 128, 64, 1, 8, 8, 512, false, 1e-10));
+    test_cases.emplace_back(new test_exl3_mul_mat_id(384, 256, 1, 64, 1, 1, 1, 600));
 
     // glu ops
     for (ggml_type type : {GGML_TYPE_F16, GGML_TYPE_F32, GGML_TYPE_BF16}) {

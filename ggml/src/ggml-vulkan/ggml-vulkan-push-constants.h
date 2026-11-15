@@ -870,7 +870,8 @@ struct vk_op_exl3_mmv_push_constants {
 // exl3_route.comp
 struct vk_op_exl3_route_push_constants {
     uint32_t n_used, n_tokens, ids_s1, n_exp;
-    uint32_t gsize, g_max, n_counters;
+    uint32_t gsize, g_max, n_counters, one_rows;
+    uint32_t g_max1;
 };
 
 // gdn_chunk_prep.comp / gdn_chunk_scan.comp: the sequential kernel's constants plus the chunk count
