@@ -9,7 +9,7 @@
 // EXL3 input rotation, see ggml/exl3/README.md: xh[r] = H(x[r]*suh) per 128 block, f32, bit for bit the rotation of ggml-cpu/exl3-ops.cpp.
 // One wave32 per (row, 128 block).
 // Also zeroes the dot kernel's arrival counters.
-// ID: row r is (slot, token) pair ord[r] (exl3_route.comp) with the suh of its expert (EXL3_MUL_MAT_ID).
+// ID: row r is (slot, token) pair ord[r] (exl3_route.comp), or pair r for one token, with the suh of its expert (EXL3_MUL_MAT_ID).
 
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 
@@ -26,6 +26,7 @@ layout(push_constant) uniform parameter {
     uint n_used;      // ID: slots per token
     uint ids_s1;      // ID: ids row stride in int32
     uint n_exp;       // ID: experts (ids are clamped to [0, n_exp))
+    uint direct;      // ID: 1 = one token, row r is pair r (no routing)
 } p;
 
 layout(binding = 0) readonly buffer X  { float     data_x[];  };
@@ -59,7 +60,7 @@ void main() {
     uint sb = seg*128;
 #ifdef ID
     // row r is pair ord[r] = slot + n_used*token; x row (slot % ne1, token)
-    const uint pr   = data_ord[r];
+    const uint pr   = p.direct != 0 ? r : data_ord[r];
     const uint slot = pr % p.n_used;
     const uint tok  = pr / p.n_used;
     const int  e    = clamp(data_ids[tok*p.ids_s1 + slot], 0, int(p.n_exp) - 1);

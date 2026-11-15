@@ -25,6 +25,8 @@ layout(push_constant) uniform parameter {
     uint n;
     uint rows;
     uint tq_stride;   // ID: uint32 words of one expert's trellis
+    uint n_exp;       // ID: experts (ids are clamped to [0, n_exp))
+    uint direct;      // ID: 1 = one token, group g is pair g (one row, its expert from ids), no routing
 } p;
 
 layout(binding = 0) readonly buffer TR { uint data_t[]; };
@@ -36,6 +38,7 @@ layout(binding = 4) coherent buffer CN { uint data_c[]; };
 // ID: group g = (expert, first row, rows) of exl3_route.comp; row r of the scratch is pair ord[r] = its dst row
 layout(binding = 5) readonly buffer GRP { uint data_grp[]; };
 layout(binding = 6) readonly buffer ORD { uint data_ord[]; };
+layout(binding = 7) readonly buffer IDS { int  data_ids[]; };
 #endif
 
 #define EXL3_FWHT
@@ -43,7 +46,7 @@ layout(binding = 6) readonly buffer ORD { uint data_ord[]; };
 
 uint dst_row(const uint r) {
 #ifdef ID
-    return data_ord[r];
+    return p.direct != 0 ? r : data_ord[r];
 #else
     return r;
 #endif
@@ -60,9 +63,14 @@ void main() {
     const uint tile_n0 = gl_WorkGroupID.x*T;
     const uint group   = gl_WorkGroupID.y;
 #ifdef ID
-    const uint e          = data_grp[3*group];
-    const uint row0       = data_grp[3*group + 1];
-    const uint rows_valid = data_grp[3*group + 2];
+    uint e          = data_grp[3*group];
+    uint row0       = data_grp[3*group + 1];
+    uint rows_valid = data_grp[3*group + 2];
+    if (p.direct != 0) {
+        e          = uint(clamp(data_ids[group], 0, int(p.n_exp) - 1));
+        row0       = group;
+        rows_valid = 1;
+    }
     if (rows_valid == 0) {
         return;
     }

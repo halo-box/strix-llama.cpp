@@ -5400,7 +5400,7 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
                         exl3_mul_mat_vec_f32_data, "main", 5, sizeof(vk_op_exl3_mmv_push_constants), {1, 1, 1},
                         {256, ka, half, cb, exl3_m[mi]}, 1, true, true, 32);
                     ggml_vk_create_pipeline2(device, device->pipeline_exl3_mmv_id[ri][cb][mi], name + "_id", exl3_mul_mat_vec_id_f32_len,
-                        exl3_mul_mat_vec_id_f32_data, "main", 7, sizeof(vk_op_exl3_mmv_push_constants), {1, 1, 1},
+                        exl3_mul_mat_vec_id_f32_data, "main", 8, sizeof(vk_op_exl3_mmv_push_constants), {1, 1, 1},
                         {256, ka, half, cb, exl3_m[mi]}, 1, true, true, 32);
                 }
 #if defined(GGML_VULKAN_COOPMAT_GLSLC_SUPPORT)
@@ -14769,7 +14769,6 @@ static bool ggml_vk_gdn_chunk_ok(const ggml_backend_vk_context * ctx, const ggml
            v->ne[2] >= chunk_min && q->nb[0] == sizeof(float) && k->nb[0] == sizeof(float) && v->nb[0] == sizeof(float) &&
            k->nb[1] == q->nb[1] && k->nb[2] == q->nb[2] && k->nb[3] == q->nb[3] && v->ne[1] % q->ne[1] == 0;
 }
-
 
 void ggml_vk_gated_delta_net(ggml_backend_vk_context * ctx, vk_context& subctx, ggml_tensor * dst) {
     // q/k l2 norms folded into the chunk prep (ggml_vk_gdn_qk_norm_prepass): read the raw views

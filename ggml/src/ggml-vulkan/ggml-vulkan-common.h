@@ -350,7 +350,6 @@ inline void ggml_vk_dispatch_pipeline(ggml_backend_vk_context* ctx, vk_context& 
     }
 }
 
-
 #if defined(GGML_USE_EXL3)
 // EXL3 ops (ggml-vulkan-exl3.cpp)
 #define EXL3_MM_ROWS      128u          // GEMM workgroup: 8 wave32 of 16 rows x 128 columns (4 or 16 waves: slower on gfx1151)

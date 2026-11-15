@@ -5,14 +5,16 @@
 
 // EXL3 linear, see ggml/exl3/README.md: y = H(H(x*suh) W_hat) * svh/128
 
-// The kernels are written for wave32 with f16 arithmetic and use non-private "last workgroup finishes the segment"
-// arrival counters on coherent buffers without the Vulkan memory model. They were validated on RADV RDNA3 (gfx1151,
-// Mesa 26.0.8 and 26.2.4) only; widen this check once another driver/architecture passes test-backend-ops -o EXL3.
+// The kernels are written for wave32 with f16 arithmetic.
+// They use non-private "last workgroup finishes the segment" arrival counters on coherent buffers without the Vulkan memory model.
+// They were validated on RADV RDNA3 (gfx1151, Mesa 26.0.8 and 26.2.4) only; widen this check once another driver or architecture passes test-backend-ops -o EXL3.
+// ids are bound at their own offset (no misalignment allowance), so the device must accept any 4-byte aligned storage buffer offset (RADV: 4).
 bool ggml_vk_exl3_device_ok(const vk_device & device) {
     return device->driver_id == vk::DriverId::eMesaRadv && device->architecture == vk_device_architecture::AMD_RDNA3 &&
            device->fp16 && device->subgroup_shuffle && device->subgroup_arithmetic && device->subgroup_size_control &&
            device->subgroup_require_full_support && device->subgroup_min_size <= 32 && 32 <= device->subgroup_max_size &&
-           device->properties.limits.maxComputeSharedMemorySize >= EXL3_ROUTE_SHMEM;
+           device->properties.limits.maxComputeSharedMemorySize >= EXL3_ROUTE_SHMEM &&
+           device->properties.limits.minStorageBufferOffsetAlignment <= sizeof(int32_t);
 }
 
 // the GEMM path: KHR coopmat 16x16x16 f16 x f16 -> f32 at wave32 (coopmat2 devices take it too)
@@ -57,8 +59,14 @@ bool ggml_vk_exl3_supports_op(const vk_device & device, const ggml_tensor * op) 
            ggml_nelements(trellis) < INT32_MAX;
 }
 
-// rows up to this take the dot kernel, more the GEMM
+// EXL3_MUL_MAT: rows up to this take the dot kernel, more the GEMM.
+// gfx1151, 4096 x 12288 and 12288 x 4096 at K = 4 (test-backend-ops perf): 8 rows dot 226 / 234 us, GEMM 334 / 422 us; 16 rows dot 411 / 462 us, GEMM 340 / 424 us.
 #define EXL3_DOT_MAX_ROWS 8u
+
+// EXL3_MUL_MAT_ID: the GEMM from more than this many rows per expert on average, else the dot kernel.
+// LFM2.5-8B-A1B (32 experts, 4 used), gfx1151, llama-bench pp33 / pp48 / pp64 (4.1 / 6 / 8 rows per expert): 828 / 1085 / 1367 t/s with the GEMM from 4 rows, 820 / 991 / 1142 from 8; from 12 rows, pp80 / pp96 lose 22 / 27%.
+#define EXL3_MMID_GEMM_ROWS 4u
+
 
 // GEMM products: one (xh rounded to f16 once) from 512 rows, hi + lo below, as the HIP path (exl3_gemm_products)
 static uint32_t ggml_vk_exl3_gemm_products(uint32_t rows) {
@@ -107,11 +115,13 @@ static void ggml_vk_exl3_mul_mm(ggml_backend_vk_context * ctx, vk_context & subc
         (uint32_t) ((x_buf.size - ggml_nbytes(x))/sizeof(float)),
         0, products == 2 ? 1u : 0u, 1, 0, 0,
     };
+    // one workgroup per row (RADV: up to 2^32 - 1 in X)
+    GGML_ASSERT(rows_pad <= ctx->device->properties.limits.maxComputeWorkGroupCount[0]);
     ggml_vk_dispatch_pipeline(ctx, subctx, rot,
         { x_buf, ggml_vk_tensor_subbuffer(ctx, suh), hi_buf, lo_buf, inv_buf }, rpc, { rows_pad, 1, 1 });
     ggml_vk_sync_buffers(ctx, subctx);
 
-    const vk_op_exl3_mmv_push_constants mpc = { k, n, rows, 0 };
+    const vk_op_exl3_mmv_push_constants mpc = { k, n, rows, 0, 0, 0 };
     ggml_vk_dispatch_pipeline(ctx, subctx, mm,
         { ggml_vk_tensor_subbuffer(ctx, trellis), hi_buf, lo_buf, inv_buf, ggml_vk_tensor_subbuffer(ctx, svh),
           ggml_vk_tensor_subbuffer(ctx, dst) },
@@ -158,12 +168,13 @@ void ggml_vk_exl3_mul_mat_id(ggml_backend_vk_context * ctx, vk_context & subctx,
         return;
     }
 
-    // The GEMM (groups of up to 128 rows of one expert) from more than 8 rows per expert on average.
-    // Else the dot kernel, with groups as wide as the average rows per used expert (1, 2, 4 or 8).
-    const bool     gemm    = n_pairs > EXL3_DOT_MAX_ROWS*n_exp && ctx->device->pipeline_exl3_mm_id[ri][cb][0];
-    const uint32_t per_exp = CEIL_DIV(n_pairs, std::min(n_exp, n_pairs));
-    const uint32_t mi      = per_exp <= 1 ? 0 : per_exp <= 2 ? 1 : per_exp <= 4 ? 2 : 3;
-    const uint32_t gsize   = gemm ? EXL3_MM_ROWS : 1u << mi;
+    // The GEMM in groups of up to 128 rows of one expert, or the dot kernel in groups of up to M rows of one expert.
+    // An expert gets at most one row per token, so M comes from the token count, as on HIP (LFM2.5-8B-A1B, gfx1151, llama-bench pp4 / pp8 / pp16: 335 / 426 / 586 t/s, against 306 / 379 / 548 with M from the average rows over all experts).
+    // One token: every pair is a group of one row and the kernels read its expert from ids, without the routing dispatch (LFM2.5-8B-A1B tg128 144.0 against 139.6 t/s).
+    const bool     gemm   = n_pairs > EXL3_MMID_GEMM_ROWS*n_exp && ctx->device->pipeline_exl3_mm_id[ri][cb][0];
+    const uint32_t mi     = n_tokens <= 1 ? 0 : n_tokens <= 2 ? 1 : n_tokens <= 4 ? 2 : 3;
+    const bool     direct = !gemm && n_tokens == 1;
+    const uint32_t gsize  = gemm ? EXL3_MM_ROWS : 1u << mi;
 
     // GEMM products per expert, as exl3_mmid_route in ggml-cuda/exl3.cu: one product for an expert with at least 512 rows (group table 1), hi + lo for the others (table 0).
     // An expert gets at most one row per token, so table 1 needs 512 tokens or more.
@@ -198,7 +209,9 @@ void ggml_vk_exl3_mul_mat_id(ggml_backend_vk_context * ctx, vk_context & subctx,
     vk_pipeline mm    = gemm ? ctx->device->pipeline_exl3_mm_id[ri][cb][1] : ctx->device->pipeline_exl3_mmv_id[ri][cb][mi];
     vk_pipeline mm1   = g_max1 > 0 ? ctx->device->pipeline_exl3_mm_id[ri][cb][0] : nullptr;
     GGML_ASSERT(route && rot && mm && (g_max1 == 0 || mm1));
-    ggml_pipeline_request_descriptor_sets(ctx, route, 1);
+    if (!direct) {
+        ggml_pipeline_request_descriptor_sets(ctx, route, 1);
+    }
     ggml_pipeline_request_descriptor_sets(ctx, rot, 1);
     ggml_pipeline_request_descriptor_sets(ctx, mm, 1);
     if (mm1) {
@@ -214,11 +227,13 @@ void ggml_vk_exl3_mul_mat_id(ggml_backend_vk_context * ctx, vk_context & subctx,
     const uint32_t x_off  = (uint32_t) ((x_buf.size - ggml_nbytes(x))/sizeof(float));
     const uint32_t ids_s1 = (uint32_t) (ids->nb[1]/sizeof(int32_t));
 
-    const vk_op_exl3_route_push_constants rpc = { n_used, n_tokens, ids_s1, n_exp, gsize, g_max, n_counters, one_rows, g_max1 };
-    ggml_vk_dispatch_pipeline(ctx, subctx, route, { ids_buf, ord_buf, grp_buf, cn_buf }, rpc, { 1, 1, 1 });
-    ggml_vk_sync_buffers(ctx, subctx);
+    if (!direct) {
+        const vk_op_exl3_route_push_constants rpc = { n_used, n_tokens, ids_s1, n_exp, gsize, g_max, n_counters, one_rows, g_max1 };
+        ggml_vk_dispatch_pipeline(ctx, subctx, route, { ids_buf, ord_buf, grp_buf, cn_buf }, rpc, { 1, 1, 1 });
+        ggml_vk_sync_buffers(ctx, subctx);
+    }
 
-    const vk_op_exl3_mmv_push_constants mpc = { k, n, n_pairs, tq_words };
+    const vk_op_exl3_mmv_push_constants mpc = { k, n, n_pairs, tq_words, n_exp, direct ? 1u : 0u };
     if (gemm) {
         vk_subbuffer inv_buf = { sb, head, inv_size };
         vk_subbuffer hi_buf  = { sb, head + inv_size, h_size };
@@ -228,6 +243,7 @@ void ggml_vk_exl3_mul_mat_id(ggml_backend_vk_context * ctx, vk_context & subctx,
             (uint32_t) (x->nb[1]/sizeof(float)), (uint32_t) (x->nb[2]/sizeof(float)), 0, x_off,
             0, 1, n_used, ids_s1, n_exp,
         };
+        GGML_ASSERT(rows_pad <= ctx->device->properties.limits.maxComputeWorkGroupCount[0]);
         ggml_vk_dispatch_pipeline(ctx, subctx, rot,
             { x_buf, ggml_vk_tensor_subbuffer(ctx, suh), hi_buf, lo_buf, inv_buf, ids_buf, ord_buf }, spc, { rows_pad, 1, 1 });
         ggml_vk_sync_buffers(ctx, subctx);
@@ -248,7 +264,7 @@ void ggml_vk_exl3_mul_mat_id(ggml_backend_vk_context * ctx, vk_context & subctx,
         const vk_op_exl3_rotate_push_constants xpc = {
             k, n_pairs, (uint32_t) x->ne[1], 1,
             (uint32_t) (x->nb[1]/sizeof(float)), (uint32_t) (x->nb[2]/sizeof(float)), 0, x_off,
-            0, n_used, ids_s1, n_exp,
+            direct ? n_counters : 0, n_used, ids_s1, n_exp, direct ? 1u : 0u,
         };
         ggml_vk_dispatch_pipeline(ctx, subctx, rot,
             { x_buf, ggml_vk_tensor_subbuffer(ctx, suh), xh_buf, cn_buf, ids_buf, ord_buf }, xpc,
@@ -256,8 +272,8 @@ void ggml_vk_exl3_mul_mat_id(ggml_backend_vk_context * ctx, vk_context & subctx,
         ggml_vk_sync_buffers(ctx, subctx);
         ggml_vk_dispatch_pipeline(ctx, subctx, mm,
             { ggml_vk_tensor_subbuffer(ctx, trellis), xh_buf, ggml_vk_tensor_subbuffer(ctx, svh),
-              ggml_vk_tensor_subbuffer(ctx, dst), cn_buf, vk_subbuffer{ sb, ord_size, grp0_size }, ord_buf },
-            mpc, { n/32, g_max0, 1 });
+              ggml_vk_tensor_subbuffer(ctx, dst), cn_buf, vk_subbuffer{ sb, ord_size, grp0_size }, ord_buf, ids_buf },
+            mpc, { n/32, direct ? n_pairs : g_max0, 1 });
     }
     ctx->prealloc_split_k_need_sync = true;
 }
@@ -311,14 +327,14 @@ void ggml_vk_exl3_mul_mat(ggml_backend_vk_context * ctx, vk_context & subctx, gg
         k, rows, (uint32_t) x->ne[1], (uint32_t) x->ne[2],
         (uint32_t) (x->nb[1]/sizeof(float)), (uint32_t) (x->nb[2]/sizeof(float)), (uint32_t) (x->nb[3]/sizeof(float)),
         (uint32_t) ((x_buf.size - ggml_nbytes(x))/sizeof(float)),
-        n_counters, 1, 0, 0,
+        n_counters, 1, 0, 0, 0,
     };
     const uint32_t rot_wgs = std::max(1u, CEIL_DIV(rows*(k/128), 8u));
     ggml_vk_dispatch_pipeline(ctx, subctx, rot,
         { x_buf, ggml_vk_tensor_subbuffer(ctx, suh), xh_buf, cn_buf }, rpc, { rot_wgs, 1, 1 });
     ggml_vk_sync_buffers(ctx, subctx);
 
-    const vk_op_exl3_mmv_push_constants mpc = { k, n, rows, 0 };
+    const vk_op_exl3_mmv_push_constants mpc = { k, n, rows, 0, 0, 0 };
     ggml_vk_dispatch_pipeline(ctx, subctx, mmv,
         { ggml_vk_tensor_subbuffer(ctx, trellis), xh_buf, ggml_vk_tensor_subbuffer(ctx, svh), ggml_vk_tensor_subbuffer(ctx, dst), cn_buf },
         mpc, { n/32, n_groups, 1 });

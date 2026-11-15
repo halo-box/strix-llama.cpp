@@ -16677,7 +16677,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_exl3_mul_mat(4096, 12288, 64, 1, {33, 1}));
     test_cases.emplace_back(new test_exl3_mul_mat(12288, 4096, 64, 1, {33, 1}));
     test_cases.emplace_back(new test_exl3_mul_mat(384, 256, 64, 1, {513, 1}));
-    // every rate x codebook at 1 and 9 rows; every row-count edge of the dot kernel (1, 2, 4, 8 per pass, groups of 8)
+    // every rate x codebook at 1, 9 and 40 rows; every row-count edge of the dot kernel (1, 2, 4, 8 per pass, groups of 8)
     // and of a prefill path at K = 4; shapes with one k-tile per wave or fewer, many k-tiles, odd segment counts
     for (int64_t tw : {16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128}) {
         for (int cb : {0, 1, 2}) {
@@ -16745,7 +16745,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_top_k_mask(type, 512, 8, 16, 32, 7, true, 5, 1, 4, false, true));
     }
 
-    // EXL3 experts: more rates and codebooks on both sides of the dot / GEMM switch (8 rows per expert on average),
+    // EXL3 experts: more rates and codebooks on both sides of the dot / GEMM switch (4 rows per expert on average),
     // 128 experts with 8 used (decode, MTP-sized, prompt), one expert
     for (auto [tile_words, codebook] : std::vector<std::pair<int64_t, int>>{{16, 0}, {24, 2}, {48, 1}, {80, 0}, {112, 1}, {128, 2}}) {
         test_cases.emplace_back(new test_exl3_mul_mat_id(256, 256, 8, tile_words, codebook, 2, 1, 1));
@@ -16757,9 +16757,9 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     }
     test_cases.emplace_back(new test_exl3_mul_mat_id(384, 256, 1, 64, 1, 1, 1, 100));
     test_cases.emplace_back(new test_exl3_mul_mat_id(384, 256, 1, 64, 1, 1, 1, 5));
-    // the dot / GEMM switch at 8 rows per expert (128 x 8 pairs), and 2 and 4 rows per expert on the dot path, at an
+    // the dot / GEMM switch at 4 rows per expert (128 x 4 pairs), 2 rows per expert on the dot path and 8 on the GEMM, at an
     // expert shape of 2048 x 768
-    for (int64_t n_tokens : {32, 64, 128, 129}) {
+    for (int64_t n_tokens : {32, 64, 65, 128, 129}) {
         test_cases.emplace_back(new test_exl3_mul_mat_id(2048, 768, 128, 64, 1, 8, 8, n_tokens));
     }
     // GEMM products per expert, not per batch: at 512 tokens every expert here has about 32 rows, so hi + lo (NMSE ~1e-13,
@@ -21669,6 +21669,15 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
         test_cases.emplace_back(new test_exl3_mul_mat(12288, 4096, 64, 1, {rows, 1}));
         test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q4_K, GGML_TYPE_F32, 12288, rows, 4096, {1, 1}, {1, 1}));
         test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q4_K, GGML_TYPE_F32, 4096, rows, 12288, {1, 1}, {1, 1}));
+    }
+    // EXL3 experts (K = 4, mcg): 128 experts with 8 used (2048 x 768) and LFM2.5-8B-A1B (32 experts, 4 used, gate/up
+    // 2048 x 1792, down 1792 x 2048), decode, MTP-sized and ubatch tokens, on both sides of the dot / GEMM switch
+    for (int64_t n_tokens : { 1, 2, 4, 8, 16, 32, 128, 129, 512 }) {
+        test_cases.emplace_back(new test_exl3_mul_mat_id(2048, 768, 128, 64, 1, 8, 1, n_tokens));
+    }
+    for (int64_t n_tokens : { 1, 2, 4, 8, 16, 32, 64, 65, 96, 512 }) {
+        test_cases.emplace_back(new test_exl3_mul_mat_id(2048, 1792, 32, 64, 1, 4, 1, n_tokens));
+        test_cases.emplace_back(new test_exl3_mul_mat_id(1792, 2048, 32, 64, 1, 4, 4, n_tokens));
     }
 
     return test_cases;

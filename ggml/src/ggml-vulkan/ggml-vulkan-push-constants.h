@@ -852,6 +852,7 @@ struct vk_op_exl3_rotate_push_constants {
     uint32_t k, rows, ne1, ne2;
     uint32_t s1, s2, s3, x_off;
     uint32_t n_counters, n_used, ids_s1, n_exp;
+    uint32_t direct;
 };
 
 // exl3_rotate_split.comp: strides and offsets in floats
@@ -862,9 +863,11 @@ struct vk_op_exl3_rotate_split_push_constants {
     uint32_t n_exp;
 };
 
-// exl3_mul_mat_vec.comp, exl3_mul_mm_cm1.comp; tq_stride: uint32 words of one expert's trellis (ID)
+// exl3_mul_mat_vec.comp, exl3_mul_mm_cm1.comp; ID: tq_stride = uint32 words of one expert's trellis, direct = one token
+// without routing (dot kernel)
 struct vk_op_exl3_mmv_push_constants {
     uint32_t k, n, rows, tq_stride;
+    uint32_t n_exp, direct;
 };
 
 // exl3_route.comp
