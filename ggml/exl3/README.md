@@ -114,7 +114,8 @@ kernel decodes 128-column slabs of `W_hat` into LDS once per block and k step (`
 ~4e-8 against a double sum) or split into hi + lo parts (two products, f32 accumulation per k step, NMSE ~1e-13; blocks
 of 128 rows, or of 64 when the last block of 128 would be at most half full).
 EXL3 chooses one f16 product at >= 512 contiguous rows and hi + lo otherwise, independently of the MMB dispatcher.
-RDNA4 keeps the groups of 8 for every row count. Other backends (CUDA, Vulkan, ...) do not support the op.
+RDNA4 keeps the groups of 8 for every row count. The Vulkan backend is described below; other backends (CUDA, ...) do not
+support the op.
 
 `ggml_exl3_mul_mat_id(ctx, trellis, x, ids, suh, svh, codebook)` (`GGML_OP_EXL3_MUL_MAT_ID`) is the EXL3
 counterpart of `ggml_mul_mat_id` for a stack of experts: x F32 `[k, ne11, n_tokens]` (ne11 = 1 broadcasts x over the
@@ -139,6 +140,20 @@ the four test corpora equal those of the unfused graph bit for bit). Measured on
 llama-bench pp2048, ubatch 512, two traces per arm): SwiGLU plus MoE input rotations 8.28 / 8.22 ms per ubatch unfused,
 7.50 / 7.50 fused (the fused down rotation, 217 us per layer, streams gate and up at ~200 GB/s), out of ~126 ms of
 kernels per ubatch.
+
+The Vulkan backend (`ggml/src/ggml-vulkan/ggml-vulkan-exl3.cpp` and `vulkan-shaders/exl3_*`, built with `GGML_EXL3=ON`)
+runs `EXL3_MUL_MAT` and `EXL3_MUL_MAT_ID` on RADV RDNA3 only (wave32 subgroup size control, subgroup shuffle and
+arithmetic, f16; validated on gfx1151), and `GGML_VK_DISABLE_EXL3=1` leaves both ops to the CPU. The kernels follow the
+HIP ones: an f32 rotation `H(x * suh)` bit for bit the CPU's, a dot kernel that decodes the trellis in registers for
+up to 8 rows (one pass over the weights per group of 1, 2, 4 or 8 rows), and above 8 rows a KHR coopmat 16x16x16 GEMM
+(f16 x f16, f32 accumulation, 128 x 128 tiles) on the per-row power-of-two scaled f16 rows. The GEMM takes the
+precision rule of HIP: one product at >= 512 contiguous rows, hi + lo for fewer rows or strided x. For
+`EXL3_MUL_MAT_ID` one workgroup routes the rows by expert on the device; from more than 4 rows per expert on average
+the GEMM runs in groups of 128 rows, with one product for an expert with >= 512 routed rows (a second group table, as
+on HIP) and hi + lo for the others, else the dot kernel in groups of up to 1, 2, 4 or 8 rows of one expert by token
+count; one token skips the routing (every pair is a group of one row). Each row is the row `EXL3_MUL_MAT` computes for
+that expert in the same kernel with the same product count, bit for bit (test-exl3). Devices without KHR coopmat run every row count on the dot kernel. `EXL3_GET_ROWS` is not
+ported to Vulkan: the embedding rows are decoded by the CPU backend.
 
 `ggml_exl3_get_rows(ctx, table, ids, signs, n_out)` (`GGML_OP_EXL3_GET_ROWS`) decodes the rows `ids` of a token
 embedding row table to F32 `[n_out, n]`; the CPU backend runs `ggml_exl3_decode_embd_row` on each row. The HIP
