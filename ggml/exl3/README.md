@@ -151,8 +151,11 @@ precision rule of HIP: one product at >= 512 contiguous rows, hi + lo for fewer 
 `EXL3_MUL_MAT_ID` one workgroup routes the rows by expert on the device; from more than 4 rows per expert on average
 the GEMM runs in groups of 128 rows, with one product for an expert with >= 512 routed rows (a second group table, as
 on HIP) and hi + lo for the others, else the dot kernel in groups of up to 1, 2, 4 or 8 rows of one expert by token
-count; one token skips the routing (every pair is a group of one row). Each row is the row `EXL3_MUL_MAT` computes for
-that expert in the same kernel with the same product count, bit for bit (test-exl3). Devices without KHR coopmat run every row count on the dot kernel. `EXL3_GET_ROWS` is not
+count; one token skips the routing (every pair is a group of one row). On the GEMM path, and on the dot path for an
+expert with at most 8 rows, each row is the row `EXL3_MUL_MAT` computes for that expert in the same kernel with the
+same product count, bit for bit (test-exl3). An expert with more than 8 rows on the dot path runs the dot kernel where
+`EXL3_MUL_MAT` would take the GEMM (both f32 grade, NMSE ~4e-14). Devices without KHR coopmat run every row count on
+the dot kernel. `EXL3_GET_ROWS` is not
 ported to Vulkan: the embedding rows are decoded by the CPU backend.
 
 `ggml_exl3_get_rows(ctx, table, ids, signs, n_out)` (`GGML_OP_EXL3_GET_ROWS`) decodes the rows `ids` of a token
