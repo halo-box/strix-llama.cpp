@@ -155,8 +155,8 @@ count; one token skips the routing (every pair is a group of one row). On the GE
 expert with at most 8 rows, each row is the row `EXL3_MUL_MAT` computes for that expert in the same kernel with the
 same product count, bit for bit (test-exl3). An expert with more than 8 rows on the dot path runs the dot kernel where
 `EXL3_MUL_MAT` would take the GEMM (both f32 grade, NMSE ~4e-14). Devices without KHR coopmat run every row count on
-the dot kernel. `EXL3_GET_ROWS` is not
-ported to Vulkan: the embedding rows are decoded by the CPU backend.
+the dot kernel. `EXL3_GET_ROWS` is not ported to Vulkan (HIP has a kernel for it): the embedding rows are decoded by
+the CPU backend.
 
 `ggml_exl3_get_rows(ctx, table, ids, signs, n_out)` (`GGML_OP_EXL3_GET_ROWS`) decodes the rows `ids` of a token
 embedding row table to F32 `[n_out, n]`; the CPU backend runs `ggml_exl3_decode_embd_row` on each row. The HIP

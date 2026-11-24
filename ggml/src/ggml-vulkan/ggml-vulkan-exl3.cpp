@@ -67,7 +67,6 @@ bool ggml_vk_exl3_supports_op(const vk_device & device, const ggml_tensor * op) 
 // LFM2.5-8B-A1B (32 experts, 4 used), gfx1151, llama-bench pp33 / pp48 / pp64 (4.1 / 6 / 8 rows per expert): 828 / 1085 / 1367 t/s with the GEMM from 4 rows, 820 / 991 / 1142 from 8; from 12 rows, pp80 / pp96 lose 22 / 27%.
 #define EXL3_MMID_GEMM_ROWS 4u
 
-
 // GEMM products: one (xh rounded to f16 once) from 512 rows, hi + lo below, as the HIP path (exl3_gemm_products)
 static uint32_t ggml_vk_exl3_gemm_products(uint32_t rows) {
     return rows >= 512 ? 1u : 2u;
