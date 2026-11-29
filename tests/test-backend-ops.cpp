@@ -19768,6 +19768,12 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     // two layers that share the classes of the mask and the indices
     test_cases.emplace_back(new test_flash_attn_ext_indexed_bias(128, 24, 8, 1536, 512, 1025, 1024, true, true, 700, 2));
     test_cases.emplace_back(new test_flash_attn_ext_indexed_bias(128, 24, 8, 5120, 300, 1025, 0, true, true, 0, 2));
+    // more keys than the short-KV limit of the HRX tile kernel (6144): with 3 heads for each KV head it uses the 18-wave prefetch workgroup
+    // causal, the bias table as a SUB and as a MUL_MAT, and without a bias
+    for (bool mm : { false, true }) {
+        test_cases.emplace_back(new test_flash_attn_ext_indexed_bias(128, 24, 8, 8192, 512, 1025, 0, true, mm));
+    }
+    test_cases.emplace_back(new test_flash_attn_ext(128, 128, 8, {3, 1}, 8192, 512, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
 
     test_cases.emplace_back(new test_flash_attn_ext(128, 128, 8, {4, 1}, 1024, 1, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0));
     test_cases.emplace_back(new test_flash_attn_ext(256, 256, 8, {4, 1}, 1024, 1, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0));
