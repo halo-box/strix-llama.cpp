@@ -81,6 +81,38 @@ class Ernie5_5Model(TextModel):
         special_vocab.add_special_token["sep"] = False
         special_vocab.add_to_gguf(self.gguf_writer)
 
+    def get_vocab_base(self) -> tuple[list[str], list[int], str]:
+        # base.get_vocab_base with the tokenizer read from tokenizer.json: AutoTokenizer resolves the config's
+        # model type (unknown to released transformers) and the checkpoint's custom ErnieChatTokenizer class
+        # (remote code); the fast tokenizer file alone gives the same vocab, added tokens and special flags
+        from transformers import PreTrainedTokenizerFast
+        tokenizer = PreTrainedTokenizerFast(tokenizer_file=str(self.dir_model / "tokenizer.json"))
+        vocab_size = self.hparams.get("vocab_size", len(tokenizer.vocab))
+        assert max(tokenizer.vocab.values()) < vocab_size
+
+        tokens: list[str] = []
+        toktypes: list[int] = []
+        reverse_vocab = {id_: tok for tok, id_ in tokenizer.vocab.items()}
+        added_vocab = tokenizer.get_added_vocab()
+        added_tokens_decoder = tokenizer.added_tokens_decoder
+        for i in range(vocab_size):
+            if i not in reverse_vocab:
+                tokens.append(f"[PAD{i}]")
+                toktypes.append(gguf.TokenType.UNUSED)
+                continue
+            token: str = reverse_vocab[i]
+            if token in added_vocab:
+                if not added_tokens_decoder[i].normalized:
+                    token = tokenizer.decode(tokenizer.encode(token, add_special_tokens=False))
+                if added_tokens_decoder[i].special or self.does_token_look_special(token):
+                    toktypes.append(gguf.TokenType.CONTROL)
+                else:
+                    toktypes.append(gguf.TokenType.USER_DEFINED)
+            else:
+                toktypes.append(gguf.TokenType.NORMAL)
+            tokens.append(token)
+        return tokens, toktypes, self.get_vocab_base_pre(tokenizer)
+
     def get_vocab_base_pre(self, tokenizer) -> str:
         del tokenizer  # unused
         # digits in right-aligned groups of 3, CJK runs isolated, then the DeepSeek-V3 split
