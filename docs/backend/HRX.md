@@ -9,10 +9,10 @@ Use a Linux x86-64 machine with Git, Bash, Python 3.12 with venv, CMake, Ninja, 
 From the strix-llama.cpp repository root, fetch the SDK used for this backend and build the package:
 
 ```bash
-git clone --depth 1 --branch v0.2.0 https://github.com/ROCm/hrx-system.git ../hrx-system-0.2.0
-git -C ../hrx-system-0.2.0 rev-parse HEAD
-# Expected: 0cd370f2baaa0cfef47cc23007f1a109906f8a52
-CMAKE_BUILD_PARALLEL_LEVEL=4 scripts/hrx/build-release.sh ../hrx-system-0.2.0 build-hrx-release
+git clone --depth 1 --branch v0.3.0 https://github.com/ROCm/hrx-system.git ../hrx-system-0.3.0
+git -C ../hrx-system-0.3.0 rev-parse HEAD
+# Expected: e2c41a720363911c04606ce0f4417e2d55630352
+CMAKE_BUILD_PARALLEL_LEVEL=4 scripts/hrx/build-release.sh ../hrx-system-0.3.0 build-hrx-release
 ```
 
 The script builds the stock SDK from source, installs its `HrxPublicDist` component in the build directory and produces `build-hrx-release/llama-hrx-linux-x86_64.tar.gz`. It builds ggml in Release mode with `GGML_HRX=ON` and `GGML_NATIVE=OFF` so the host compiler does not specialize CPU code for the build machine. Loom compiles GPU kernels for the selected device at run time.
