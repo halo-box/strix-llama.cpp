@@ -11,6 +11,7 @@
 #include <vector>
 
 class llama_memory_hybrid_idx_context;
+class llm_graph_input_qsa_cache;
 
 // ref: https://github.com/ggml-org/llama.cpp/pull/28068
 static inline ggml_tensor * build_gdn_l2_norm(ggml_context * ctx, ggml_tensor * x, float eps) {
@@ -2962,6 +2963,7 @@ struct llama_model_qwen4exp : public llama_model_base {
         // so the layers sharing a ratio share one input set
         std::map<uint32_t, llm_graph_input_qsa *> qsa_inps;
         llm_graph_input_qsa_k * qsa_k_inp = nullptr;
+        llm_graph_input_qsa_cache * qsa_fast_inp = nullptr; // owner of the fast-path update rows, shared by every fast layer
 
         // QSA: store this ubatch's raw indexer keys in the indexer cache (no selection)
         void build_qsa_store_k(

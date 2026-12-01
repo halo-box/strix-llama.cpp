@@ -1485,7 +1485,7 @@ public:
         mctx(mctx), il(il), active(active), fast(fast) {}
     void set_input(const llama_ubatch *) override {
         if (!active) { return; }
-        if (fast) { mctx->qsa_fill_updates(members, positions, rows); }
+        if (fast && owner) { mctx->qsa_fill_updates(members, positions, rows); }
         mctx->qsa_commit(il);
     }
     bool can_reuse(const llm_graph_params & params) override {
@@ -1498,6 +1498,7 @@ public:
     int il;
     bool active;
     bool fast;
+    bool owner = true; // fills the rows; the other fast layers of the graph read the same tensors
     ggml_tensor * members = nullptr;
     ggml_tensor * positions = nullptr;
     ggml_tensor * rows = nullptr;
@@ -1633,10 +1634,22 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_top_k(
     if (storage) {
         auto cache_input = std::make_unique<llm_graph_input_qsa_cache>(mctx_hyb, il, cached != nullptr, fast_cache);
         if (fast_cache) {
-            member_rows = cache_input->members = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, r*prep_blocks);
-            block_positions = cache_input->positions = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, 4*prep_blocks);
-            cache_rows = cache_input->rows = ggml_new_tensor_1d(ctx0, GGML_TYPE_I64, prep_blocks);
-            ggml_set_input(member_rows); ggml_set_input(block_positions); ggml_set_input(cache_rows);
+            // the update rows depend only on the ubatch (qsa_fill_updates), so the fast layers share one set: three host
+            // inputs per layer cost one synchronous upload each and push the scheduler's input-count split cuts
+            if (qsa_fast_inp == nullptr) {
+                cache_input->members   = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, r*prep_blocks);
+                cache_input->positions = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, 4*prep_blocks);
+                cache_input->rows      = ggml_new_tensor_1d(ctx0, GGML_TYPE_I64, prep_blocks);
+                ggml_set_input(cache_input->members); ggml_set_input(cache_input->positions); ggml_set_input(cache_input->rows);
+                qsa_fast_inp = cache_input.get();
+            } else {
+                GGML_ASSERT(qsa_fast_inp->rows->ne[0] == prep_blocks);
+                cache_input->members   = qsa_fast_inp->members;
+                cache_input->positions = qsa_fast_inp->positions;
+                cache_input->rows      = qsa_fast_inp->rows;
+                cache_input->owner     = false;
+            }
+            member_rows = cache_input->members; block_positions = cache_input->positions; cache_rows = cache_input->rows;
         }
         res->add_input(std::move(cache_input));
     }
