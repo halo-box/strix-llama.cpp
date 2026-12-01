@@ -928,13 +928,14 @@ ggml_tensor * llama_model_deepseek4::graph::build_attention_impl(
     const int64_t n_embd_head_rope = hparams.n_rot();
     const int64_t n_embd_head_nope = n_embd_head - n_embd_head_rope;
     const int64_t n_groups         = hparams.dsv4_o_group_count;
-    const int64_t n_heads_group    = n_head / n_groups;
     const int64_t o_lora_rank      = hparams.dsv4_o_lora_rank;
-    const int64_t o_group_dim      = n_heads_group*n_embd_head;
+    // a group is a run of n_head*n_embd_head/n_groups output columns: whole heads in the released models, part of a
+    // head when n_groups > n_head (ERNIE 5.5's tiny test configs: 4 heads, 8 groups), as wo_a's shape in the file
+    const int64_t o_group_dim      = n_head*n_embd_head/n_groups;
     const int64_t nt               = cur->ne[1];
 
     GGML_ASSERT(n_embd_head == n_embd_head_v);
-    GGML_ASSERT(n_head % n_groups == 0);
+    GGML_ASSERT((n_head*n_embd_head) % n_groups == 0);
 
     const bool use_compress_rope = hparams.dsv4_compress_ratios[il] != 0;
     const float freq_base_l      = use_compress_rope ? hparams.dsv4_compress_rope_base : freq_base;
