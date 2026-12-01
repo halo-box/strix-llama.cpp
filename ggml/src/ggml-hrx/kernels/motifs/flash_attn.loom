@@ -218,23 +218,14 @@ template.def<@ggml.flash_attn.pv> device target(@ggml_gfx11) requires [#target.s
   template.return %n0, %n1, %n2, %n3, %n4, %n5, %n6, %n7, %n8, %n9, %n10, %n11, %n12, %n13, %n14, %n15 : vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>
 }
 
-// Loom puts the gfx12 wave64 result rows 4 to 7 and 8 to 11 in the wrong lanes. The lhs row order corrects the result.
+// The gfx12 wave64 lhs rows in lane order. Loom v0.2.0 put the result rows 4 to 7 and 8 to 11 in the wrong lanes and
+// this order corrected it; since v0.3.0 the result rows follow the ISA.
 func.def inline @ggml_flash_attn_lhs_lane_gfx12() -> (index, index) {
-  %c2 = index.constant 2 : index
   %c4 = index.constant 4 : index
-  %c8 = index.constant 8 : index
   %c16 = index.constant 16 : index
   %lane0 = kernel.subgroup.lane.id : index
   %lane = index.assume %lane0 [range(%lane0, 0, 63)] : index
-  %m = index.rem %lane, %c16 : index
-  %m_low = index.rem %m, %c4 : index
-  %m_quad = index.div %m, %c4 : index
-  %m_b2 = index.rem %m_quad, %c2 : index
-  %m_b3 = index.div %m, %c8 : index
-  %r8 = index.mul %m_b2, %c8 : index
-  %r4 = index.mul %m_b3, %c4 : index
-  %r84 = index.add %r8, %r4 : index
-  %row = index.add %m_low, %r84 : index
+  %row = index.rem %lane, %c16 : index
   %k_group = index.div %lane, %c16 : index
   %k = index.mul %k_group, %c4 : index
   func.return %row, %k : index, index
