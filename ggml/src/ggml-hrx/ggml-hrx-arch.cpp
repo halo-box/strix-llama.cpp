@@ -85,17 +85,17 @@ static constexpr uint32_t GGML_HRX_WG_16BIT = 65536;
 
 static constexpr ggml_hrx_arch ggml_hrx_archs[] = {
     // RDNA3. Untuned.
-    { "gfx1100", "gfx1100", true, true, GGML_HRX_MATRIX_OP_WMMA_GFX11, 65536, GGML_HRX_WG_32BIT, &ggml_hrx_tune_rdna3 },
-    { "gfx1101", "gfx1101", true, true, GGML_HRX_MATRIX_OP_WMMA_GFX11, 65536, GGML_HRX_WG_32BIT, &ggml_hrx_tune_rdna3 },
-    { "gfx1102", "gfx1102", true, true, GGML_HRX_MATRIX_OP_WMMA_GFX11, 65536, GGML_HRX_WG_32BIT, &ggml_hrx_tune_rdna3 },
-    { "gfx1103", "gfx1103", true, true, GGML_HRX_MATRIX_OP_WMMA_GFX11, 65536, GGML_HRX_WG_32BIT, &ggml_hrx_tune_rdna3 },
+    { "gfx1100", "gfx1100", true, true, GGML_HRX_MATRIX_OP_WMMA_GFX11, 65536, GGML_HRX_WG_32BIT, 1536, &ggml_hrx_tune_rdna3 },
+    { "gfx1101", "gfx1101", true, true, GGML_HRX_MATRIX_OP_WMMA_GFX11, 65536, GGML_HRX_WG_32BIT, 1536, &ggml_hrx_tune_rdna3 },
+    { "gfx1102", "gfx1102", true, true, GGML_HRX_MATRIX_OP_WMMA_GFX11, 65536, GGML_HRX_WG_32BIT, 1024, &ggml_hrx_tune_rdna3 },
+    { "gfx1103", "gfx1103", true, true, GGML_HRX_MATRIX_OP_WMMA_GFX11, 65536, GGML_HRX_WG_32BIT, 1024, &ggml_hrx_tune_rdna3 },
     // RDNA3.5. Only gfx1151 is tuned.
-    { "gfx1150", "gfx1150", true, true, GGML_HRX_MATRIX_OP_WMMA_GFX11, 65536, GGML_HRX_WG_32BIT, &ggml_hrx_tune_rdna3_5 },
-    { "gfx1151", "gfx1151", true, true, GGML_HRX_MATRIX_OP_WMMA_GFX11, 65536, GGML_HRX_WG_32BIT, &ggml_hrx_tune_rdna3_5 },
-    { "gfx1152", "gfx1152", true, true, GGML_HRX_MATRIX_OP_WMMA_GFX11, 65536, GGML_HRX_WG_32BIT, &ggml_hrx_tune_rdna3_5 },
+    { "gfx1150", "gfx1150", true, true, GGML_HRX_MATRIX_OP_WMMA_GFX11, 65536, GGML_HRX_WG_32BIT, 1024, &ggml_hrx_tune_rdna3_5 },
+    { "gfx1151", "gfx1151", true, true, GGML_HRX_MATRIX_OP_WMMA_GFX11, 65536, GGML_HRX_WG_32BIT, 1536, &ggml_hrx_tune_rdna3_5 },
+    { "gfx1152", "gfx1152", true, true, GGML_HRX_MATRIX_OP_WMMA_GFX11, 65536, GGML_HRX_WG_32BIT, 1024, &ggml_hrx_tune_rdna3_5 },
     // RDNA4. Only gfx1201 is tuned.
-    { "gfx1200", "gfx1200", true, true, GGML_HRX_MATRIX_OP_WMMA_GFX12, 65536, GGML_HRX_WG_16BIT, &ggml_hrx_tune_rdna4 },
-    { "gfx1201", "gfx1201", true, true, GGML_HRX_MATRIX_OP_WMMA_GFX12, 65536, GGML_HRX_WG_16BIT, &ggml_hrx_tune_gfx1201 },
+    { "gfx1200", "gfx1200", true, true, GGML_HRX_MATRIX_OP_WMMA_GFX12, 65536, GGML_HRX_WG_16BIT, 1536, &ggml_hrx_tune_rdna4 },
+    { "gfx1201", "gfx1201", true, true, GGML_HRX_MATRIX_OP_WMMA_GFX12, 65536, GGML_HRX_WG_16BIT, 1536, &ggml_hrx_tune_gfx1201 },
 };
 
 static constexpr bool ggml_hrx_archs_valid() {
