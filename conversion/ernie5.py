@@ -151,6 +151,9 @@ class Ernie5_5Model(TextModel):
             # the MTP layer
             if cls.no_mtp and int(m.group(1)) >= cls.hparams_n_layer:
                 return None
+        # the Preview's DSpark draft head (model.mtp.0-2, markov / confidence heads): not converted yet
+        if name.startswith("model.mtp."):
+            return None
 
         return super().filter_tensors((name, gen))
 
@@ -159,6 +162,45 @@ class Ernie5_5Model(TextModel):
     def index_tensors(self, remote_hf_model_id: str | None = None) -> dict[str, Callable[[], Tensor]]:
         type(self).hparams_n_layer = self.hparams["num_hidden_layers"]
         return super().index_tensors(remote_hf_model_id=remote_hf_model_id)
+
+    # The Preview's routed experts are MXFP4 (quantization_config expert_dtype "mxfp4"): weight int8 [rows, cols/2]
+    # with element 2i in the low nibble, weight_scale_inv E8M0 [rows, cols/32]: the DeepSeek-V4 layout. They are
+    # repacked to ggml MXFP4 without changing a bit (ModelBase.repack_mxfp4_blocks); the base FP8 dequant would read
+    # them as FP8 blocks. Everything else goes through the base FP8 handling.
+    _MXFP4_EXPERT_RE = re.compile(r"^model\.layers\.(\d+)\.block_sparse_moe\.experts\.(\d+)\.(w[123])\.weight(_scale_inv)?$")
+    _MXFP4_PROJ = {"w1": gguf.MODEL_TENSOR.FFN_GATE_EXP, "w2": gguf.MODEL_TENSOR.FFN_DOWN_EXP, "w3": gguf.MODEL_TENSOR.FFN_UP_EXP}
+
+    def _mxfp4_experts(self) -> bool:
+        q = self.hparams.get("quantization_config") or {}
+        return q.get("expert_dtype") == "mxfp4"
+
+    def dequant_model(self):
+        if self._mxfp4_experts():
+            # (bid, w) -> {expert: (weight loader, scale loader)}, taken out before the base dequant sees them
+            self._mx_groups: dict[tuple[int, str], dict[int, tuple[Callable[[], Tensor], Callable[[], Tensor]]]] = {}
+            for name in [n for n in self.model_tensors if (m := self._MXFP4_EXPERT_RE.match(n)) and m.group(4) is None]:
+                m = self._MXFP4_EXPERT_RE.match(name)
+                assert m is not None
+                scale = name + "_scale_inv"
+                if scale not in self.model_tensors:
+                    raise KeyError(f"MXFP4 expert {name} without {scale}")
+                bid, eid, w = int(m.group(1)), int(m.group(2)), m.group(3)
+                self._mx_groups.setdefault((bid, w), {})[eid] = (self.model_tensors.pop(name), self.model_tensors.pop(scale))
+        return super().dequant_model()
+
+    def generate_extra_tensors(self) -> Iterable[tuple[str, Tensor]]:
+        # written directly (raw MXFP4), not through modify_tensors
+        n_experts = self.hparams["n_routed_experts"]
+        for (bid, w), experts in sorted(getattr(self, "_mx_groups", {}).items()):
+            if sorted(experts) != list(range(n_experts)):
+                raise KeyError(f"layer {bid} {w}: {len(experts)} of {n_experts} MXFP4 experts")
+            data = self._mxfp4_expert_tensor([experts[e] for e in range(n_experts)])
+            new_name = self.format_tensor_name(self._MXFP4_PROJ[w], bid)
+            shape = gguf.quant_shape_from_byte_shape(data.shape, gguf.GGMLQuantizationType.MXFP4)
+            logger.info(f"{new_name}: {n_experts} experts repacked to MXFP4, shape = {{{', '.join(str(n) for n in reversed(shape))}}}")
+            self.gguf_writer.add_tensor(new_name, data, raw_dtype=gguf.GGMLQuantizationType.MXFP4)
+        self._mx_groups = {}
+        return super().generate_extra_tensors()
 
     def modify_tensors(self, data_torch: Tensor, name: str, bid: int | None) -> Iterable[tuple[str, Tensor]]:
         if name in ("model.lm_head.multimax_ranges", "model.lm_head.multimax_ts"):
