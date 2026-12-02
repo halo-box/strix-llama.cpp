@@ -526,11 +526,12 @@ static bool ggml_hrx_flash_attn_ext_run(ggml_backend_hrx_context * ctx, const gg
                             { "ggml.flash_attn.wide_rows", wide ? "1" : "0" }, { "ggml.flash_attn.group_major", group_major ? "1" : "0" }, { "ggml.flash_attn.bias_sub", bias.sub_on ? "1" : "0" } };
             return ggml_hrx_get_kernel(ctx->device, desc);
         };
-        ggml_hrx_kernel * kernel = get_kernel(waves);
-
-        // On gfx1151 a 16-wave fused bias kernel can exceed the register limit. Keep 16 waves when the compiler accepts it.
-        if (kernel == nullptr && waves == 16) {
-            kernel = get_kernel(8);
+        // 16 waves put 4 wave64 waves on each SIMD of a WGP, so a lane may take vgprs / 8 VGPRs: 192 on gfx1100, gfx1101, gfx1151 and gfx12, 128 on the others.
+        // The kernel takes as many VGPRs with 8 waves as with 16 (Loom v0.2.0 and v0.3.0, every target), so the 8-wave kernel shows whether 16 waves fit.
+        ggml_hrx_kernel * kernel = get_kernel(waves == 16 ? 8 : waves);
+        if (waves == 16 && kernel != nullptr && kernel->vgprs <= ctx->device->arch->vgprs / 8) {
+            ggml_hrx_kernel * kernel16 = get_kernel(16);
+            kernel = kernel16 != nullptr ? kernel16 : kernel;
         }
         if (!ggml_hrx_dispatch(ctx, kernel, { n_x, n_head / hg, n_seq * n_split },
                 {

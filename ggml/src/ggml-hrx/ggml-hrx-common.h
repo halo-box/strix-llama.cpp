@@ -35,6 +35,7 @@ struct ggml_hrx_kernel {
     ggml_hrx_loom_launch_program * launch         = nullptr;
     size_t                         n_scalars      = 0;
     size_t                         scalar_size    = 0;
+    uint32_t                       vgprs          = 0; // VGPRs of a lane, from the kernel descriptor. 0 if it is missing.
     std::string                    symbol;
 
     ~ggml_hrx_kernel();

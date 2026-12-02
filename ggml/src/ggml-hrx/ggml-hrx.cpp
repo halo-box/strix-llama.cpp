@@ -347,6 +347,46 @@ static const ggml_hrx_kernel_source * ggml_hrx_find_source(const char * path) {
     return nullptr;
 }
 
+// The VGPRs of a lane of symbol, from its kernel descriptor symbol.kd in the ELF64 code object (AMDGPUUsage, "Kernel Descriptor").
+// Bits 5:0 of compute_pgm_rsrc1 (byte 48) count 8 VGPRs with wave32 and 4 with wave64, and bit 10 of kernel_code_properties (byte 56) is wave32.
+static uint32_t ggml_hrx_kernel_vgprs(const std::vector<uint8_t> & elf, const std::string & symbol) {
+    auto get = [&](uint64_t off, size_t n) {
+        uint64_t v = 0;
+        if (off <= elf.size() && n <= elf.size() - off) {
+            std::memcpy(&v, elf.data() + off, n);
+        }
+        return v;
+    };
+    if (elf.size() < 64 || std::memcmp(elf.data(), "\x7f" "ELF\x02\x01", 6) != 0) {
+        return 0;
+    }
+    const std::string kd    = symbol + ".kd";
+    const uint64_t    shoff = get(0x28, 8), shentsize = get(0x3a, 2), shnum = get(0x3c, 2);
+    for (uint64_t i = 0; i < shnum; ++i) {
+        const uint64_t sh = shoff + i * shentsize;
+        if (get(sh + 0x04, 4) != 2 && get(sh + 0x04, 4) != 11) { // SHT_SYMTAB, SHT_DYNSYM
+            continue;
+        }
+        const uint64_t syms = get(sh + 0x18, 8), end = std::min<uint64_t>(syms + get(sh + 0x20, 8), elf.size());
+        const uint64_t strs = get(shoff + get(sh + 0x28, 4) * shentsize + 0x18, 8);
+        for (uint64_t s = syms; s + 24 <= end; s += 24) {
+            const uint64_t name = strs + get(s, 4), shndx = get(s + 0x06, 2);
+            if (shndx == 0 || shndx >= shnum || name >= elf.size() || kd.size() + 1 > elf.size() - name ||
+                std::memcmp(elf.data() + name, kd.c_str(), kd.size() + 1) != 0) {
+                continue;
+            }
+            const uint64_t sec  = shoff + shndx * shentsize;
+            const uint64_t desc = get(sec + 0x18, 8) + get(s + 0x08, 8) - get(sec + 0x10, 8);
+            if (desc > elf.size() || elf.size() - desc < 64) {
+                return 0;
+            }
+            const bool wave32 = (get(desc + 56, 2) & (1u << 10)) != 0;
+            return (uint32_t) ((get(desc + 48, 4) & 0x3f) + 1) * (wave32 ? 8 : 4);
+        }
+    }
+    return 0;
+}
+
 static std::unique_ptr<ggml_hrx_kernel> ggml_hrx_build_kernel(ggml_hrx_device_context * dev, const ggml_hrx_kernel_desc & desc) {
     if (dev->jit == nullptr && !GGML_HRX_CHECK(ggml_hrx_loom_jit_create(dev->arch->name, dev->arch->loom_target, &dev->jit))) {
         return nullptr;
@@ -388,6 +428,7 @@ static std::unique_ptr<ggml_hrx_kernel> ggml_hrx_build_kernel(ggml_hrx_device_co
     auto kernel    = std::make_unique<ggml_hrx_kernel>();
     kernel->launch = compiled.launch;
     kernel->symbol = desc.symbol;
+    kernel->vgprs  = ggml_hrx_kernel_vgprs(compiled.hsaco, desc.symbol);
     if (!GGML_HRX_CHECK(hrx_executable_load_data(dev->device, compiled.hsaco.data(), compiled.hsaco.size(), "amdgpu",
                                                  dev->arch->name, &kernel->executable)) ||
         !GGML_HRX_CHECK(hrx_executable_lookup_export_by_name(kernel->executable, desc.symbol, &kernel->export_ordinal)) ||
