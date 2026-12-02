@@ -100,13 +100,14 @@ static constexpr ggml_hrx_arch ggml_hrx_archs[] = {
 
 static constexpr bool ggml_hrx_archs_valid() {
     for (const ggml_hrx_arch & arch : ggml_hrx_archs) {
-        if (!ggml_hrx_tune_valid(*arch.tune)) {
+        // the VGPRs of a SIMD lane with wave32: the residency rules in ops/flash-attn.cpp know these two sizes
+        if (!ggml_hrx_tune_valid(*arch.tune) || (arch.vgprs != 1024 && arch.vgprs != 1536)) {
             return false;
         }
     }
     return true;
 }
-static_assert(ggml_hrx_archs_valid(), "ggml_hrx_tune value out of range");
+static_assert(ggml_hrx_archs_valid(), "ggml_hrx_archs: VGPRs or tune value out of range");
 
 const ggml_hrx_arch * ggml_hrx_arch_find(const char * name) {
     for (const ggml_hrx_arch & arch : ggml_hrx_archs) {
