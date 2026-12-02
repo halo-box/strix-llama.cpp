@@ -555,8 +555,13 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params)
     res->add_input(std::move(inp));
 
     // gfx1151 HIP, 2026-10-22: cache-only matched upstream logits and state at b/ub4096 with one sequence.
-    // Metadata growth is covered on CPU and ROCm (test-qwen4exp-mtp-cache-only). Widen the configured batch/sequence limits only after the same 60127-token HIP logits/state comparison passes.
-    const bool cache_only = cparams.n_seq_max == 1 && cparams.n_ubatch >= 4096 && cparams.n_ubatch >= cparams.n_batch && n_outputs == 0 && !cparams.embeddings &&
+    // Metadata growth is covered on CPU and ROCm (test-qwen4exp-mtp-cache-only). Widen the batch/sequence limits only after the same 60127-token HIP logits/state comparison passes.
+    // The n_ubatch >= 4096 bound was a fence around a b4096/ub512 k_set_rows abort; that was a split catch-up, fixed by the
+    // metadata views (4385cd50f). An unsplit catch-up builds the same graph at any width, and below the bound the full draft
+    // block (attention, MoE FFN, head mixer) ran over every prompt token with no reader (307 vs 82 nodes per catch-up).
+    // LLAMA_MTP_CACHE_ONLY_MIN_UB=4096 restores the old bound.
+    static const int64_t cache_only_min_ub = [] { const char * e = getenv("LLAMA_MTP_CACHE_ONLY_MIN_UB"); return e ? (int64_t) atoll(e) : (int64_t) 0; }();
+    const bool cache_only = cparams.n_seq_max == 1 && (int64_t) cparams.n_ubatch >= cache_only_min_ub && cparams.n_ubatch >= cparams.n_batch && n_outputs == 0 && !cparams.embeddings &&
             (!cparams.embeddings_nextn || cparams.embeddings_nextn_masked) &&
             cparams.pooling_type == LLAMA_POOLING_TYPE_NONE && cparams.nextn_layer_offset == 0;
 
