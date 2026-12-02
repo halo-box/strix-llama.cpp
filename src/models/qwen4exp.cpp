@@ -480,6 +480,9 @@ void llama_model_qwen4exp::load_arch_tensors(llama_model_loader & ml) {
 
         layer.nextn.embed_tokens     = create_tensor(tn(LLM_TENSOR_NEXTN_EMBED_TOKENS,     "weight", il), { n_embd, n_vocab }, flags | TENSOR_NOT_REQUIRED);
         layer.nextn.shared_head_head = create_tensor(tn(LLM_TENSOR_NEXTN_SHARED_HEAD_HEAD, "weight", il), { n_embd, n_vocab }, flags | TENSOR_NOT_REQUIRED);
+        // the shared head's norm is unused by the graph (the hc mixer is the output norm), but some sidecar
+        // heads ship it; register it so the file carries no unconsumed tensors. spans the hc layout like hnorm
+        layer.nextn.shared_head_norm = create_tensor(tn(LLM_TENSOR_NEXTN_SHARED_HEAD_NORM,   "weight", il), { hc_dim },          flags | TENSOR_NOT_REQUIRED);
     }
 
 }
