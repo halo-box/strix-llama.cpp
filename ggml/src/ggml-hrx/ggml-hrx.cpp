@@ -234,7 +234,7 @@ static bool ggml_backend_hrx_buffer_cpy_tensor(ggml_backend_buffer_t buffer, con
     ggml_hrx_device_context * dev = dst_ctx->dev;
     std::lock_guard<std::mutex> lock(dev->buffer_mutex);
     if (!GGML_HRX_CHECK(hrx_stream_copy_buffer_linear(dev->buffer_stream, src_ctx->buffer, ggml_hrx_tensor_offset(src),
-                                               dst_ctx->buffer, ggml_hrx_tensor_offset(dst), size))) {
+                                                      dst_ctx->buffer, ggml_hrx_tensor_offset(dst), size))) {
         return false;
     }
     return ggml_hrx_sync_buffer_stream(dev);

@@ -67,7 +67,7 @@ python3 ggml/src/ggml-hrx/npu/generate-gemm.py 2304 1 gemm_i8_k2304_g1.loom
 
 ## Reproduce the 32k server comparison
 
-All four rows used llama.cpp commit `f24a6872bbc8f6475d93dd2fb2c5c215aa2615bd` on `halo-box/strix-llama.cpp` base `1da4f8e50cd679aba69682990a9abe9bacec7f5c`. The Release build enabled HRX, Vulkan and HIP for gfx1151. The host ran Ubuntu 26.04.1, kernel 7.0.0-43-generic, on a Ryzen AI Max+ 395 with Radeon 8060S. The host compiler was GCC 15.2.0. HIP used AMD Clang 24.0.0git at d6f6cb691863e9258034ab48c1dfce21689d5606. HRX used the SDK revision above.
+All four rows used llama.cpp commit `f24a6872bbc8f6475d93dd2fb2c5c215aa2615bd` on `halo-box/strix-llama.cpp` base `1da4f8e50cd679aba69682990a9abe9bacec7f5c`. The Release build enabled HRX, Vulkan and HIP for gfx1151. The host ran Ubuntu 26.04.1, kernel 7.0.0-43-generic, on a Ryzen AI Max+ 395 with Radeon 8060S. The host compiler was GCC 15.2.0. HIP used AMD Clang 24.0.0git at d6f6cb691863e9258034ab48c1dfce21689d5606. HRX used hrx-system v0.2.0 (`0cd370f2baaa0cfef47cc23007f1a109906f8a52`).
 
 | Device | Context | Prefill tokens/s | Decode tokens/s |
 |---|---:|---:|---:|
