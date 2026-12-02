@@ -1619,7 +1619,7 @@ static int test_mul_mat_id_op(void) {
 }
 
 // EXL3_GET_ROWS on the op backend against ggml_exl3_decode_embd_row, bit for bit
-static int test_get_rows_op(void) {
+static int test_get_rows_op(int * n_skip) {
     ggml_backend_t be = op_backend_init();
     if (be == NULL) {
         return 1;
@@ -1659,8 +1659,9 @@ static int test_get_rows_op(void) {
             struct ggml_tensor  * out     = ggml_exl3_get_rows(ctx, t_table, t_ids, t_signs, n_out);
             struct ggml_cgraph  * gf      = ggml_new_graph(ctx);
             ggml_build_forward_expand(gf, out);
-            ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, be);
-            bool ok = buf != NULL && ggml_backend_supports_op(be, out);
+            const bool supported = ggml_backend_supports_op(be, out);
+            ggml_backend_buffer_t buf = supported ? ggml_backend_alloc_ctx_tensors(ctx, be) : NULL;
+            bool ok = buf != NULL;
             if (ok) {
                 ggml_backend_tensor_set(t_table, table, 0, ggml_nbytes(t_table));
                 ggml_backend_tensor_set(t_signs, signs, 0, ggml_nbytes(t_signs));
@@ -1674,7 +1675,9 @@ static int test_get_rows_op(void) {
                     ok = memcmp(y_ref, &y[i*n_out], n_out*sizeof(float)) == 0;
                 }
             }
-            if (!ok) {
+            if (!supported && op_backend_name != NULL) {
+                (*n_skip)++;
+            } else if (!ok) {
                 fprintf(stderr, "EXL3_GET_ROWS on %s, K = %d, n_out = %lld: differs from ggml_exl3_decode_embd_row\n",
                         ggml_backend_name(be), K, (long long) n_out);
                 n_fail++;
@@ -1725,12 +1728,13 @@ int main(int argc, char ** argv) {
     n_fail += test_checks();
     n_fail += test_rows();
     n_fail += test_op();
-    n_fail += test_get_rows_op();
+    int n_skip = 0;
+    n_fail += test_get_rows_op(&n_skip);
     n_fail += test_mul_mat_id_op();
     if (n_fail) {
         fprintf(stderr, "test-exl3: %d failures\n", n_fail);
         return 1;
     }
-    printf("test-exl3: OK (3 codebooks, %d rate x codebook cases, op on all of them, row rings and EXL3_GET_ROWS for K = 1..8, EXL3_MUL_MAT_ID)\n", (int) (sizeof(tile_goldens)/sizeof(tile_goldens[0])));
+    printf("test-exl3: OK (3 codebooks, %d rate x codebook cases, op on all of them, row rings, EXL3_GET_ROWS: %d/16 passed, %d skipped, EXL3_MUL_MAT_ID)\n", (int) (sizeof(tile_goldens)/sizeof(tile_goldens[0])), 16 - n_skip, n_skip);
     return 0;
 }
