@@ -1510,6 +1510,17 @@ llama_memory_context_ptr llama_kv_cache_dsv4::init_batch(
     const bool comp_per_seq = csa_state->get_n_stream() > 1;
     const bool has_coupled = dsv4_batch_has_coupled(balloc.get_batch());
 
+    // the SWA half fans the raw writes of a token in several sequences out per sequence; the full-context half (ERNIE 5.5's
+    // MLA layers) writes the read ubatch as is, so refuse such a batch instead of asserting when the inputs are set
+    if (has_coupled) {
+        for (uint32_t il = 0; il < hparams_raw.n_layer; ++il) {
+            if (!hparams_raw.is_swa(il)) {
+                LLAMA_LOG_ERROR("%s: a token in several sequences is not supported with full-context layers\n", __func__);
+                return std::make_unique<llama_kv_cache_dsv4_context>(LLAMA_MEMORY_STATUS_FAILED_PREPARE);
+            }
+        }
+    }
+
     const auto make_context = [&](std::vector<llama_ubatch> ubatches) -> llama_memory_context_ptr {
         auto ubatches_raw = dsv4_build_raw_write_ubatches(ubatches);
 

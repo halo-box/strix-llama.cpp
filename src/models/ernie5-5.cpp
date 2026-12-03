@@ -39,6 +39,12 @@ void llama_model_ernie5_5::load_arch_hparams(llama_model_loader & ml) {
     ml.get_key(LLM_KV_EXPERT_LATENT_LENGTH,        hparams.n_expert_latent);
     ml.get_key(LLM_KV_ACTIVATION_SITU_BETA,        hparams.situ_beta);
     ml.get_key(LLM_KV_ACTIVATION_SITU_LINEAR_BETA, hparams.situ_linear_beta);
+    if (!hparams.expert_weights_norm) {
+        throw std::runtime_error("ERNIE 5.5: only norm_topk_prob = true is implemented (the routed weights are renormalized)");
+    }
+    if (!(hparams.situ_beta > 0.0f) || hparams.situ_linear_beta < 0.0f) {
+        throw std::runtime_error("ERNIE 5.5: situ_beta must be > 0 and situ_linear_beta >= 0");
+    }
 
     ml.get_key(LLM_KV_ATTENTION_INDEXER_HEAD_COUNT, hparams.indexer_n_head);
     ml.get_key(LLM_KV_ATTENTION_INDEXER_KEY_LENGTH, hparams.indexer_head_size);
@@ -95,7 +101,7 @@ void llama_model_ernie5_5::load_arch_tensors(llama_model_loader & ml) {
     const int64_t n_embd_lat   = hparams.n_expert_latent;
     const int64_t n_shexp      = hparams.n_expert_shared;
 
-    const int64_t n_embd_head = hparams.n_embd_head_k(0); // HCA head, K = V
+    const int64_t n_embd_head = hparams.n_embd_head_k_swa; // HCA head, K = V (n_embd_head_k_full is the MLA cache row)
     const int64_t o_groups    = hparams.dsv4_o_group_count;
     const int64_t o_lora_rank = hparams.dsv4_o_lora_rank;
     const int64_t hc_mult     = hparams.dsv4_hc_mult;

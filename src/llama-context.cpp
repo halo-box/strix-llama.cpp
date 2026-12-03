@@ -5227,6 +5227,12 @@ llama_context * llama_init_from_model(
         params.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_DISABLED;
     }
 
+    if (model->split_mode() == LLAMA_SPLIT_MODE_TENSOR && model->arch == LLM_ARCH_ERNIE5_5) {
+        // the grouped output projection and the VHA head mix need every head; there is no split rule for them
+        LLAMA_LOG_ERROR("%s: ERNIE 5.5 does not support SPLIT_MODE_TENSOR\n", __func__);
+        return nullptr;
+    }
+
     if (model->split_mode() == LLAMA_SPLIT_MODE_TENSOR) {
         if (params.flash_attn_type == LLAMA_FLASH_ATTN_TYPE_AUTO) {
             LLAMA_LOG_INFO("%s: enabling flash_attn since it is required for SPLIT_MODE_TENSOR\n", __func__);
@@ -5246,12 +5252,19 @@ llama_context * llama_init_from_model(
         return nullptr;
     }
 
+    // ERNIE 5.5's MLA layers read the K cache rows directly (attention and indexer)
+    if (model->arch == LLM_ARCH_ERNIE5_5 && ggml_is_quantized(params.type_k)) {
+        LLAMA_LOG_ERROR("%s: ERNIE 5.5 does not support a quantized K cache (%s)\n", __func__, ggml_type_name(params.type_k));
+        return nullptr;
+    }
+
     const bool fp8_cache = params.type_k == GGML_TYPE_F8_E4M3 || params.type_v == GGML_TYPE_F8_E4M3;
     // Direct cache consumers do not use the shared attention scaling helpers.
     if (fp8_cache && (model->hparams.is_mla() ||
             model->arch == LLM_ARCH_DEEPSEEK32 ||
             model->arch == LLM_ARCH_DEEPSEEK4 ||
             model->arch == LLM_ARCH_DEEPSEEK41 ||
+            model->arch == LLM_ARCH_ERNIE5_5 ||
             model->arch == LLM_ARCH_GLM_DSA ||
             model->arch == LLM_ARCH_GLM5_NEXT ||
             model->arch == LLM_ARCH_DOTS3NOTE ||
