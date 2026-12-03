@@ -18580,6 +18580,8 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 3072, n, 2304, {1, 1}, {1, 1}, {0, 1, 2, 3}, 0, 1, false, 0, 0, 0, true));
         test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 2304, n, 3072, {1, 1}, {1, 1}, {0, 1, 2, 3}, 0, 1, false, 0, 0, 0, true));
     }
+    // Inkling 2 attention output projection with 256 bytes of pitch padding on the input rows
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 2304, 2048, 3072, {1, 1}, {1, 1}, {0, 1, 2, 3}, 3136, 1, false, 0, 0, 0, true));
 
     for (int64_t n : {127, 128, 129}) {
         test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 128, n, 5120, {1, 1}, {1, 1}));
@@ -21102,6 +21104,11 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
 // Test cases for performance evaluation: should be representative of real-world use cases
 static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
     std::vector<std::unique_ptr<test_case>> test_cases;
+
+    // Inkling 2 attention output projection at a 4096-token ubatch: input row pitch 12288 bytes (3 x 4096) and 12544 bytes
+    for (int64_t k_v : { 0, 3136 }) {
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 2304, 4096, 3072, {1, 1}, {1, 1}, {0, 1, 2, 3}, k_v, 1, false, 0, 0, 0, true));
+    }
 
     // Inkling 2 attention at depth 32k with a 2048-token ubatch: global (causal) and local (window 1024) layers, prefill and decode
     test_cases.emplace_back(new test_flash_attn_ext_indexed_bias(128, 24, 8, 34816, 2048, 1025, 0));

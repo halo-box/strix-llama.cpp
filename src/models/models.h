@@ -2479,6 +2479,8 @@ struct llama_model_inkling2 : public llama_model_base {
         static constexpr int64_t kMixSplitMinTokens = 32;
         // mix_split's per-source norm of each finished block, built once per graph: a block is mixed again by every later layer
         std::unordered_map<const ggml_tensor *, ggml_tensor *> block_norms;
+        // from this many tokens the attention output rows get a padded pitch on PADDED_ROW_PITCH backends (see build_layer)
+        static constexpr int64_t kPadRowPitchMinTokens = 128;
         ggml_tensor * clip(ggml_tensor * cur, ggml_tensor * scale, float threshold);
         ggml_tensor * convolve(
                 ggml_tensor * cur,
@@ -2507,6 +2509,7 @@ struct llama_model_inkling2 : public llama_model_base {
 
         ggml_tensor * inp_out_ids = nullptr;
         ggml_tensor * tau         = nullptr; // log-scaled positions
+        ggml_tensor * attn_o_pad  = nullptr; // input rows of the attention output projection with a padded pitch, shared by the layers
     };
 
     std::unique_ptr<llm_graph_context> build_arch_graph(const llm_graph_params & params) const override;

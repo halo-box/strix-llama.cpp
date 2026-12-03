@@ -195,6 +195,11 @@ static bool prefers_stacked_depth_mix(const ggml_tensor * query) {
     return llama_backend_has_feature(dev, "STACKED_DEPTH_MIX");
 }
 
+static bool prefers_padded_row_pitch(const ggml_tensor * weight) {
+    const auto dev = weight->buffer ? ggml_backend_buft_get_device(ggml_backend_buffer_get_type(weight->buffer)) : nullptr;
+    return llama_backend_has_feature(dev, "PADDED_ROW_PITCH");
+}
+
 // attention over the depth, one [n_embd, n_tokens] tensor per query: per-source norm, one score matmul, elementwise weighted sum (no transpose, no small-k mat-vec)
 std::vector<ggml_tensor *> llama_model_inkling2::graph::mix_split(const std::vector<ggml_tensor *> & blocks, ggml_tensor * cur, ggml_tensor * query) {
     const int64_t nq = query->ne[1];
@@ -419,6 +424,14 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
                 Qcur, Kcur, Vcur, table, sinks, 1.0f/sqrtf(n_embd_head), il);
 
         cur = ggml_mul(ctx0, cur, ggml_sigmoid(ctx0, build_lora_mm(layer.wqkv_gate, inputs[0])));
+        // gfx1151 (HRX, 2026-12-03): this Q8_0 [3072,2304] GEMM at 4096 tokens took 2643-2724 us with a 12288-byte (3 x 4096) input row pitch
+        // and 2224-2331 us at 12544 bytes (test-backend-ops perf); in the model 3150 -> 2113 us per call. autofuse writes the padded rows. Remove when the GEMM is pitch-insensitive.
+        if (n_tokens >= kPadRowPitchMinTokens && prefers_padded_row_pitch(layer.wo)) {
+            if (!attn_o_pad || attn_o_pad->ne[0] != cur->ne[0] + 64) {
+                attn_o_pad = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, cur->ne[0] + 64, n_tokens);
+            }
+            cur = ggml_cpy(ctx0, cur, ggml_view_2d(ctx0, attn_o_pad, cur->ne[0], n_tokens, attn_o_pad->nb[1], 0));
+        }
         cur = convolve(build_lora_mm(layer.wo, cur), layer.attn_post_conv, nullptr, state, history, recr, 2*n_embd_k_gqa);
         cb(cur, "attn_out", il);
     }

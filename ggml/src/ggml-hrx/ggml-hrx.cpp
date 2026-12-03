@@ -1456,6 +1456,7 @@ static ggml_backend_dev_t ggml_backend_hrx_npu_device();
 static ggml_backend_feature * ggml_backend_hrx_get_features(ggml_backend_reg_t) {
     static ggml_backend_feature features[] = {
         {"STACKED_DEPTH_MIX", "1"},
+        {"PADDED_ROW_PITCH", "1"},
         {"DEVICE_TOKEN_EMBEDDINGS", "1"},
         {nullptr, nullptr},
     };
