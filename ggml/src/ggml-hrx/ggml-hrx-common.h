@@ -35,7 +35,6 @@ struct ggml_hrx_kernel {
     ggml_hrx_loom_launch_program * launch         = nullptr;
     size_t                         n_scalars      = 0;
     size_t                         scalar_size    = 0;
-    uint32_t                       vgprs          = 0; // VGPRs of a lane, from the kernel descriptor. 0 if it is missing.
     std::string                    symbol;
 
     ~ggml_hrx_kernel();
@@ -47,6 +46,9 @@ struct ggml_hrx_kernel_desc {
     std::vector<const char *>                        libs;
     std::vector<std::pair<std::string, std::string>> config;
     const std::string *                              source = nullptr; // Generated Loom source instead of the embedded file.
+    // The caller runs another kernel if this one does not fit: if Loom refuses it only because its fixed workgroup does not
+    // fit the waves it requires on each SIMD (AMDGPU/052), the refusal is logged at debug level instead of as an error.
+    bool                                             may_not_fit = false;
 };
 
 struct ggml_hrx_device_context {

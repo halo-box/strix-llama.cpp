@@ -485,6 +485,7 @@ static bool ggml_hrx_flash_attn_ext_run(ggml_backend_hrx_context * ctx, const gg
                                  { "ggml.flash_attn.bias_sub", bias.sub_on ? "1" : "0" }, { "ggml.flash_attn.vec_mask", vec_mask ? "1" : "0" },
                                  { "ggml.flash_attn.bias_mm", bias.mm_on ? "1" : "0" }, { "ggml.flash_attn.prefetch", pf ? "1" : "0" },
                                  { "ggml.flash_attn.toep", toep ? "1" : "0" }, { "ggml.flash_attn.head_first", head_first ? "1" : "0" } };
+                tdesc.may_not_fit = pf;
                 return ggml_hrx_get_kernel(ctx->device, tdesc);
             };
             ggml_hrx_kernel * kernel = get_kernel();
@@ -524,14 +525,15 @@ static bool ggml_hrx_flash_attn_ext_run(ggml_backend_hrx_context * ctx, const gg
         auto get_kernel = [&](int64_t count) {
             desc.config = { { "ggml.flash_attn.waves", std::to_string(count) }, { "ggml.flash_attn.bias", bias.on ? "1" : "0" },
                             { "ggml.flash_attn.wide_rows", wide ? "1" : "0" }, { "ggml.flash_attn.group_major", group_major ? "1" : "0" }, { "ggml.flash_attn.bias_sub", bias.sub_on ? "1" : "0" } };
+            desc.may_not_fit = count == 16;
             return ggml_hrx_get_kernel(ctx->device, desc);
         };
-        // 16 waves put 4 wave64 waves on each SIMD of a WGP, so a lane may take vgprs / 8 VGPRs: 192 on gfx1100, gfx1101, gfx1151 and gfx12, 128 on the others.
-        // The kernel takes as many VGPRs with 8 waves as with 16 (Loom v0.2.0 and v0.3.0, every target), so the 8-wave kernel shows whether 16 waves fit.
-        ggml_hrx_kernel * kernel = get_kernel(waves == 16 ? 8 : waves);
-        if (waves == 16 && kernel != nullptr && kernel->vgprs <= ctx->device->arch->vgprs / 8) {
-            ggml_hrx_kernel * kernel16 = get_kernel(16);
-            kernel = kernel16 != nullptr ? kernel16 : kernel;
+        ggml_hrx_kernel * kernel = get_kernel(waves);
+
+        // 16 waves put 4 wave64 waves on each SIMD of a WGP. Only Loom knows whether the kernel's VGPRs allow that: it decides after
+        // register allocation, and refuses the kernel with AMDGPU/052 if not (logged at debug level). Then 8 waves run.
+        if (kernel == nullptr && waves == 16) {
+            kernel = get_kernel(8);
         }
         if (!ggml_hrx_dispatch(ctx, kernel, { n_x, n_head / hg, n_seq * n_split },
                 {
