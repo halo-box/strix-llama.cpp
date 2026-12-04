@@ -2312,6 +2312,10 @@ void llama_model_base::load_hparams_hadamard(llama_model_loader & ml) {
             // inkling2_loop (Inkling-2-Mini): routed experts (fused gate_up + down) go through build_moe_ffn ->
             // build_lora_mm_id, every pass of the looped core included; llama_verify_hadamard_graph is the backstop.
             case LLM_ARCH_INKLING2_LOOP:
+            // ernie5_5: verified for the latent MoE's routed experts (gate / up read the ffn_routed_down output, down the
+            // SITU output), which go through build_moe_ffn -> build_lora_mm_id. Other weights are not checked (the output
+            // head is a plain ggml_mul_mat here); llama_verify_hadamard_graph throws if a folded weight skips its transform.
+            case LLM_ARCH_ERNIE5_5:
                 break;
             default:
                 throw std::runtime_error(format(
