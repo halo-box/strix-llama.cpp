@@ -7136,8 +7136,12 @@ struct test_exl3_mul_mat : public test_case {
     const int     codebook;
     const std::array<int64_t, 2> ne_b;
     const bool    v; // x is a strided view
+    const int64_t x_off = 0; // x view offset in floats (v only)
 
     std::string vars() override {
+        if (x_off != 0) {
+            return VARS_TO_STR7(k, n, tile_words, codebook, ne_b, v, x_off);
+        }
         return VARS_TO_STR6(k, n, tile_words, codebook, ne_b, v);
     }
 
@@ -7146,8 +7150,8 @@ struct test_exl3_mul_mat : public test_case {
     }
 
     test_exl3_mul_mat(int64_t k = 256, int64_t n = 384, int64_t tile_words = 64, int codebook = 1,
-            std::array<int64_t, 2> ne_b = {5, 1}, bool v = false)
-        : k(k), n(n), tile_words(tile_words), codebook(codebook), ne_b(ne_b), v(v) {}
+            std::array<int64_t, 2> ne_b = {5, 1}, bool v = false, int64_t x_off = 0)
+        : k(k), n(n), tile_words(tile_words), codebook(codebook), ne_b(ne_b), v(v), x_off(x_off) {}
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
         ggml_tensor * trellis = ggml_new_tensor_3d(ctx, GGML_TYPE_I16, tile_words, n/16, k/16);
@@ -7162,7 +7166,7 @@ struct test_exl3_mul_mat : public test_case {
         ggml_tensor * x = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, v ? k + 64 : k, ne_b[0], ne_b[1]);
         ggml_set_name(x, "x");
         if (v) {
-            x = ggml_view_3d(ctx, x, k, ne_b[0], ne_b[1], x->nb[1], x->nb[2], 0);
+            x = ggml_view_3d(ctx, x, k, ne_b[0], ne_b[1], x->nb[1], x->nb[2], x_off*sizeof(float));
             ggml_set_name(x, "x_view");
         }
 
@@ -7199,9 +7203,14 @@ struct test_exl3_mul_mat_id : public test_case {
     const int64_t ne11;       // 1: x broadcast over the slots, n_used: one x per slot
     const int64_t n_tokens;
     const bool    swiglu;     // x = swiglu(gate, up), as the MoE down projection reads it (fused on HIP's GEMM path)
+    const double  max_nmse;   // 0: the default limit
 
     std::string vars() override {
         return VARS_TO_STR9(k, n, n_exp, tile_words, codebook, n_used, ne11, n_tokens, swiglu);
+    }
+
+    double max_nmse_err() override {
+        return max_nmse > 0.0 ? max_nmse : test_case::max_nmse_err();
     }
 
     bool run_whole_graph() override { return swiglu; }
@@ -7212,9 +7221,9 @@ struct test_exl3_mul_mat_id : public test_case {
     }
 
     test_exl3_mul_mat_id(int64_t k = 256, int64_t n = 384, int64_t n_exp = 8, int64_t tile_words = 32, int codebook = 2,
-            int64_t n_used = 2, int64_t ne11 = 1, int64_t n_tokens = 13, bool swiglu = false)
+            int64_t n_used = 2, int64_t ne11 = 1, int64_t n_tokens = 13, bool swiglu = false, double max_nmse = 0.0)
         : k(k), n(n), n_exp(n_exp), tile_words(tile_words), codebook(codebook), n_used(n_used), ne11(ne11), n_tokens(n_tokens),
-          swiglu(swiglu) {}
+          swiglu(swiglu), max_nmse(max_nmse) {}
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
         ggml_tensor * trellis = ggml_new_tensor_4d(ctx, GGML_TYPE_I16, tile_words, n/16, k/16, n_exp);
@@ -16668,6 +16677,30 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_exl3_mul_mat(4096, 12288, 64, 1, {33, 1}));
     test_cases.emplace_back(new test_exl3_mul_mat(12288, 4096, 64, 1, {33, 1}));
     test_cases.emplace_back(new test_exl3_mul_mat(384, 256, 64, 1, {513, 1}));
+    // every rate x codebook at 1, 9 and 40 rows; every row-count edge of the dot kernel (1, 2, 4, 8 per pass, groups of 8)
+    // and of a prefill path at K = 4; shapes with one k-tile per wave or fewer, many k-tiles, odd segment counts
+    for (int64_t tw : {16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128}) {
+        for (int cb : {0, 1, 2}) {
+            if (tw % 16 != 0 && cb != 2) {
+                continue;
+            }
+            test_cases.emplace_back(new test_exl3_mul_mat(256, 256, tw, cb, {1, 1}));
+            test_cases.emplace_back(new test_exl3_mul_mat(256, 256, tw, cb, {9, 1}));
+            test_cases.emplace_back(new test_exl3_mul_mat(256, 256, tw, cb, {40, 1}));
+        }
+    }
+    for (int64_t rows : {2, 3, 4, 5, 8, 16, 31, 32, 33, 48, 64, 65, 127, 128, 129, 255, 511, 512, 513}) {
+        test_cases.emplace_back(new test_exl3_mul_mat(640, 384, 64, 1, {rows, 1}));
+    }
+    test_cases.emplace_back(new test_exl3_mul_mat(128, 128, 64, 1, {1, 1}));
+    test_cases.emplace_back(new test_exl3_mul_mat(128, 128, 64, 1, {100, 1}));
+    test_cases.emplace_back(new test_exl3_mul_mat(4096, 128, 48, 0, {3, 1}));
+    test_cases.emplace_back(new test_exl3_mul_mat(4096, 128, 48, 0, {77, 1}));
+    test_cases.emplace_back(new test_exl3_mul_mat(1152, 1408, 40, 2, {2, 1}));
+    test_cases.emplace_back(new test_exl3_mul_mat(1152, 1408, 40, 2, {200, 1}));
+    test_cases.emplace_back(new test_exl3_mul_mat(256, 384, 64, 1, {7, 1}, true, 3));
+    test_cases.emplace_back(new test_exl3_mul_mat(256, 384, 64, 1, {70, 1}, true, 5));
+    test_cases.emplace_back(new test_exl3_mul_mat(256, 384, 64, 1, {33, 2}, true));
     for (int K : {1, 4, 8}) {
         test_cases.emplace_back(new test_exl3_get_rows(K, 4, 1000, 300, 17));
     }
@@ -16711,6 +16744,28 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_top_k_mask(type, 1001, 4, 70, 16, 3, true, 7, 1, 1, false, true));
         test_cases.emplace_back(new test_top_k_mask(type, 512, 8, 16, 32, 7, true, 5, 1, 4, false, true));
     }
+
+    // EXL3 experts: more rates and codebooks on both sides of the dot / GEMM switch (4 rows per expert on average),
+    // 128 experts with 8 used (decode, MTP-sized, prompt), one expert
+    for (auto [tile_words, codebook] : std::vector<std::pair<int64_t, int>>{{16, 0}, {24, 2}, {48, 1}, {80, 0}, {112, 1}, {128, 2}}) {
+        test_cases.emplace_back(new test_exl3_mul_mat_id(256, 256, 8, tile_words, codebook, 2, 1, 1));
+        test_cases.emplace_back(new test_exl3_mul_mat_id(256, 256, 8, tile_words, codebook, 2, 2, 9));
+        test_cases.emplace_back(new test_exl3_mul_mat_id(256, 256, 8, tile_words, codebook, 2, 1, 60));
+    }
+    for (int64_t n_tokens : {1, 3, 8, 33, 200, 512}) {
+        test_cases.emplace_back(new test_exl3_mul_mat_id(512, 768, 128, 64, 1, 8, n_tokens % 2 ? 1 : 8, n_tokens));
+    }
+    test_cases.emplace_back(new test_exl3_mul_mat_id(384, 256, 1, 64, 1, 1, 1, 100));
+    test_cases.emplace_back(new test_exl3_mul_mat_id(384, 256, 1, 64, 1, 1, 1, 5));
+    // the dot / GEMM switch at 4 rows per expert (128 x 4 pairs), 2 rows per expert on the dot path and 8 on the GEMM, at an
+    // expert shape of 2048 x 768
+    for (int64_t n_tokens : {32, 64, 65, 128, 129}) {
+        test_cases.emplace_back(new test_exl3_mul_mat_id(2048, 768, 128, 64, 1, 8, 8, n_tokens));
+    }
+    // GEMM products per expert, not per batch: at 512 tokens every expert here has about 32 rows, so hi + lo (NMSE ~1e-13,
+    // one product would be ~4e-8); one expert with 600 rows takes one product
+    test_cases.emplace_back(new test_exl3_mul_mat_id(2048, 768, 128, 64, 1, 8, 8, 512, false, 1e-10));
+    test_cases.emplace_back(new test_exl3_mul_mat_id(384, 256, 1, 64, 1, 1, 1, 600));
 
     // glu ops
     for (ggml_type type : {GGML_TYPE_F16, GGML_TYPE_F32, GGML_TYPE_BF16}) {
@@ -21609,6 +21664,22 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
     // EXL3 Qwen3.5-4B ffn_up (K = 4, mcg) at decode and ubatch rows
     for (int64_t rows : { 1, 512 }) {
         test_cases.emplace_back(new test_exl3_mul_mat(2560, 9216, 64, 1, {rows, 1}));
+    }
+    // EXL3 Qwen3.5-9B ffn (K = 4, mcg) and the q4_K mat-mul of the same shapes, decode, MTP-sized and ubatch rows
+    for (int64_t rows : { 1, 4, 8, 16, 32, 33, 64, 128, 512 }) {
+        test_cases.emplace_back(new test_exl3_mul_mat(4096, 12288, 64, 1, {rows, 1}));
+        test_cases.emplace_back(new test_exl3_mul_mat(12288, 4096, 64, 1, {rows, 1}));
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q4_K, GGML_TYPE_F32, 12288, rows, 4096, {1, 1}, {1, 1}));
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q4_K, GGML_TYPE_F32, 4096, rows, 12288, {1, 1}, {1, 1}));
+    }
+    // EXL3 experts (K = 4, mcg): 128 experts with 8 used (2048 x 768) and LFM2.5-8B-A1B (32 experts, 4 used, gate/up
+    // 2048 x 1792, down 1792 x 2048), decode, MTP-sized and ubatch tokens, on both sides of the dot / GEMM switch
+    for (int64_t n_tokens : { 1, 2, 4, 8, 16, 32, 128, 129, 512 }) {
+        test_cases.emplace_back(new test_exl3_mul_mat_id(2048, 768, 128, 64, 1, 8, 1, n_tokens));
+    }
+    for (int64_t n_tokens : { 1, 2, 4, 8, 16, 32, 64, 65, 96, 512 }) {
+        test_cases.emplace_back(new test_exl3_mul_mat_id(2048, 1792, 32, 64, 1, 4, 1, n_tokens));
+        test_cases.emplace_back(new test_exl3_mul_mat_id(1792, 2048, 32, 64, 1, 4, 4, n_tokens));
     }
 
     return test_cases;

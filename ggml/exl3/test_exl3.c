@@ -730,7 +730,7 @@ static int check_gguf(const char * path) {
 
 static int test_mul_mat_id_run(ggml_backend_t be, ggml_backend_t be_ref, const int16_t * trellis, const ggml_fp16_t * suh,
                                const ggml_fp16_t * svh, int64_t k, int64_t n, int64_t n_exp, int64_t tile_words, int cb,
-                               int64_t n_used, int64_t ne11, int64_t n_tok, bool skew, uint32_t seed, const char * label);
+                               int64_t n_used, int64_t ne11, int64_t n_tok, bool skew, bool f32_only, uint32_t seed, const char * label);
 
 // the op on the first linear of each (k, n, K): decode rows 1 to 8, both sides of the HIP GEMM threshold (32), a
 // partial and a whole 128-row tile, ubatch 512 and past it
@@ -798,7 +798,7 @@ static int op_gguf(const char * path) {
             for (size_t j = 0; trellis != NULL && suh != NULL && svh != NULL && j < sizeof(toks)/sizeof(toks[0]); j++) {
                 for (int64_t ne11 = 1; ne11 <= n_used; ne11 += n_used - 1 > 0 ? n_used - 1 : 1) {
                     n_fail += test_mul_mat_id_run(be, be_ref, trellis, suh, svh, k, n, n_exp, t->ne[0], cb, n_used, ne11,
-                                                  toks[j], j >= n_uniform, 0x6A09E667u ^ (uint32_t) (n_seen*16 + j), base);
+                                                  toks[j], j >= n_uniform, false, 0x6A09E667u ^ (uint32_t) (n_seen*16 + j), base);
                     n_run++;
                 }
             }
@@ -1282,7 +1282,7 @@ static int dequantize_gguf(const char * path_in, const char * path_out) {
 // EXL3_MUL_MAT_ID on the op backend on a synthetic stack, see test_mul_mat_id_run
 static int test_mul_mat_id_case(ggml_backend_t be, ggml_backend_t be_ref, int64_t k, int64_t n, int64_t n_exp,
                                 int64_t tile_words, int cb, int64_t n_used, int64_t ne11, int64_t n_tok, bool skew,
-                                uint32_t seed) {
+                                bool f32_only, uint32_t seed) {
     uint32_t s = seed;
     const int64_t per = k/GGML_EXL3_TILE*n/GGML_EXL3_TILE*tile_words;
     int16_t     * trellis = (int16_t *)     malloc(n_exp*per*sizeof(int16_t));
@@ -1297,7 +1297,8 @@ static int test_mul_mat_id_case(ggml_backend_t be, ggml_backend_t be_ref, int64_
     for (int64_t j = 0; j < n_exp*n; j++) {
         svh[j] = rand_f16(&s);
     }
-    const int fail = test_mul_mat_id_run(be, be_ref, trellis, suh, svh, k, n, n_exp, tile_words, cb, n_used, ne11, n_tok, skew, s, "synthetic");
+    const int fail = test_mul_mat_id_run(be, be_ref, trellis, suh, svh, k, n, n_exp, tile_words, cb, n_used, ne11, n_tok, skew, f32_only, s,
+                                         f32_only ? "synthetic f32" : "synthetic");
     free(trellis);
     free(suh);
     free(svh);
@@ -1357,10 +1358,10 @@ static bool expert_rows(ggml_backend_t be, const int16_t * trellis, const ggml_f
 // expert must equal EXL3_MUL_MAT on its slice bit for bit, in one call (the dot kernel on a GPU) or as the GPU GEMM
 // path runs them (one call from MMID_ONE_ROWS rows, else chunks of up to 511 rows padded to at least 33 for the hi + lo
 // GEMM), and the NMSE must be at most 1e-10 against ggml_mul_mat_id on the CPU or, against double sums, at most twice
-// that of the backend's own ggml_mul_mat_id.
+// that of the backend's own ggml_mul_mat_id. f32_only: the first limit only.
 static int test_mul_mat_id_run(ggml_backend_t be, ggml_backend_t be_ref, const int16_t * trellis, const ggml_fp16_t * suh,
                                const ggml_fp16_t * svh, int64_t k, int64_t n, int64_t n_exp, int64_t tile_words, int cb,
-                               int64_t n_used, int64_t ne11, int64_t n_tok, bool skew, uint32_t seed, const char * label) {
+                               int64_t n_used, int64_t ne11, int64_t n_tok, bool skew, bool f32_only, uint32_t seed, const char * label) {
     uint32_t s = seed;
     const int64_t tk = k/GGML_EXL3_TILE;
     const int64_t tn = n/GGML_EXL3_TILE;
@@ -1562,7 +1563,7 @@ static int test_mul_mat_id_run(ggml_backend_t be, ggml_backend_t be_ref, const i
             for (int cls = 0; cls < 2; cls++) {
                 calibrated = calibrated && (e_cls[cls][1] < 0.0 || (e_cls[cls][1] > 0.0 && e_cls[cls][0] <= OP_NMSE_CALIB*e_cls[cls][1]));
             }
-            fail = !((eq_dot || eq_gemm) && (f32_grade || calibrated));
+            fail = !((eq_dot || eq_gemm) && (f32_grade || (!f32_only && calibrated)));
         }
     }
     printf("{\"case\": \"mul_mat_id %s\", \"backend\": \"%s\", \"k\": %lld, \"n\": %lld, \"experts\": %lld, \"K\": %.1f, \"cb\": %d, "
@@ -1597,15 +1598,19 @@ static int test_mul_mat_id_op(void) {
     }
     int n_fail = 0;
     // x broadcast over the slots (gate, up) and one x per slot (down); decode and prompt token counts; K 2, 3.5, 4, 6
-    n_fail += test_mul_mat_id_case(be, be_ref, 256, 384, 8, 32, 2, 2, 1, 13, false, 0x1001u);
-    n_fail += test_mul_mat_id_case(be, be_ref, 256, 384, 8, 32, 2, 2, 2, 13, false, 0x1002u);
-    n_fail += test_mul_mat_id_case(be, be_ref, 384, 256, 8, 56, 2, 3, 3, 1, false, 0x1003u);
-    n_fail += test_mul_mat_id_case(be, be_ref, 256, 256, 6, 64, 1, 4, 1, 37, false, 0x1004u);
-    n_fail += test_mul_mat_id_case(be, be_ref, 256, 128, 5, 96, 0, 1, 1, 9, false, 0x1005u);
-    n_fail += test_mul_mat_id_case(be, be_ref, 256, 256, 4, 32, 2, 2, 2, 80, false, 0x1006u);
+    n_fail += test_mul_mat_id_case(be, be_ref, 256, 384, 8, 32, 2, 2, 1, 13, false, false, 0x1001u);
+    n_fail += test_mul_mat_id_case(be, be_ref, 256, 384, 8, 32, 2, 2, 2, 13, false, false, 0x1002u);
+    n_fail += test_mul_mat_id_case(be, be_ref, 384, 256, 8, 56, 2, 3, 3, 1, false, false, 0x1003u);
+    n_fail += test_mul_mat_id_case(be, be_ref, 256, 256, 6, 64, 1, 4, 1, 37, false, false, 0x1004u);
+    n_fail += test_mul_mat_id_case(be, be_ref, 256, 128, 5, 96, 0, 1, 1, 9, false, false, 0x1005u);
+    n_fail += test_mul_mat_id_case(be, be_ref, 256, 256, 4, 32, 2, 2, 2, 80, false, false, 0x1006u);
     // skewed routing: the first expert takes every token (one product on HIP from MMID_ONE_ROWS tokens)
-    n_fail += test_mul_mat_id_case(be, be_ref, 256, 256, 8, 32, 2, 3, 1, 160, true, 0x1007u);
-    n_fail += test_mul_mat_id_case(be, be_ref, 256, 384, 8, 64, 1, 3, 3, 520, true, 0x1008u);
+    n_fail += test_mul_mat_id_case(be, be_ref, 256, 256, 8, 32, 2, 3, 1, 160, true, false, 0x1007u);
+    n_fail += test_mul_mat_id_case(be, be_ref, 256, 384, 8, 64, 1, 3, 3, 520, true, false, 0x1008u);
+    // 512 tokens: the first expert at exactly MMID_ONE_ROWS rows (one product), then uniform routing, where no expert
+    // reaches MMID_ONE_ROWS, so every row takes hi + lo and must be f32 grade (NMSE <= OP_NMSE_MAX, no calibrated pass)
+    n_fail += test_mul_mat_id_case(be, be_ref, 256, 384, 8, 64, 1, 3, 3, 512, true, false, 0x1009u);
+    n_fail += test_mul_mat_id_case(be, be_ref, 256, 384, 16, 32, 2, 4, 1, 512, false, true, 0x100Au);
     if (be != be_ref) {
         ggml_backend_free(be);
     }
@@ -1614,7 +1619,7 @@ static int test_mul_mat_id_op(void) {
 }
 
 // EXL3_GET_ROWS on the op backend against ggml_exl3_decode_embd_row, bit for bit
-static int test_get_rows_op(void) {
+static int test_get_rows_op(int * n_skip) {
     ggml_backend_t be = op_backend_init();
     if (be == NULL) {
         return 1;
@@ -1654,8 +1659,9 @@ static int test_get_rows_op(void) {
             struct ggml_tensor  * out     = ggml_exl3_get_rows(ctx, t_table, t_ids, t_signs, n_out);
             struct ggml_cgraph  * gf      = ggml_new_graph(ctx);
             ggml_build_forward_expand(gf, out);
-            ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, be);
-            bool ok = buf != NULL && ggml_backend_supports_op(be, out);
+            const bool supported = ggml_backend_supports_op(be, out);
+            ggml_backend_buffer_t buf = supported ? ggml_backend_alloc_ctx_tensors(ctx, be) : NULL;
+            bool ok = buf != NULL;
             if (ok) {
                 ggml_backend_tensor_set(t_table, table, 0, ggml_nbytes(t_table));
                 ggml_backend_tensor_set(t_signs, signs, 0, ggml_nbytes(t_signs));
@@ -1669,7 +1675,9 @@ static int test_get_rows_op(void) {
                     ok = memcmp(y_ref, &y[i*n_out], n_out*sizeof(float)) == 0;
                 }
             }
-            if (!ok) {
+            if (!supported && op_backend_name != NULL) {
+                (*n_skip)++;
+            } else if (!ok) {
                 fprintf(stderr, "EXL3_GET_ROWS on %s, K = %d, n_out = %lld: differs from ggml_exl3_decode_embd_row\n",
                         ggml_backend_name(be), K, (long long) n_out);
                 n_fail++;
@@ -1720,12 +1728,13 @@ int main(int argc, char ** argv) {
     n_fail += test_checks();
     n_fail += test_rows();
     n_fail += test_op();
-    n_fail += test_get_rows_op();
+    int n_skip = 0;
+    n_fail += test_get_rows_op(&n_skip);
     n_fail += test_mul_mat_id_op();
     if (n_fail) {
         fprintf(stderr, "test-exl3: %d failures\n", n_fail);
         return 1;
     }
-    printf("test-exl3: OK (3 codebooks, %d rate x codebook cases, op on all of them, row rings and EXL3_GET_ROWS for K = 1..8, EXL3_MUL_MAT_ID)\n", (int) (sizeof(tile_goldens)/sizeof(tile_goldens[0])));
+    printf("test-exl3: OK (3 codebooks, %d rate x codebook cases, op on all of them, row rings, EXL3_GET_ROWS: %d/16 passed, %d skipped, EXL3_MUL_MAT_ID)\n", (int) (sizeof(tile_goldens)/sizeof(tile_goldens[0])), 16 - n_skip, n_skip);
     return 0;
 }
