@@ -32,6 +32,9 @@ config.decl @ggml.flash_attn.qt : %value: index where [range(%value, 1, 8)]
 config.decl @ggml.flash_attn.prefetch : %value: index where [range(%value, 0, 1)]
 // 1 means that Toeplitz tiles get the bias from matrix products. Needs bias_mm, the tile classes and at most 18 waves.
 config.decl @ggml.flash_attn.toep : %value: index where [range(%value, 0, 1)]
+// 1 means that flash_attn_ext_far_f16.loom does the far keys after this kernel: their act bits are 0 in the classes, and the
+// kernel stores m and l of each row to range before r_off for the merge.
+config.decl @ggml.flash_attn.far : %value: index where [range(%value, 0, 1)]
 
 // Mask and indexed bias of key kc of the row, -1e30 if ok is false. mb, ib and tb point to the rows of a valid query and kc < n_kv,
 // thus the mask and index loads are in their bindings. The bin is clamped into the table row.
@@ -1964,6 +1967,31 @@ kernel.def target(@ggml_wave32) export("ggml_flash_attn_ext_f32_f16_tile") @ggml
   %g0 = scalar.divf %em, %l_safe : f32
   %g = scf.select %l_pos, %g0, %zero_f32 : f32
   %g8 = vector.splat %g : vector<8xf32>
+
+  // With far: m minus the bias of a plain tile and the sum l of the row (with the sink) go to the far slot.
+  // flash_attn_ext_far_f16.loom merges the far keys into dst after this kernel.
+  %far_cfg = config.get @ggml.flash_attn.far : index
+  %far_on = index.cmp ne, %far_cfg, %c0 : index
+  %far_st = scalar.andi %far_on, %rv : i1
+  %lo_lane = index.cmp eq, %lane_half, %c0 : index
+  %far_st2 = scalar.andi %far_st, %lo_lane : i1
+  scf.if %far_st2 {
+    %c2f = index.constant 2 : index
+    %c1024f = index.constant 1024 : index
+    %r_hdr = index.assume %r_off [range(%r_off, 1026, 2147483647)] : index
+    %fm_view = buffer.view %range[%zero] : buffer -> view<[%r_hdr]xf32>
+    %fq0 = index.add %qf_s, %tok : index
+    %fq1 = index.mul %fq0, %n_head : index
+    %fq = index.add %fq1, %head : index
+    %fml0 = index.mul %fq, %c2f : index
+    %fml1 = index.add %fml0, %c1024f : index
+    %fmi = index.assume %fml1 [range(%fml1, 0, 2147483645), lt(%fml1, %r_hdr)] : index
+    %fli0 = index.add %fml1, %c1 : index
+    %fli = index.assume %fli0 [range(%fli0, 0, 2147483646), lt(%fli0, %r_hdr)] : index
+    %m_rel = scalar.subf %m_all, %crow : f32
+    view.store %m_rel, %fm_view[%fmi] : f32, view<[%r_hdr]xf32>
+    view.store %l_all, %fm_view[%fli] : f32, view<[%r_hdr]xf32>
+  }
 
   // O^T: the lane holds channels 16 c + 2 i + half of its query. dst holds all rows of the valid queries.
   scf.if %rv {

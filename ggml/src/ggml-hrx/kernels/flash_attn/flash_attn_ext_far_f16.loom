@@ -1,0 +1,1104 @@
+// Far part of FLASH_ATTN_EXT for long causal KV with an indexed bias, d_k = d_v = 128, 3 heads a KV head, wave32.
+// Port of g_ink_attention_flash2_far of the Loom Inkling 2 program (hrx-loom 0.3.0). The far keys of a group of 128 queries
+// are the leading keys that are plain for all its rows (mask 0, last bin: flash_attn_ext_range_f16.loom), cut to a multiple of 64.
+// They need no mask and no bias loads: the bias of the last bin is the same for all of them, and the tile kernel adds it.
+// The far slot (i32 words): F of group g at g, m and l of the tile kernel for query q and head h at 1024 + 2 (q n_head + h), m and l
+// of the far keys from ml_off on in the same order, the classes from f_off.
+
+target.decl @ggml_wave32
+
+// Heads of the node: the dst row pitch is 128 n_head floats, a constant for the fragment stores.
+config.decl @ggml.flash_attn.n_head : %value: index where [range(%value, 3, 192)]
+
+// Copies the classes of the 8 block rows of group g to the far slot and clears the act bits of the far tiles of the rows.
+// One sequence and one mask head row. A group with rows past n_q gets F = 0.
+kernel.def target(@ggml_wave32) export("ggml_flash_attn_ext_far_prep") @ggml_flash_attn_ext_far_prep(%n_groups: index) {
+  %one = index.constant 1 : index
+  %wg_size = index.constant 256 : index
+  kernel.launch.config workgroups(%n_groups, %one, %one) workgroup_size(%wg_size, %one, %one) : index
+} launch(%n_kv_in: index, %n_q_in: index, %n_qb_in: index, %n_words_in: index, %r_span_in: index, %f_off_in: index, %f_span_in: index, %range: buffer, %far: buffer) {
+  %n_kv = index.assume %n_kv_in [range(%n_kv_in, 1, 2147483647)] : index
+  %n_q = index.assume %n_q_in [range(%n_q_in, 1, 2147483647)] : index
+  %n_qb = index.assume %n_qb_in [range(%n_qb_in, 1, 2147483647)] : index
+  %n_words = index.assume %n_words_in [range(%n_words_in, 1, 64)] : index
+  %r_span = index.assume %r_span_in [range(%r_span_in, 2, 2147483647)] : index
+  %f_off = index.assume %f_off_in [range(%f_off_in, 1024, 2147483647)] : index
+  %f_span = index.assume %f_span_in [range(%f_span_in, 1025, 2147483647)] : index
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c2 = index.constant 2 : index
+  %c4 = index.constant 4 : index
+  %c8 = index.constant 8 : index
+  %c31 = index.constant 31 : index
+  %c32 = index.constant 32 : index
+  %c128 = index.constant 128 : index
+  %c256 = index.constant 256 : index
+  %zero = index.constant 0 : offset
+  %zero_i32 = scalar.constant 0 : i32
+  %one_i32 = scalar.constant 1 : i32
+  %all_i32 = scalar.constant -1 : i32
+  %g = kernel.workgroup.id<x> : index
+  %t0 = kernel.workitem.id<x> : index
+  %t = index.assume %t0 [range(%t0, 0, 255)] : index
+  %r_view = buffer.view %range[%zero] : buffer -> view<[%r_span]xi32>
+  %f_view = buffer.view %far[%zero] : buffer -> view<[%f_span]xi32>
+  %r_top = index.sub %r_span, %c1 : index
+  %f_top = index.sub %f_span, %c1 : index
+  %kv_round = index.add %n_kv, %c31 : index
+  %n_kt = index.div %kv_round, %c32 : index
+  %rs = index.mul %n_qb, %n_words : index
+  %b0 = index.mul %g, %c8 : index
+  %g1 = index.add %g, %c1 : index
+  %q_end = index.mul %g1, %c128 : index
+  %full_grp = index.cmp ule, %q_end, %n_q : index
+
+  // The first tile that is not plain in a row of the group (plain: act and not mix).
+  %n_kt_i32 = index.cast %n_kt : index to i32
+  %first = scf.for %tt = [%t to %n_kt step %c256](%fa = %n_kt_i32 : i32) -> (i32) {
+    %tw = index.div %tt, %c32 : index
+    %tb = index.rem %tt, %c32 : index
+    %tb_i32 = index.cast %tb : index to i32
+    %pl = scf.for %bi = [%c0 to %c8 step %c1](%pa = %one_i32 : i32) -> (i32) {
+      %b = index.add %b0, %bi : index
+      %b_c = index.min %b, %n_qb : index
+      %ra0 = index.mul %b_c, %n_words : index
+      %ra1 = index.add %ra0, %tw : index
+      %ra2 = index.min %ra1, %r_top : index
+      %ra = index.assume %ra2 [lt(%ra2, %r_span)] : index
+      %rm1 = index.add %ra1, %rs : index
+      %rm2 = index.min %rm1, %r_top : index
+      %rm = index.assume %rm2 [lt(%rm2, %r_span)] : index
+      %aw = view.load %r_view[%ra] : view<[%r_span]xi32> -> i32
+      %mw = view.load %r_view[%rm] : view<[%r_span]xi32> -> i32
+      %nm = scalar.xori %mw, %all_i32 : i32
+      %pw = scalar.andi %aw, %nm : i32
+      %ps = scalar.shrui %pw, %tb_i32 : i32
+      %pb = scalar.andi %ps, %one_i32 : i32
+      %b_in = index.cmp ult, %b, %n_qb : index
+      %pb2 = scf.select %b_in, %pb, %one_i32 : i32
+      %pn = scalar.andi %pa, %pb2 : i32
+      scf.yield %pn : i32
+    }
+    %np = scalar.cmpi eq, %pl, %zero_i32 : i32
+    %tt_i32 = index.cast %tt : index to i32
+    %cand = scf.select %np, %tt_i32, %n_kt_i32 : i32
+    %fn = scalar.minsi %fa, %cand : i32
+    scf.yield %fn : i32
+  }
+  %first_all = kernel.workgroup.reduce<minsi> %first : i32
+  %ft_half = scalar.shrui %first_all, %one_i32 : i32
+  %ft_even = scalar.shli %ft_half, %one_i32 : i32
+  %ft = scf.select %full_grp, %ft_even, %zero_i32 : i32
+  %is_first = index.cmp eq, %t, %c0 : index
+  scf.if %is_first {
+    %five = scalar.constant 5 : i32
+    %f_keys = scalar.shli %ft, %five : i32
+    %gi = index.assume %g [lt(%g, %f_span)] : index
+    view.store %f_keys, %f_view[%gi] : i32, view<[%f_span]xi32>
+  }
+
+  // The act, mix, toe and full words of the rows. Act loses the bits of the far tiles.
+  %n_w8 = index.mul %n_words, %c8 : index
+  %n_cw = index.mul %n_w8, %c4 : index
+  scf.for %e = [%t to %n_cw step %c256] {
+    %cls = index.div %e, %n_w8 : index
+    %ew = index.rem %e, %n_w8 : index
+    %bi = index.div %ew, %n_words : index
+    %w = index.rem %ew, %n_words : index
+    %b = index.add %b0, %bi : index
+    %b_in = index.cmp ult, %b, %n_qb : index
+    scf.if %b_in {
+      %s0 = index.mul %b, %n_words : index
+      %s1 = index.add %s0, %w : index
+      %s2 = index.mul %cls, %rs : index
+      %s3 = index.add %s1, %s2 : index
+      %s4 = index.min %s3, %r_top : index
+      %si = index.assume %s4 [lt(%s4, %r_span)] : index
+      %x = view.load %r_view[%si] : view<[%r_span]xi32> -> i32
+      %w32 = index.mul %w, %c32 : index
+      %w32_i32 = index.cast %w32 : index to i32
+      %lo = scalar.subi %ft, %w32_i32 : i32
+      %c32_i32 = scalar.constant 32 : i32
+      %lo_c0 = scalar.maxsi %lo, %zero_i32 : i32
+      %lo_c = scalar.minsi %lo_c0, %c32_i32 : i32
+      %lo_full = scalar.cmpi eq, %lo_c, %c32_i32 : i32
+      %c31_i32 = scalar.constant 31 : i32
+      %lo_s = scalar.minsi %lo_c, %c31_i32 : i32
+      %bit = scalar.shli %one_i32, %lo_s : i32
+      %part = scalar.subi %bit, %one_i32 : i32
+      %clr = scf.select %lo_full, %all_i32, %part : i32
+      %keep = scalar.xori %clr, %all_i32 : i32
+      %xa = scalar.andi %x, %keep : i32
+      %is_act = index.cmp eq, %cls, %c0 : index
+      %y = scf.select %is_act, %xa, %x : i32
+      %d0 = index.add %s3, %f_off : index
+      %d1 = index.min %d0, %f_top : index
+      %di = index.assume %d1 [lt(%d1, %f_span)] : index
+      view.store %y, %f_view[%di] : i32, view<[%f_span]xi32>
+    }
+  }
+  // The e values of the Toeplitz tiles of the rows.
+  %n_ew0 = index.mul %n_w8, %c32 : index
+  %rs4 = index.mul %rs, %c4 : index
+  scf.for %e2 = [%t to %n_ew0 step %c256] {
+    %ew32 = index.mul %n_words, %c32 : index
+    %bi = index.div %e2, %ew32 : index
+    %rest = index.rem %e2, %ew32 : index
+    %b = index.add %b0, %bi : index
+    %b_in = index.cmp ult, %b, %n_qb : index
+    scf.if %b_in {
+      %s0 = index.mul %b, %ew32 : index
+      %s1 = index.add %s0, %rest : index
+      %s3 = index.add %s1, %rs4 : index
+      %s4 = index.min %s3, %r_top : index
+      %si = index.assume %s4 [lt(%s4, %r_span)] : index
+      %x = view.load %r_view[%si] : view<[%r_span]xi32> -> i32
+      %d0 = index.add %s3, %f_off : index
+      %d1 = index.min %d0, %f_top : index
+      %di = index.assume %d1 [lt(%d1, %f_span)] : index
+      view.store %x, %f_view[%di] : i32, view<[%f_span]xi32>
+    }
+  }
+  kernel.return
+}
+
+// 16 values of a row from base, scaled. The loads are clamped into the binding. A row past n_q gets 0.
+func.def inline @ggml_hrx_far_load16(%q_view: view<[%q_span]xf32>, %q_span: index, %q_top: index, %base: index, %rv: i1, %scale: f32) -> (vector<16xf32>) {
+  %c1 = index.constant 1 : index
+  %c2 = index.constant 2 : index
+  %c3 = index.constant 3 : index
+  %c4 = index.constant 4 : index
+  %c5 = index.constant 5 : index
+  %c6 = index.constant 6 : index
+  %c7 = index.constant 7 : index
+  %c8 = index.constant 8 : index
+  %c9 = index.constant 9 : index
+  %c10 = index.constant 10 : index
+  %c11 = index.constant 11 : index
+  %c12 = index.constant 12 : index
+  %c13 = index.constant 13 : index
+  %c14 = index.constant 14 : index
+  %c15 = index.constant 15 : index
+  %r0_1 = index.assume %base [range(%base, 0, 2147483646)] : index
+  %r0_2 = index.min %r0_1, %q_top : index
+  %r0 = index.assume %r0_2 [lt(%r0_2, %q_span)] : index
+  %x0 = view.load %q_view[%r0] : view<[%q_span]xf32> -> f32
+  %s0 = scalar.mulf %x0, %scale : f32
+  %r1_0 = index.add %base, %c1 : index
+  %r1_1 = index.assume %r1_0 [range(%r1_0, 0, 2147483646)] : index
+  %r1_2 = index.min %r1_1, %q_top : index
+  %r1 = index.assume %r1_2 [lt(%r1_2, %q_span)] : index
+  %x1 = view.load %q_view[%r1] : view<[%q_span]xf32> -> f32
+  %s1 = scalar.mulf %x1, %scale : f32
+  %r2_0 = index.add %base, %c2 : index
+  %r2_1 = index.assume %r2_0 [range(%r2_0, 0, 2147483646)] : index
+  %r2_2 = index.min %r2_1, %q_top : index
+  %r2 = index.assume %r2_2 [lt(%r2_2, %q_span)] : index
+  %x2 = view.load %q_view[%r2] : view<[%q_span]xf32> -> f32
+  %s2 = scalar.mulf %x2, %scale : f32
+  %r3_0 = index.add %base, %c3 : index
+  %r3_1 = index.assume %r3_0 [range(%r3_0, 0, 2147483646)] : index
+  %r3_2 = index.min %r3_1, %q_top : index
+  %r3 = index.assume %r3_2 [lt(%r3_2, %q_span)] : index
+  %x3 = view.load %q_view[%r3] : view<[%q_span]xf32> -> f32
+  %s3 = scalar.mulf %x3, %scale : f32
+  %r4_0 = index.add %base, %c4 : index
+  %r4_1 = index.assume %r4_0 [range(%r4_0, 0, 2147483646)] : index
+  %r4_2 = index.min %r4_1, %q_top : index
+  %r4 = index.assume %r4_2 [lt(%r4_2, %q_span)] : index
+  %x4 = view.load %q_view[%r4] : view<[%q_span]xf32> -> f32
+  %s4 = scalar.mulf %x4, %scale : f32
+  %r5_0 = index.add %base, %c5 : index
+  %r5_1 = index.assume %r5_0 [range(%r5_0, 0, 2147483646)] : index
+  %r5_2 = index.min %r5_1, %q_top : index
+  %r5 = index.assume %r5_2 [lt(%r5_2, %q_span)] : index
+  %x5 = view.load %q_view[%r5] : view<[%q_span]xf32> -> f32
+  %s5 = scalar.mulf %x5, %scale : f32
+  %r6_0 = index.add %base, %c6 : index
+  %r6_1 = index.assume %r6_0 [range(%r6_0, 0, 2147483646)] : index
+  %r6_2 = index.min %r6_1, %q_top : index
+  %r6 = index.assume %r6_2 [lt(%r6_2, %q_span)] : index
+  %x6 = view.load %q_view[%r6] : view<[%q_span]xf32> -> f32
+  %s6 = scalar.mulf %x6, %scale : f32
+  %r7_0 = index.add %base, %c7 : index
+  %r7_1 = index.assume %r7_0 [range(%r7_0, 0, 2147483646)] : index
+  %r7_2 = index.min %r7_1, %q_top : index
+  %r7 = index.assume %r7_2 [lt(%r7_2, %q_span)] : index
+  %x7 = view.load %q_view[%r7] : view<[%q_span]xf32> -> f32
+  %s7 = scalar.mulf %x7, %scale : f32
+  %r8_0 = index.add %base, %c8 : index
+  %r8_1 = index.assume %r8_0 [range(%r8_0, 0, 2147483646)] : index
+  %r8_2 = index.min %r8_1, %q_top : index
+  %r8 = index.assume %r8_2 [lt(%r8_2, %q_span)] : index
+  %x8 = view.load %q_view[%r8] : view<[%q_span]xf32> -> f32
+  %s8 = scalar.mulf %x8, %scale : f32
+  %r9_0 = index.add %base, %c9 : index
+  %r9_1 = index.assume %r9_0 [range(%r9_0, 0, 2147483646)] : index
+  %r9_2 = index.min %r9_1, %q_top : index
+  %r9 = index.assume %r9_2 [lt(%r9_2, %q_span)] : index
+  %x9 = view.load %q_view[%r9] : view<[%q_span]xf32> -> f32
+  %s9 = scalar.mulf %x9, %scale : f32
+  %r10_0 = index.add %base, %c10 : index
+  %r10_1 = index.assume %r10_0 [range(%r10_0, 0, 2147483646)] : index
+  %r10_2 = index.min %r10_1, %q_top : index
+  %r10 = index.assume %r10_2 [lt(%r10_2, %q_span)] : index
+  %x10 = view.load %q_view[%r10] : view<[%q_span]xf32> -> f32
+  %s10 = scalar.mulf %x10, %scale : f32
+  %r11_0 = index.add %base, %c11 : index
+  %r11_1 = index.assume %r11_0 [range(%r11_0, 0, 2147483646)] : index
+  %r11_2 = index.min %r11_1, %q_top : index
+  %r11 = index.assume %r11_2 [lt(%r11_2, %q_span)] : index
+  %x11 = view.load %q_view[%r11] : view<[%q_span]xf32> -> f32
+  %s11 = scalar.mulf %x11, %scale : f32
+  %r12_0 = index.add %base, %c12 : index
+  %r12_1 = index.assume %r12_0 [range(%r12_0, 0, 2147483646)] : index
+  %r12_2 = index.min %r12_1, %q_top : index
+  %r12 = index.assume %r12_2 [lt(%r12_2, %q_span)] : index
+  %x12 = view.load %q_view[%r12] : view<[%q_span]xf32> -> f32
+  %s12 = scalar.mulf %x12, %scale : f32
+  %r13_0 = index.add %base, %c13 : index
+  %r13_1 = index.assume %r13_0 [range(%r13_0, 0, 2147483646)] : index
+  %r13_2 = index.min %r13_1, %q_top : index
+  %r13 = index.assume %r13_2 [lt(%r13_2, %q_span)] : index
+  %x13 = view.load %q_view[%r13] : view<[%q_span]xf32> -> f32
+  %s13 = scalar.mulf %x13, %scale : f32
+  %r14_0 = index.add %base, %c14 : index
+  %r14_1 = index.assume %r14_0 [range(%r14_0, 0, 2147483646)] : index
+  %r14_2 = index.min %r14_1, %q_top : index
+  %r14 = index.assume %r14_2 [lt(%r14_2, %q_span)] : index
+  %x14 = view.load %q_view[%r14] : view<[%q_span]xf32> -> f32
+  %s14 = scalar.mulf %x14, %scale : f32
+  %r15_0 = index.add %base, %c15 : index
+  %r15_1 = index.assume %r15_0 [range(%r15_0, 0, 2147483646)] : index
+  %r15_2 = index.min %r15_1, %q_top : index
+  %r15 = index.assume %r15_2 [lt(%r15_2, %q_span)] : index
+  %x15 = view.load %q_view[%r15] : view<[%q_span]xf32> -> f32
+  %s15 = scalar.mulf %x15, %scale : f32
+  %v = vector.from_elements %s0, %s1, %s2, %s3, %s4, %s5, %s6, %s7, %s8, %s9, %s10, %s11, %s12, %s13, %s14, %s15 : vector<16xf32>
+  %zero16 = vector.splatf 0.0 : vector<16xf32>
+  %vz = scf.select %rv, %v, %zero16 : vector<16xf32>
+  func.return %vz : vector<16xf32>
+}
+
+// 16 channels of a query, scaled and rounded to f16.
+func.def inline @ggml_hrx_far_q16(%q_view: view<[%q_span]xf32>, %q_span: index, %q_top: index, %base: index, %scale: f32) -> (vector<16xf16>) {
+  %rv = scalar.constant true : i1
+  %v = func.call @ggml_hrx_far_load16(%q_view, %q_span, %q_top, %base, %rv, %scale) : (view<[%q_span]xf32>, index, index, index, i1, f32) -> (vector<16xf32>)
+  %h = vector.fptrunc %v : vector<16xf32> to vector<16xf16>
+  func.return %h : vector<16xf16>
+}
+
+// Workgroup: 128 queries (8 tiles of 16) x 3 heads of KV head y, 24 waves. Groups run from the last (longest) to the first.
+// Keys [0, F) in steps of 64. Writes the O of the far keys without normalisation to fo (dst layout), and m (natural log units) and l to the far
+// slot from ml_off. A group with F = 0 writes nothing.
+kernel.def target(@ggml_wave32) export("ggml_flash_attn_ext_far_f16") @ggml_flash_attn_ext_far_f16(%n_groups: index, %n_kvh: index) {
+  %one = index.constant 1 : index
+  %lanes = index.constant 768 : index
+  kernel.launch.config workgroups(%n_groups, %n_kvh, %one) workgroup_size(%lanes, %one, %one) : index
+} launch(%n_groups_in: index, %n_head_in: index, %q_s1_in: index, %q_s2_in: index, %q_span_in: index, %k_s1_in: index, %k_s2_in: index, %v_s1_in: index, %v_s2_in: index, %ml_off_in: index, %scale_bits: index, %f_span_in: index, %q: buffer, %k: buffer, %v: buffer, %fo: buffer, %far: buffer) {
+  %n_groups = index.assume %n_groups_in [range(%n_groups_in, 1, 1024)] : index
+  %n_head = index.assume %n_head_in [range(%n_head_in, 3, 2147483647)] : index
+  %q_s1 = index.assume %q_s1_in [range(%q_s1_in, 0, 2147483647)] : index
+  %q_s2 = index.assume %q_s2_in [range(%q_s2_in, 0, 2147483647)] : index
+  %q_span = index.assume %q_span_in [range(%q_span_in, 1, 2147483647)] : index
+  %k_s1 = index.assume %k_s1_in [range(%k_s1_in, 0, 16777216), multiple_of(%k_s1_in, 8)] : index
+  %k_s2 = index.assume %k_s2_in [range(%k_s2_in, 0, 2147483647), multiple_of(%k_s2_in, 8)] : index
+  %v_s1 = index.assume %v_s1_in [range(%v_s1_in, 0, 16777216), multiple_of(%v_s1_in, 8)] : index
+  %v_s2 = index.assume %v_s2_in [range(%v_s2_in, 0, 2147483647), multiple_of(%v_s2_in, 8)] : index
+  %ml_off = index.assume %ml_off_in [range(%ml_off_in, 1024, 2147483647)] : index
+  %f_span = index.assume %f_span_in [range(%f_span_in, 1025, 2147483647)] : index
+  %origin = index.constant 0 : offset
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c2 = index.constant 2 : index
+  %c3 = index.constant 3 : index
+  %c4 = index.constant 4 : index
+  %c8 = index.constant 8 : index
+  %c16 = index.constant 16 : index
+  %c32 = index.constant 32 : index
+  %c64 = index.constant 64 : index
+  %c128 = index.constant 128 : index
+  %c1024 = index.constant 1024 : index
+  %c0_i32 = scalar.constant 0 : i32
+  %wgx = kernel.workgroup.id<x> : index
+  %kv_id = kernel.workgroup.id<y> : index
+  %g_m1 = index.sub %n_groups, %c1 : index
+  %g_raw = index.sub %g_m1, %wgx : index
+  %grp = index.assume %g_raw [range(%g_raw, 0, 1023)] : index
+  %f_view = buffer.view %far[%origin] : buffer -> view<[%f_span]xi32>
+  %fv_view = buffer.view %far[%origin] : buffer -> view<[%f_span]xf32>
+  %grp_i = index.assume %grp [lt(%grp, %f_span)] : index
+  %F_r = view.load %f_view[%grp_i] : view<[%f_span]xi32> -> i32
+  %F_b = kernel.subgroup.broadcast.first %F_r : i32
+  %F_a = scalar.assume %F_b [range(%F_b, 0, 2147483584)] : i32
+  %F = index.cast %F_a : i32 to index
+  %nSteps0 = index.div %F, %c64 : index
+  %live = index.cmp ugt, %nSteps0, %c0 : index
+  scf.if %live {
+    %nSteps = index.assume %nSteps0 [range(%nSteps0, 1, 33554431)] : index
+    %wave_id = kernel.subgroup.id : index
+    %wave_all = index.assume %wave_id [range(%wave_id, 0, 23)] : index
+    %sub = index.div %wave_all, %c3 : index
+    %wave = index.rem %wave_all, %c3 : index
+    %head_v = index.mul %kv_id, %c3 : index
+    %head = index.add %head_v, %wave : index
+    %lane_id = kernel.subgroup.lane.id : index
+    %lane = index.assume %lane_id [range(%lane_id, 0, 31)] : index
+    %lane_col = index.rem %lane, %c16 : index
+    %lane_half = index.div %lane, %c16 : index
+    %hi_half = index.cmp ne, %lane_half, %c0 : index
+    %g128 = index.mul %grp, %c128 : index
+    %s16 = index.mul %sub, %c16 : index
+    %first_token = index.add %g128, %s16 : index
+    %q_token = index.add %first_token, %lane_col : index
+
+    %k_noalias, %v_noalias = buffer.assume.noalias %k, %v : buffer, buffer
+    %k_aligned = buffer.assume.alignment %k_noalias {minimum_alignment = 16} : buffer
+    %v_aligned = buffer.assume.alignment %v_noalias {minimum_alignment = 16} : buffer
+    %k_head = index.mul %kv_id, %k_s2 : index
+    %v_head = index.mul %kv_id, %v_s2 : index
+
+    // K 64 x 128 (17,408 B) and V^T 128 x 64 (18,432 B) tiles, rows padded by 8 halves.
+    %k_bytes = index.constant 17408 : offset
+    %k_tile = buffer.alloca<workgroup> align(16) %k_bytes : buffer
+    %k_view = buffer.view %k_tile[%origin] : buffer -> view<64x136xf16>
+    %vt_bytes = index.constant 18432 : offset
+    %vt_tile = buffer.alloca<workgroup> align(16) %vt_bytes : buffer
+    %vt_view = buffer.view %vt_tile[%origin] : buffer -> view<128x72xf16>
+    %vt_i32_v = buffer.view %vt_tile[%origin] : buffer -> view<128x36xi32>
+
+    // Waves 0-15 load: wave w takes keys 4 w + lane % 4 of K, channels 8 (lane / 4) and 64 more, and keys 2 p and 2 p + 1 of V
+    // with p = lane % 16 + 16 (w >= 8), channels 8 (2 (w % 8) + lane / 16). Waves 16-23 load as wave 0 and do not store.
+    %is_ld16 = index.cmp ult, %wave_all, %c16 : index
+    %w16_s = scf.select %is_ld16, %wave_all, %c0 : index
+    %w16 = index.assume %w16_s [range(%w16_s, 0, 15)] : index
+    %l_m4 = index.rem %lane, %c4 : index
+    %l_d4 = index.div %lane, %c4 : index
+    %key_k_v = index.madd %w16, %c4, %l_m4 : index
+    %key_k = index.assume %key_k_v [range(%key_k_v, 0, 63)] : index
+    %k_d0_v = index.mul %l_d4, %c8 : index
+    %k_d0 = index.assume %k_d0_v [range(%k_d0_v, 0, 56), multiple_of(%k_d0_v, 8)] : index
+    %k_d1_v = index.add %k_d0, %c64 : index
+    %k_d1 = index.assume %k_d1_v [range(%k_d1_v, 64, 120), multiple_of(%k_d1_v, 8)] : index
+    %wv_lo = index.rem %w16, %c8 : index
+    %wv_hi = index.cmp uge, %w16, %c8 : index
+    %v_pair0 = index.assume %lane_col [range(%lane_col, 0, 15)] : index
+    %v_pair_hi_v = index.add %v_pair0, %c16 : index
+    %v_pair_sel = scf.select %wv_hi, %v_pair_hi_v, %v_pair0 : index
+    %v_pair = index.assume %v_pair_sel [range(%v_pair_sel, 0, 31)] : index
+    %v_hf = index.assume %lane_half [range(%lane_half, 0, 1)] : index
+    %v_ch_v = index.madd %wv_lo, %c2, %v_hf : index
+    %v_ch = index.assume %v_ch_v [range(%v_ch_v, 0, 15)] : index
+    %v_dim0_v = index.mul %v_ch, %c8 : index
+    %v_dim0 = index.assume %v_dim0_v [range(%v_dim0_v, 0, 120), multiple_of(%v_dim0_v, 8)] : index
+    %v_key0 = index.mul %v_pair, %c2 : index
+
+    // Q scaled by scale log2(e): the scores go to exp2.
+    %scale_i32 = index.cast %scale_bits : index to i32
+    %scale_ivec = vector.from_elements %scale_i32 : vector<1xi32>
+    %scale_fvec = vector.bitcast %scale_ivec : vector<1xi32> to vector<1xf32>
+    %scale = vector.extract %scale_fvec[0] : vector<1xf32> -> f32
+    %log2e = scalar.constant 1.4426950408889634 : f32
+    %scale2 = scalar.mulf %scale, %log2e : f32
+    %q_view = buffer.view %q[%origin] : buffer -> view<[%q_span]xf32>
+    %q_top = index.sub %q_span, %c1 : index
+    %q_o1 = index.mul %q_token, %q_s1 : index
+    %q_o2 = index.mul %head, %q_s2 : index
+    %q_base = index.add %q_o1, %q_o2 : index
+    %qb0 = index.add %q_base, %c0 : index
+    %qh0 = func.call @ggml_hrx_far_q16(%q_view, %q_span, %q_top, %qb0, %scale2) : (view<[%q_span]xf32>, index, index, index, f32) -> (vector<16xf16>)
+    %qf0 = vector.fragment<rhs> %qh0 shape [%c16, %c16] : vector<16xf16>
+    %qb1 = index.add %q_base, %c16 : index
+    %qh1 = func.call @ggml_hrx_far_q16(%q_view, %q_span, %q_top, %qb1, %scale2) : (view<[%q_span]xf32>, index, index, index, f32) -> (vector<16xf16>)
+    %qf1 = vector.fragment<rhs> %qh1 shape [%c16, %c16] : vector<16xf16>
+    %qb2 = index.add %q_base, %c32 : index
+    %qh2 = func.call @ggml_hrx_far_q16(%q_view, %q_span, %q_top, %qb2, %scale2) : (view<[%q_span]xf32>, index, index, index, f32) -> (vector<16xf16>)
+    %qf2 = vector.fragment<rhs> %qh2 shape [%c16, %c16] : vector<16xf16>
+    %c48q = index.constant 48 : index
+    %qb3 = index.add %q_base, %c48q : index
+    %qh3 = func.call @ggml_hrx_far_q16(%q_view, %q_span, %q_top, %qb3, %scale2) : (view<[%q_span]xf32>, index, index, index, f32) -> (vector<16xf16>)
+    %qf3 = vector.fragment<rhs> %qh3 shape [%c16, %c16] : vector<16xf16>
+    %qb4 = index.add %q_base, %c64 : index
+    %qh4 = func.call @ggml_hrx_far_q16(%q_view, %q_span, %q_top, %qb4, %scale2) : (view<[%q_span]xf32>, index, index, index, f32) -> (vector<16xf16>)
+    %qf4 = vector.fragment<rhs> %qh4 shape [%c16, %c16] : vector<16xf16>
+    %c80q = index.constant 80 : index
+    %qb5 = index.add %q_base, %c80q : index
+    %qh5 = func.call @ggml_hrx_far_q16(%q_view, %q_span, %q_top, %qb5, %scale2) : (view<[%q_span]xf32>, index, index, index, f32) -> (vector<16xf16>)
+    %qf5 = vector.fragment<rhs> %qh5 shape [%c16, %c16] : vector<16xf16>
+    %c96q = index.constant 96 : index
+    %qb6 = index.add %q_base, %c96q : index
+    %qh6 = func.call @ggml_hrx_far_q16(%q_view, %q_span, %q_top, %qb6, %scale2) : (view<[%q_span]xf32>, index, index, index, f32) -> (vector<16xf16>)
+    %qf6 = vector.fragment<rhs> %qh6 shape [%c16, %c16] : vector<16xf16>
+    %c112q = index.constant 112 : index
+    %qb7 = index.add %q_base, %c112q : index
+    %qh7 = func.call @ggml_hrx_far_q16(%q_view, %q_span, %q_top, %qb7, %scale2) : (view<[%q_span]xf32>, index, index, index, f32) -> (vector<16xf16>)
+    %qf7 = vector.fragment<rhs> %qh7 shape [%c16, %c16] : vector<16xf16>
+    %d0 = index.constant 0 : index
+    %d1 = index.constant 16 : index
+    %d2 = index.constant 32 : index
+    %d3 = index.constant 48 : index
+    %d4 = index.constant 64 : index
+    %d5 = index.constant 80 : index
+    %d6 = index.constant 96 : index
+    %d7 = index.constant 112 : index
+    %d0i = index.constant 0 : index
+    %d1i = index.constant 1 : index
+    %d2i = index.constant 2 : index
+    %d3i = index.constant 3 : index
+    %d4i = index.constant 4 : index
+    %d5i = index.constant 5 : index
+    %d6i = index.constant 6 : index
+    %d7i = index.constant 7 : index
+    %kb0_row = index.constant 0 : index
+    %kb1_row = index.constant 16 : index
+    %kb2_row = index.constant 32 : index
+    %kb3_row = index.constant 48 : index
+    %zero_f = scalar.constant 0.0 : f32
+    %neg_big = scalar.constant -3.0e38 : f32
+    // Lazy rescale: m moves only when a score exceeds it by more than 8 (log2 units), so p stays below 256.
+    %tau_f = scalar.constant 8.0 : f32
+    %ln2_f = scalar.constant 0.6931471805599453 : f32
+    %zero8 = vector.splatf 0.0 : vector<8xf32>
+    %init = vector.fragment<init> %zero8 shape [%c16, %c16] : vector<8xf32>
+    %exchange = scalar.constant 16 : i32
+    %width = scalar.constant 32 : i32
+    // Byte offsets: a lane base, and per step of 64 keys a uniform offset.
+    %f16b = index.constant 2 : offset
+    %c128_o = index.constant 128 : offset
+    %kl0 = index.mul %key_k, %k_s1 : index
+    %kl1 = index.add %kl0, %k_head : index
+    %kl2 = index.add %kl1, %k_d0 : index
+    %k_base0 = index.scale %kl2, %f16b : index, offset -> offset
+    %vl0 = index.mul %v_key0, %v_s1 : index
+    %vl1 = index.add %vl0, %v_head : index
+    %vl2 = index.add %vl1, %v_dim0 : index
+    %v_base0 = index.scale %vl2, %f16b : index, offset -> offset
+    %v_row_o = index.scale %v_s1, %f16b : index, offset -> offset
+    %k_step = index.mul %k_s1, %c64 : index
+    %v_step = index.mul %v_s1, %c64 : index
+    %kv0_pro = buffer.view %k_aligned[%k_base0] : buffer -> view<8xf16>
+    %ka1_pro = index.add %k_base0, %c128_o : offset
+    %kv1_pro = buffer.view %k_aligned[%ka1_pro] : buffer -> view<8xf16>
+    %rk0_pro = vector.load %kv0_pro[%c0] : view<8xf16> -> vector<8xf16>
+    %rk1_pro = vector.load %kv1_pro[%c0] : view<8xf16> -> vector<8xf16>
+    scf.if %is_ld16 {
+      vector.store %rk0_pro, %k_view[%key_k, %k_d0] : vector<8xf16>, view<64x136xf16>
+      vector.store %rk1_pro, %k_view[%key_k, %k_d1] : vector<8xf16>, view<64x136xf16>
+    }
+    kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+    %nSteps_m1 = index.sub %nSteps, %c1 : index
+    %m_final, %l_final, %o0, %o1, %o2, %o3, %o4, %o5, %o6, %o7 = scf.for %kp = [%c0 to %nSteps step %c1](
+        %m = %neg_big : f32, %l = %zero_f : f32, %a0 = %init : vector<8xf32>, %a1 = %init : vector<8xf32>, %a2 = %init : vector<8xf32>, %a3 = %init : vector<8xf32>, %a4 = %init : vector<8xf32>, %a5 = %init : vector<8xf32>, %a6 = %init : vector<8xf32>, %a7 = %init : vector<8xf32>) -> (f32, f32, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>) {
+      %vpo_i = index.mul %kp, %v_step : index
+      %vpo = index.scale %vpo_i, %f16b : index, offset -> offset
+      %va0 = index.add %v_base0, %vpo : offset
+      %va1 = index.add %va0, %v_row_o : offset
+      %vv0 = buffer.view %v_aligned[%va0] : buffer -> view<8xf16>
+      %vv1 = buffer.view %v_aligned[%va1] : buffer -> view<8xf16>
+      %rv0 = vector.load %vv0[%c0] : view<8xf16> -> vector<8xf16>
+      %rv1 = vector.load %vv1[%c0] : view<8xf16> -> vector<8xf16>
+      %kl0_pqk_0 = vector.fragment.load<lhs> %k_view[%kb0_row, %d0] shape [%c16, %c16] : view<64x136xf16> -> vector<16xf16>
+      %kl1_pqk_0 = vector.fragment.load<lhs> %k_view[%kb1_row, %d0] shape [%c16, %c16] : view<64x136xf16> -> vector<16xf16>
+      scf.schedule.fence
+      %s0_pqk_0 = vector.mma %kl0_pqk_0, %qf0, %init : vector<16xf16>, vector<16xf16>, vector<8xf32>
+      scf.schedule.fence
+      %kl0_pqk_1 = vector.fragment.load<lhs> %k_view[%kb0_row, %d1] shape [%c16, %c16] : view<64x136xf16> -> vector<16xf16>
+      scf.schedule.fence
+      %s1_pqk_0 = vector.mma %kl1_pqk_0, %qf0, %init : vector<16xf16>, vector<16xf16>, vector<8xf32>
+      scf.schedule.fence
+      %kl1_pqk_1 = vector.fragment.load<lhs> %k_view[%kb1_row, %d1] shape [%c16, %c16] : view<64x136xf16> -> vector<16xf16>
+      scf.schedule.fence
+      %s0_pqk_1 = vector.mma %kl0_pqk_1, %qf1, %s0_pqk_0 : vector<16xf16>, vector<16xf16>, vector<8xf32>
+      scf.schedule.fence
+      %kl0_pqk_2 = vector.fragment.load<lhs> %k_view[%kb0_row, %d2] shape [%c16, %c16] : view<64x136xf16> -> vector<16xf16>
+      scf.schedule.fence
+      %s1_pqk_1 = vector.mma %kl1_pqk_1, %qf1, %s1_pqk_0 : vector<16xf16>, vector<16xf16>, vector<8xf32>
+      scf.schedule.fence
+      %kl1_pqk_2 = vector.fragment.load<lhs> %k_view[%kb1_row, %d2] shape [%c16, %c16] : view<64x136xf16> -> vector<16xf16>
+      scf.schedule.fence
+      %s0_pqk_2 = vector.mma %kl0_pqk_2, %qf2, %s0_pqk_1 : vector<16xf16>, vector<16xf16>, vector<8xf32>
+      scf.schedule.fence
+      %kl0_pqk_3 = vector.fragment.load<lhs> %k_view[%kb0_row, %d3] shape [%c16, %c16] : view<64x136xf16> -> vector<16xf16>
+      scf.schedule.fence
+      %s1_pqk_2 = vector.mma %kl1_pqk_2, %qf2, %s1_pqk_1 : vector<16xf16>, vector<16xf16>, vector<8xf32>
+      scf.schedule.fence
+      %kl1_pqk_3 = vector.fragment.load<lhs> %k_view[%kb1_row, %d3] shape [%c16, %c16] : view<64x136xf16> -> vector<16xf16>
+      scf.schedule.fence
+      %s0_pqk_3 = vector.mma %kl0_pqk_3, %qf3, %s0_pqk_2 : vector<16xf16>, vector<16xf16>, vector<8xf32>
+      scf.schedule.fence
+      %kl0_pqk_4 = vector.fragment.load<lhs> %k_view[%kb0_row, %d4] shape [%c16, %c16] : view<64x136xf16> -> vector<16xf16>
+      scf.schedule.fence
+      %s1_pqk_3 = vector.mma %kl1_pqk_3, %qf3, %s1_pqk_2 : vector<16xf16>, vector<16xf16>, vector<8xf32>
+      scf.schedule.fence
+      %kl1_pqk_4 = vector.fragment.load<lhs> %k_view[%kb1_row, %d4] shape [%c16, %c16] : view<64x136xf16> -> vector<16xf16>
+      scf.schedule.fence
+      %s0_pqk_4 = vector.mma %kl0_pqk_4, %qf4, %s0_pqk_3 : vector<16xf16>, vector<16xf16>, vector<8xf32>
+      scf.schedule.fence
+      %kl0_pqk_5 = vector.fragment.load<lhs> %k_view[%kb0_row, %d5] shape [%c16, %c16] : view<64x136xf16> -> vector<16xf16>
+      scf.schedule.fence
+      %s1_pqk_4 = vector.mma %kl1_pqk_4, %qf4, %s1_pqk_3 : vector<16xf16>, vector<16xf16>, vector<8xf32>
+      scf.schedule.fence
+      %kl1_pqk_5 = vector.fragment.load<lhs> %k_view[%kb1_row, %d5] shape [%c16, %c16] : view<64x136xf16> -> vector<16xf16>
+      scf.schedule.fence
+      %s0_pqk_5 = vector.mma %kl0_pqk_5, %qf5, %s0_pqk_4 : vector<16xf16>, vector<16xf16>, vector<8xf32>
+      scf.schedule.fence
+      %kl0_pqk_6 = vector.fragment.load<lhs> %k_view[%kb0_row, %d6] shape [%c16, %c16] : view<64x136xf16> -> vector<16xf16>
+      scf.schedule.fence
+      %s1_pqk_5 = vector.mma %kl1_pqk_5, %qf5, %s1_pqk_4 : vector<16xf16>, vector<16xf16>, vector<8xf32>
+      scf.schedule.fence
+      %kl1_pqk_6 = vector.fragment.load<lhs> %k_view[%kb1_row, %d6] shape [%c16, %c16] : view<64x136xf16> -> vector<16xf16>
+      scf.schedule.fence
+      %s0_pqk_6 = vector.mma %kl0_pqk_6, %qf6, %s0_pqk_5 : vector<16xf16>, vector<16xf16>, vector<8xf32>
+      scf.schedule.fence
+      %kl0_pqk_7 = vector.fragment.load<lhs> %k_view[%kb0_row, %d7] shape [%c16, %c16] : view<64x136xf16> -> vector<16xf16>
+      scf.schedule.fence
+      %s1_pqk_6 = vector.mma %kl1_pqk_6, %qf6, %s1_pqk_5 : vector<16xf16>, vector<16xf16>, vector<8xf32>
+      scf.schedule.fence
+      %kl1_pqk_7 = vector.fragment.load<lhs> %k_view[%kb1_row, %d7] shape [%c16, %c16] : view<64x136xf16> -> vector<16xf16>
+      scf.schedule.fence
+      %s0_pqk_7 = vector.mma %kl0_pqk_7, %qf7, %s0_pqk_6 : vector<16xf16>, vector<16xf16>, vector<8xf32>
+      scf.schedule.fence
+      %kl2_pqk_0 = vector.fragment.load<lhs> %k_view[%kb2_row, %d0] shape [%c16, %c16] : view<64x136xf16> -> vector<16xf16>
+      scf.schedule.fence
+      %s1_pqk_7 = vector.mma %kl1_pqk_7, %qf7, %s1_pqk_6 : vector<16xf16>, vector<16xf16>, vector<8xf32>
+      scf.schedule.fence
+      %kl3_pqk_0 = vector.fragment.load<lhs> %k_view[%kb3_row, %d0] shape [%c16, %c16] : view<64x136xf16> -> vector<16xf16>
+      scf.schedule.fence
+      %s2_pqk_0 = vector.mma %kl2_pqk_0, %qf0, %init : vector<16xf16>, vector<16xf16>, vector<8xf32>
+      scf.schedule.fence
+      %kl2_pqk_1 = vector.fragment.load<lhs> %k_view[%kb2_row, %d1] shape [%c16, %c16] : view<64x136xf16> -> vector<16xf16>
+      scf.schedule.fence
+      %s3_pqk_0 = vector.mma %kl3_pqk_0, %qf0, %init : vector<16xf16>, vector<16xf16>, vector<8xf32>
+      scf.schedule.fence
+      %kl3_pqk_1 = vector.fragment.load<lhs> %k_view[%kb3_row, %d1] shape [%c16, %c16] : view<64x136xf16> -> vector<16xf16>
+      scf.schedule.fence
+      %s2_pqk_1 = vector.mma %kl2_pqk_1, %qf1, %s2_pqk_0 : vector<16xf16>, vector<16xf16>, vector<8xf32>
+      scf.schedule.fence
+      %kl2_pqk_2 = vector.fragment.load<lhs> %k_view[%kb2_row, %d2] shape [%c16, %c16] : view<64x136xf16> -> vector<16xf16>
+      scf.schedule.fence
+      %s3_pqk_1 = vector.mma %kl3_pqk_1, %qf1, %s3_pqk_0 : vector<16xf16>, vector<16xf16>, vector<8xf32>
+      scf.schedule.fence
+      %kl3_pqk_2 = vector.fragment.load<lhs> %k_view[%kb3_row, %d2] shape [%c16, %c16] : view<64x136xf16> -> vector<16xf16>
+      scf.schedule.fence
+      %s2_pqk_2 = vector.mma %kl2_pqk_2, %qf2, %s2_pqk_1 : vector<16xf16>, vector<16xf16>, vector<8xf32>
+      scf.schedule.fence
+      %kl2_pqk_3 = vector.fragment.load<lhs> %k_view[%kb2_row, %d3] shape [%c16, %c16] : view<64x136xf16> -> vector<16xf16>
+      scf.schedule.fence
+      %s3_pqk_2 = vector.mma %kl3_pqk_2, %qf2, %s3_pqk_1 : vector<16xf16>, vector<16xf16>, vector<8xf32>
+      scf.schedule.fence
+      %kl3_pqk_3 = vector.fragment.load<lhs> %k_view[%kb3_row, %d3] shape [%c16, %c16] : view<64x136xf16> -> vector<16xf16>
+      scf.schedule.fence
+      %s2_pqk_3 = vector.mma %kl2_pqk_3, %qf3, %s2_pqk_2 : vector<16xf16>, vector<16xf16>, vector<8xf32>
+      scf.schedule.fence
+      %kl2_pqk_4 = vector.fragment.load<lhs> %k_view[%kb2_row, %d4] shape [%c16, %c16] : view<64x136xf16> -> vector<16xf16>
+      scf.schedule.fence
+      %s3_pqk_3 = vector.mma %kl3_pqk_3, %qf3, %s3_pqk_2 : vector<16xf16>, vector<16xf16>, vector<8xf32>
+      scf.schedule.fence
+      %kl3_pqk_4 = vector.fragment.load<lhs> %k_view[%kb3_row, %d4] shape [%c16, %c16] : view<64x136xf16> -> vector<16xf16>
+      scf.schedule.fence
+      %s2_pqk_4 = vector.mma %kl2_pqk_4, %qf4, %s2_pqk_3 : vector<16xf16>, vector<16xf16>, vector<8xf32>
+      scf.schedule.fence
+      %kl2_pqk_5 = vector.fragment.load<lhs> %k_view[%kb2_row, %d5] shape [%c16, %c16] : view<64x136xf16> -> vector<16xf16>
+      scf.schedule.fence
+      %s3_pqk_4 = vector.mma %kl3_pqk_4, %qf4, %s3_pqk_3 : vector<16xf16>, vector<16xf16>, vector<8xf32>
+      scf.schedule.fence
+      %kl3_pqk_5 = vector.fragment.load<lhs> %k_view[%kb3_row, %d5] shape [%c16, %c16] : view<64x136xf16> -> vector<16xf16>
+      scf.schedule.fence
+      %s2_pqk_5 = vector.mma %kl2_pqk_5, %qf5, %s2_pqk_4 : vector<16xf16>, vector<16xf16>, vector<8xf32>
+      scf.schedule.fence
+      %kl2_pqk_6 = vector.fragment.load<lhs> %k_view[%kb2_row, %d6] shape [%c16, %c16] : view<64x136xf16> -> vector<16xf16>
+      scf.schedule.fence
+      %s3_pqk_5 = vector.mma %kl3_pqk_5, %qf5, %s3_pqk_4 : vector<16xf16>, vector<16xf16>, vector<8xf32>
+      scf.schedule.fence
+      %kl3_pqk_6 = vector.fragment.load<lhs> %k_view[%kb3_row, %d6] shape [%c16, %c16] : view<64x136xf16> -> vector<16xf16>
+      scf.schedule.fence
+      %s2_pqk_6 = vector.mma %kl2_pqk_6, %qf6, %s2_pqk_5 : vector<16xf16>, vector<16xf16>, vector<8xf32>
+      scf.schedule.fence
+      %kl2_pqk_7 = vector.fragment.load<lhs> %k_view[%kb2_row, %d7] shape [%c16, %c16] : view<64x136xf16> -> vector<16xf16>
+      scf.schedule.fence
+      %s3_pqk_6 = vector.mma %kl3_pqk_6, %qf6, %s3_pqk_5 : vector<16xf16>, vector<16xf16>, vector<8xf32>
+      scf.schedule.fence
+      %kl3_pqk_7 = vector.fragment.load<lhs> %k_view[%kb3_row, %d7] shape [%c16, %c16] : view<64x136xf16> -> vector<16xf16>
+      scf.schedule.fence
+      %s2_pqk_7 = vector.mma %kl2_pqk_7, %qf7, %s2_pqk_6 : vector<16xf16>, vector<16xf16>, vector<8xf32>
+      scf.schedule.fence
+      %s3_pqk_7 = vector.mma %kl3_pqk_7, %qf7, %s3_pqk_6 : vector<16xf16>, vector<16xf16>, vector<8xf32>
+      scf.if %is_ld16 {
+        %vi = vector.interleave<0> %rv0, %rv1 : vector<8xf16>, vector<8xf16> -> vector<16xf16>
+        %vw = vector.bitcast %vi : vector<16xf16> to vector<8xi32>
+        %vc0_0 = index.constant 0 : index
+        %vc1_0 = index.constant 4 : index
+        %ve_0 = vector.extract %vw[%vc0_0] : vector<8xi32> -> i32
+        %vo_0 = vector.extract %vw[%vc1_0] : vector<8xi32> -> i32
+        %vv_0 = scf.select %hi_half, %vo_0, %ve_0 : i32
+        %vof_0 = scf.select %hi_half, %vc1_0, %vc0_0 : index
+        %vrw_0v = index.add %v_dim0, %vof_0 : index
+        %vrw_0 = index.assume %vrw_0v [range(%vrw_0v, 0, 127)] : index
+        view.store %vv_0, %vt_i32_v[%vrw_0, %v_pair] : i32, view<128x36xi32>
+        %vc0_1 = index.constant 1 : index
+        %vc1_1 = index.constant 5 : index
+        %ve_1 = vector.extract %vw[%vc0_1] : vector<8xi32> -> i32
+        %vo_1 = vector.extract %vw[%vc1_1] : vector<8xi32> -> i32
+        %vv_1 = scf.select %hi_half, %vo_1, %ve_1 : i32
+        %vof_1 = scf.select %hi_half, %vc1_1, %vc0_1 : index
+        %vrw_1v = index.add %v_dim0, %vof_1 : index
+        %vrw_1 = index.assume %vrw_1v [range(%vrw_1v, 0, 127)] : index
+        view.store %vv_1, %vt_i32_v[%vrw_1, %v_pair] : i32, view<128x36xi32>
+        %vc0_2 = index.constant 2 : index
+        %vc1_2 = index.constant 6 : index
+        %ve_2 = vector.extract %vw[%vc0_2] : vector<8xi32> -> i32
+        %vo_2 = vector.extract %vw[%vc1_2] : vector<8xi32> -> i32
+        %vv_2 = scf.select %hi_half, %vo_2, %ve_2 : i32
+        %vof_2 = scf.select %hi_half, %vc1_2, %vc0_2 : index
+        %vrw_2v = index.add %v_dim0, %vof_2 : index
+        %vrw_2 = index.assume %vrw_2v [range(%vrw_2v, 0, 127)] : index
+        view.store %vv_2, %vt_i32_v[%vrw_2, %v_pair] : i32, view<128x36xi32>
+        %vc0_3 = index.constant 3 : index
+        %vc1_3 = index.constant 7 : index
+        %ve_3 = vector.extract %vw[%vc0_3] : vector<8xi32> -> i32
+        %vo_3 = vector.extract %vw[%vc1_3] : vector<8xi32> -> i32
+        %vv_3 = scf.select %hi_half, %vo_3, %ve_3 : i32
+        %vof_3 = scf.select %hi_half, %vc1_3, %vc0_3 : index
+        %vrw_3v = index.add %v_dim0, %vof_3 : index
+        %vrw_3 = index.assume %vrw_3v [range(%vrw_3v, 0, 127)] : index
+        view.store %vv_3, %vt_i32_v[%vrw_3, %v_pair] : i32, view<128x36xi32>
+        %vc0_4 = index.constant 4 : index
+        %vc1_4 = index.constant 0 : index
+        %ve_4 = vector.extract %vw[%vc0_4] : vector<8xi32> -> i32
+        %vo_4 = vector.extract %vw[%vc1_4] : vector<8xi32> -> i32
+        %vv_4 = scf.select %hi_half, %vo_4, %ve_4 : i32
+        %vof_4 = scf.select %hi_half, %vc1_4, %vc0_4 : index
+        %vrw_4v = index.add %v_dim0, %vof_4 : index
+        %vrw_4 = index.assume %vrw_4v [range(%vrw_4v, 0, 127)] : index
+        view.store %vv_4, %vt_i32_v[%vrw_4, %v_pair] : i32, view<128x36xi32>
+        %vc0_5 = index.constant 5 : index
+        %vc1_5 = index.constant 1 : index
+        %ve_5 = vector.extract %vw[%vc0_5] : vector<8xi32> -> i32
+        %vo_5 = vector.extract %vw[%vc1_5] : vector<8xi32> -> i32
+        %vv_5 = scf.select %hi_half, %vo_5, %ve_5 : i32
+        %vof_5 = scf.select %hi_half, %vc1_5, %vc0_5 : index
+        %vrw_5v = index.add %v_dim0, %vof_5 : index
+        %vrw_5 = index.assume %vrw_5v [range(%vrw_5v, 0, 127)] : index
+        view.store %vv_5, %vt_i32_v[%vrw_5, %v_pair] : i32, view<128x36xi32>
+        %vc0_6 = index.constant 6 : index
+        %vc1_6 = index.constant 2 : index
+        %ve_6 = vector.extract %vw[%vc0_6] : vector<8xi32> -> i32
+        %vo_6 = vector.extract %vw[%vc1_6] : vector<8xi32> -> i32
+        %vv_6 = scf.select %hi_half, %vo_6, %ve_6 : i32
+        %vof_6 = scf.select %hi_half, %vc1_6, %vc0_6 : index
+        %vrw_6v = index.add %v_dim0, %vof_6 : index
+        %vrw_6 = index.assume %vrw_6v [range(%vrw_6v, 0, 127)] : index
+        view.store %vv_6, %vt_i32_v[%vrw_6, %v_pair] : i32, view<128x36xi32>
+        %vc0_7 = index.constant 7 : index
+        %vc1_7 = index.constant 3 : index
+        %ve_7 = vector.extract %vw[%vc0_7] : vector<8xi32> -> i32
+        %vo_7 = vector.extract %vw[%vc1_7] : vector<8xi32> -> i32
+        %vv_7 = scf.select %hi_half, %vo_7, %ve_7 : i32
+        %vof_7 = scf.select %hi_half, %vc1_7, %vc0_7 : index
+        %vrw_7v = index.add %v_dim0, %vof_7 : index
+        %vrw_7 = index.assume %vrw_7v [range(%vrw_7v, 0, 127)] : index
+        view.store %vv_7, %vt_i32_v[%vrw_7, %v_pair] : i32, view<128x36xi32>
+      }
+      kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+      %kp_p1 = index.add %kp, %c1 : index
+      %kp_nxt = index.min %kp_p1, %nSteps_m1 : index
+      %kpo_i = index.mul %kp_nxt, %k_step : index
+      %kpo = index.scale %kpo_i, %f16b : index, offset -> offset
+      %ka0 = index.add %k_base0, %kpo : offset
+      %ka1 = index.add %ka0, %c128_o : offset
+      %kv0 = buffer.view %k_aligned[%ka0] : buffer -> view<8xf16>
+      %kv1 = buffer.view %k_aligned[%ka1] : buffer -> view<8xf16>
+      %rk0 = vector.load %kv0[%c0] : view<8xf16> -> vector<8xf16>
+      %rk1 = vector.load %kv1[%c0] : view<8xf16> -> vector<8xf16>
+      %lmax0_ph0 = vector.reduce<maxnumf> %s0_pqk_7, %neg_big : vector<8xf32>, f32
+      %lmax1_ph0 = vector.reduce<maxnumf> %s1_pqk_7, %neg_big : vector<8xf32>, f32
+      %lmax_ph0 = scalar.maxnumf %lmax0_ph0, %lmax1_ph0 : f32
+      %omax_ph0, %omaxu_ph0 = kernel.subgroup.shuffle<xor> %lmax_ph0, %exchange, %width : f32, i32, i32
+      %tmax_ph0 = scalar.maxnumf %lmax_ph0, %omax_ph0 : f32
+      %mt_ph0 = scalar.addf %m, %tau_f : f32
+      %mv_ph0 = scalar.cmpf ogt, %tmax_ph0, %mt_ph0 : f32
+      %mx_ph0 = scalar.maxnumf %m, %tmax_ph0 : f32
+      %mn_ph0 = scf.select %mv_ph0, %mx_ph0, %m : f32
+      %any_ph0 = kernel.subgroup.vote.any %mv_ph0 : i1
+      %lsc_ph0, %os_ph0_0, %os_ph0_1, %os_ph0_2, %os_ph0_3, %os_ph0_4, %os_ph0_5, %os_ph0_6, %os_ph0_7 = scf.if %any_ph0 -> (f32, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>) {
+        %msh_ph0 = scalar.subf %m, %mn_ph0 : f32
+        %al_ph0 = scalar.exp2f<afn> %msh_ph0 : f32
+        %alv_ph0 = vector.splat %al_ph0 : vector<8xf32>
+        %lsi_ph0 = scalar.mulf %l, %al_ph0 : f32
+        %osi_ph0_0 = vector.mulf %a0, %alv_ph0 : vector<8xf32>
+        %osi_ph0_1 = vector.mulf %a1, %alv_ph0 : vector<8xf32>
+        %osi_ph0_2 = vector.mulf %a2, %alv_ph0 : vector<8xf32>
+        %osi_ph0_3 = vector.mulf %a3, %alv_ph0 : vector<8xf32>
+        %osi_ph0_4 = vector.mulf %a4, %alv_ph0 : vector<8xf32>
+        %osi_ph0_5 = vector.mulf %a5, %alv_ph0 : vector<8xf32>
+        %osi_ph0_6 = vector.mulf %a6, %alv_ph0 : vector<8xf32>
+        %osi_ph0_7 = vector.mulf %a7, %alv_ph0 : vector<8xf32>
+        scf.yield %lsi_ph0, %osi_ph0_0, %osi_ph0_1, %osi_ph0_2, %osi_ph0_3, %osi_ph0_4, %osi_ph0_5, %osi_ph0_6, %osi_ph0_7 : f32, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>
+      } else {
+        scf.yield %l, %a0, %a1, %a2, %a3, %a4, %a5, %a6, %a7 : f32, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>
+      }
+      %mnv_ph0 = vector.splat %mn_ph0 : vector<8xf32>
+      %sh_ph0_0 = vector.subf %s0_pqk_7, %mnv_ph0 : vector<8xf32>
+      %p_ph0_0 = vector.exp2f<afn> %sh_ph0_0 : vector<8xf32>
+      %ls_ph0_0 = vector.reduce<addf> %p_ph0_0, %zero_f : vector<8xf32>, f32
+      %ph_ph0_0 = vector.fptrunc %p_ph0_0 : vector<8xf32> to vector<8xf16>
+      %phw_ph0_0 = vector.bitcast %ph_ph0_0 : vector<8xf16> to vector<4xi32>
+      %pi_ph0_0_0 = vector.extract %phw_ph0_0[%d0i] : vector<4xi32> -> i32
+      %po_ph0_0_0, %pu_ph0_0_0 = kernel.subgroup.shuffle<xor> %pi_ph0_0_0, %exchange, %width : i32, i32, i32
+      %pi_ph0_0_1 = vector.extract %phw_ph0_0[%d1i] : vector<4xi32> -> i32
+      %po_ph0_0_1, %pu_ph0_0_1 = kernel.subgroup.shuffle<xor> %pi_ph0_0_1, %exchange, %width : i32, i32, i32
+      %pi_ph0_0_2 = vector.extract %phw_ph0_0[%d2i] : vector<4xi32> -> i32
+      %po_ph0_0_2, %pu_ph0_0_2 = kernel.subgroup.shuffle<xor> %pi_ph0_0_2, %exchange, %width : i32, i32, i32
+      %pi_ph0_0_3 = vector.extract %phw_ph0_0[%d3i] : vector<4xi32> -> i32
+      %po_ph0_0_3, %pu_ph0_0_3 = kernel.subgroup.shuffle<xor> %pi_ph0_0_3, %exchange, %width : i32, i32, i32
+      %partw_ph0_0 = vector.from_elements %po_ph0_0_0, %po_ph0_0_1, %po_ph0_0_2, %po_ph0_0_3 : vector<4xi32>
+      %evenw_ph0_0 = scf.select %hi_half, %partw_ph0_0, %phw_ph0_0 : vector<4xi32>
+      %oddw_ph0_0 = scf.select %hi_half, %phw_ph0_0, %partw_ph0_0 : vector<4xi32>
+      %evenh_ph0_0 = vector.bitcast %evenw_ph0_0 : vector<4xi32> to vector<8xf16>
+      %oddh_ph0_0 = vector.bitcast %oddw_ph0_0 : vector<4xi32> to vector<8xf16>
+      %pth_ph0_0 = vector.interleave<0> %evenh_ph0_0, %oddh_ph0_0 : vector<8xf16>, vector<8xf16> -> vector<16xf16>
+      %pt_ph0_0 = vector.fragment<rhs> %pth_ph0_0 shape [%c16, %c16] : vector<16xf16>
+      %vl_ph0_0_0 = vector.fragment.load<lhs> %vt_view[%d0, %kb0_row] shape [%c16, %c16] : view<128x72xf16> -> vector<16xf16>
+      %vl_ph0_0_1 = vector.fragment.load<lhs> %vt_view[%d1, %kb0_row] shape [%c16, %c16] : view<128x72xf16> -> vector<16xf16>
+      scf.schedule.fence
+      %on_ph0_0_0 = vector.mma %vl_ph0_0_0, %pt_ph0_0, %os_ph0_0 : vector<16xf16>, vector<16xf16>, vector<8xf32>
+      scf.schedule.fence
+      %vl_ph0_0_2 = vector.fragment.load<lhs> %vt_view[%d2, %kb0_row] shape [%c16, %c16] : view<128x72xf16> -> vector<16xf16>
+      scf.schedule.fence
+      %on_ph0_1_0 = vector.mma %vl_ph0_0_1, %pt_ph0_0, %os_ph0_1 : vector<16xf16>, vector<16xf16>, vector<8xf32>
+      scf.schedule.fence
+      %vl_ph0_0_3 = vector.fragment.load<lhs> %vt_view[%d3, %kb0_row] shape [%c16, %c16] : view<128x72xf16> -> vector<16xf16>
+      scf.schedule.fence
+      %on_ph0_2_0 = vector.mma %vl_ph0_0_2, %pt_ph0_0, %os_ph0_2 : vector<16xf16>, vector<16xf16>, vector<8xf32>
+      scf.schedule.fence
+      %vl_ph0_0_4 = vector.fragment.load<lhs> %vt_view[%d4, %kb0_row] shape [%c16, %c16] : view<128x72xf16> -> vector<16xf16>
+      scf.schedule.fence
+      %on_ph0_3_0 = vector.mma %vl_ph0_0_3, %pt_ph0_0, %os_ph0_3 : vector<16xf16>, vector<16xf16>, vector<8xf32>
+      scf.schedule.fence
+      %vl_ph0_0_5 = vector.fragment.load<lhs> %vt_view[%d5, %kb0_row] shape [%c16, %c16] : view<128x72xf16> -> vector<16xf16>
+      scf.schedule.fence
+      %on_ph0_4_0 = vector.mma %vl_ph0_0_4, %pt_ph0_0, %os_ph0_4 : vector<16xf16>, vector<16xf16>, vector<8xf32>
+      scf.schedule.fence
+      %vl_ph0_0_6 = vector.fragment.load<lhs> %vt_view[%d6, %kb0_row] shape [%c16, %c16] : view<128x72xf16> -> vector<16xf16>
+      scf.schedule.fence
+      %on_ph0_5_0 = vector.mma %vl_ph0_0_5, %pt_ph0_0, %os_ph0_5 : vector<16xf16>, vector<16xf16>, vector<8xf32>
+      scf.schedule.fence
+      %vl_ph0_0_7 = vector.fragment.load<lhs> %vt_view[%d7, %kb0_row] shape [%c16, %c16] : view<128x72xf16> -> vector<16xf16>
+      scf.schedule.fence
+      %on_ph0_6_0 = vector.mma %vl_ph0_0_6, %pt_ph0_0, %os_ph0_6 : vector<16xf16>, vector<16xf16>, vector<8xf32>
+      scf.schedule.fence
+      %on_ph0_7_0 = vector.mma %vl_ph0_0_7, %pt_ph0_0, %os_ph0_7 : vector<16xf16>, vector<16xf16>, vector<8xf32>
+      %sh_ph0_1 = vector.subf %s1_pqk_7, %mnv_ph0 : vector<8xf32>
+      %p_ph0_1 = vector.exp2f<afn> %sh_ph0_1 : vector<8xf32>
+      %ls_ph0_1 = vector.reduce<addf> %p_ph0_1, %zero_f : vector<8xf32>, f32
+      %ph_ph0_1 = vector.fptrunc %p_ph0_1 : vector<8xf32> to vector<8xf16>
+      %phw_ph0_1 = vector.bitcast %ph_ph0_1 : vector<8xf16> to vector<4xi32>
+      %pi_ph0_1_0 = vector.extract %phw_ph0_1[%d0i] : vector<4xi32> -> i32
+      %po_ph0_1_0, %pu_ph0_1_0 = kernel.subgroup.shuffle<xor> %pi_ph0_1_0, %exchange, %width : i32, i32, i32
+      %pi_ph0_1_1 = vector.extract %phw_ph0_1[%d1i] : vector<4xi32> -> i32
+      %po_ph0_1_1, %pu_ph0_1_1 = kernel.subgroup.shuffle<xor> %pi_ph0_1_1, %exchange, %width : i32, i32, i32
+      %pi_ph0_1_2 = vector.extract %phw_ph0_1[%d2i] : vector<4xi32> -> i32
+      %po_ph0_1_2, %pu_ph0_1_2 = kernel.subgroup.shuffle<xor> %pi_ph0_1_2, %exchange, %width : i32, i32, i32
+      %pi_ph0_1_3 = vector.extract %phw_ph0_1[%d3i] : vector<4xi32> -> i32
+      %po_ph0_1_3, %pu_ph0_1_3 = kernel.subgroup.shuffle<xor> %pi_ph0_1_3, %exchange, %width : i32, i32, i32
+      %partw_ph0_1 = vector.from_elements %po_ph0_1_0, %po_ph0_1_1, %po_ph0_1_2, %po_ph0_1_3 : vector<4xi32>
+      %evenw_ph0_1 = scf.select %hi_half, %partw_ph0_1, %phw_ph0_1 : vector<4xi32>
+      %oddw_ph0_1 = scf.select %hi_half, %phw_ph0_1, %partw_ph0_1 : vector<4xi32>
+      %evenh_ph0_1 = vector.bitcast %evenw_ph0_1 : vector<4xi32> to vector<8xf16>
+      %oddh_ph0_1 = vector.bitcast %oddw_ph0_1 : vector<4xi32> to vector<8xf16>
+      %pth_ph0_1 = vector.interleave<0> %evenh_ph0_1, %oddh_ph0_1 : vector<8xf16>, vector<8xf16> -> vector<16xf16>
+      %pt_ph0_1 = vector.fragment<rhs> %pth_ph0_1 shape [%c16, %c16] : vector<16xf16>
+      %vl_ph0_1_0 = vector.fragment.load<lhs> %vt_view[%d0, %kb1_row] shape [%c16, %c16] : view<128x72xf16> -> vector<16xf16>
+      %vl_ph0_1_1 = vector.fragment.load<lhs> %vt_view[%d1, %kb1_row] shape [%c16, %c16] : view<128x72xf16> -> vector<16xf16>
+      scf.schedule.fence
+      %on_ph0_0 = vector.mma %vl_ph0_1_0, %pt_ph0_1, %on_ph0_0_0 : vector<16xf16>, vector<16xf16>, vector<8xf32>
+      scf.schedule.fence
+      %vl_ph0_1_2 = vector.fragment.load<lhs> %vt_view[%d2, %kb1_row] shape [%c16, %c16] : view<128x72xf16> -> vector<16xf16>
+      scf.schedule.fence
+      %on_ph0_1 = vector.mma %vl_ph0_1_1, %pt_ph0_1, %on_ph0_1_0 : vector<16xf16>, vector<16xf16>, vector<8xf32>
+      scf.schedule.fence
+      %vl_ph0_1_3 = vector.fragment.load<lhs> %vt_view[%d3, %kb1_row] shape [%c16, %c16] : view<128x72xf16> -> vector<16xf16>
+      scf.schedule.fence
+      %on_ph0_2 = vector.mma %vl_ph0_1_2, %pt_ph0_1, %on_ph0_2_0 : vector<16xf16>, vector<16xf16>, vector<8xf32>
+      scf.schedule.fence
+      %vl_ph0_1_4 = vector.fragment.load<lhs> %vt_view[%d4, %kb1_row] shape [%c16, %c16] : view<128x72xf16> -> vector<16xf16>
+      scf.schedule.fence
+      %on_ph0_3 = vector.mma %vl_ph0_1_3, %pt_ph0_1, %on_ph0_3_0 : vector<16xf16>, vector<16xf16>, vector<8xf32>
+      scf.schedule.fence
+      %vl_ph0_1_5 = vector.fragment.load<lhs> %vt_view[%d5, %kb1_row] shape [%c16, %c16] : view<128x72xf16> -> vector<16xf16>
+      scf.schedule.fence
+      %on_ph0_4 = vector.mma %vl_ph0_1_4, %pt_ph0_1, %on_ph0_4_0 : vector<16xf16>, vector<16xf16>, vector<8xf32>
+      scf.schedule.fence
+      %vl_ph0_1_6 = vector.fragment.load<lhs> %vt_view[%d6, %kb1_row] shape [%c16, %c16] : view<128x72xf16> -> vector<16xf16>
+      scf.schedule.fence
+      %on_ph0_5 = vector.mma %vl_ph0_1_5, %pt_ph0_1, %on_ph0_5_0 : vector<16xf16>, vector<16xf16>, vector<8xf32>
+      scf.schedule.fence
+      %vl_ph0_1_7 = vector.fragment.load<lhs> %vt_view[%d7, %kb1_row] shape [%c16, %c16] : view<128x72xf16> -> vector<16xf16>
+      scf.schedule.fence
+      %on_ph0_6 = vector.mma %vl_ph0_1_6, %pt_ph0_1, %on_ph0_6_0 : vector<16xf16>, vector<16xf16>, vector<8xf32>
+      scf.schedule.fence
+      %on_ph0_7 = vector.mma %vl_ph0_1_7, %pt_ph0_1, %on_ph0_7_0 : vector<16xf16>, vector<16xf16>, vector<8xf32>
+      %lsum_ph0 = scalar.addf %ls_ph0_0, %ls_ph0_1 : f32
+      %ln_ph0 = scalar.addf %lsc_ph0, %lsum_ph0 : f32
+      %lmax0_ph1 = vector.reduce<maxnumf> %s2_pqk_7, %neg_big : vector<8xf32>, f32
+      %lmax1_ph1 = vector.reduce<maxnumf> %s3_pqk_7, %neg_big : vector<8xf32>, f32
+      %lmax_ph1 = scalar.maxnumf %lmax0_ph1, %lmax1_ph1 : f32
+      %omax_ph1, %omaxu_ph1 = kernel.subgroup.shuffle<xor> %lmax_ph1, %exchange, %width : f32, i32, i32
+      %tmax_ph1 = scalar.maxnumf %lmax_ph1, %omax_ph1 : f32
+      %mt_ph1 = scalar.addf %mn_ph0, %tau_f : f32
+      %mv_ph1 = scalar.cmpf ogt, %tmax_ph1, %mt_ph1 : f32
+      %mx_ph1 = scalar.maxnumf %mn_ph0, %tmax_ph1 : f32
+      %mn_ph1 = scf.select %mv_ph1, %mx_ph1, %mn_ph0 : f32
+      %any_ph1 = kernel.subgroup.vote.any %mv_ph1 : i1
+      %lsc_ph1, %os_ph1_0, %os_ph1_1, %os_ph1_2, %os_ph1_3, %os_ph1_4, %os_ph1_5, %os_ph1_6, %os_ph1_7 = scf.if %any_ph1 -> (f32, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>) {
+        %msh_ph1 = scalar.subf %mn_ph0, %mn_ph1 : f32
+        %al_ph1 = scalar.exp2f<afn> %msh_ph1 : f32
+        %alv_ph1 = vector.splat %al_ph1 : vector<8xf32>
+        %lsi_ph1 = scalar.mulf %ln_ph0, %al_ph1 : f32
+        %osi_ph1_0 = vector.mulf %on_ph0_0, %alv_ph1 : vector<8xf32>
+        %osi_ph1_1 = vector.mulf %on_ph0_1, %alv_ph1 : vector<8xf32>
+        %osi_ph1_2 = vector.mulf %on_ph0_2, %alv_ph1 : vector<8xf32>
+        %osi_ph1_3 = vector.mulf %on_ph0_3, %alv_ph1 : vector<8xf32>
+        %osi_ph1_4 = vector.mulf %on_ph0_4, %alv_ph1 : vector<8xf32>
+        %osi_ph1_5 = vector.mulf %on_ph0_5, %alv_ph1 : vector<8xf32>
+        %osi_ph1_6 = vector.mulf %on_ph0_6, %alv_ph1 : vector<8xf32>
+        %osi_ph1_7 = vector.mulf %on_ph0_7, %alv_ph1 : vector<8xf32>
+        scf.yield %lsi_ph1, %osi_ph1_0, %osi_ph1_1, %osi_ph1_2, %osi_ph1_3, %osi_ph1_4, %osi_ph1_5, %osi_ph1_6, %osi_ph1_7 : f32, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>
+      } else {
+        scf.yield %ln_ph0, %on_ph0_0, %on_ph0_1, %on_ph0_2, %on_ph0_3, %on_ph0_4, %on_ph0_5, %on_ph0_6, %on_ph0_7 : f32, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>
+      }
+      %mnv_ph1 = vector.splat %mn_ph1 : vector<8xf32>
+      %sh_ph1_0 = vector.subf %s2_pqk_7, %mnv_ph1 : vector<8xf32>
+      %p_ph1_0 = vector.exp2f<afn> %sh_ph1_0 : vector<8xf32>
+      %ls_ph1_0 = vector.reduce<addf> %p_ph1_0, %zero_f : vector<8xf32>, f32
+      %ph_ph1_0 = vector.fptrunc %p_ph1_0 : vector<8xf32> to vector<8xf16>
+      %phw_ph1_0 = vector.bitcast %ph_ph1_0 : vector<8xf16> to vector<4xi32>
+      %pi_ph1_0_0 = vector.extract %phw_ph1_0[%d0i] : vector<4xi32> -> i32
+      %po_ph1_0_0, %pu_ph1_0_0 = kernel.subgroup.shuffle<xor> %pi_ph1_0_0, %exchange, %width : i32, i32, i32
+      %pi_ph1_0_1 = vector.extract %phw_ph1_0[%d1i] : vector<4xi32> -> i32
+      %po_ph1_0_1, %pu_ph1_0_1 = kernel.subgroup.shuffle<xor> %pi_ph1_0_1, %exchange, %width : i32, i32, i32
+      %pi_ph1_0_2 = vector.extract %phw_ph1_0[%d2i] : vector<4xi32> -> i32
+      %po_ph1_0_2, %pu_ph1_0_2 = kernel.subgroup.shuffle<xor> %pi_ph1_0_2, %exchange, %width : i32, i32, i32
+      %pi_ph1_0_3 = vector.extract %phw_ph1_0[%d3i] : vector<4xi32> -> i32
+      %po_ph1_0_3, %pu_ph1_0_3 = kernel.subgroup.shuffle<xor> %pi_ph1_0_3, %exchange, %width : i32, i32, i32
+      %partw_ph1_0 = vector.from_elements %po_ph1_0_0, %po_ph1_0_1, %po_ph1_0_2, %po_ph1_0_3 : vector<4xi32>
+      %evenw_ph1_0 = scf.select %hi_half, %partw_ph1_0, %phw_ph1_0 : vector<4xi32>
+      %oddw_ph1_0 = scf.select %hi_half, %phw_ph1_0, %partw_ph1_0 : vector<4xi32>
+      %evenh_ph1_0 = vector.bitcast %evenw_ph1_0 : vector<4xi32> to vector<8xf16>
+      %oddh_ph1_0 = vector.bitcast %oddw_ph1_0 : vector<4xi32> to vector<8xf16>
+      %pth_ph1_0 = vector.interleave<0> %evenh_ph1_0, %oddh_ph1_0 : vector<8xf16>, vector<8xf16> -> vector<16xf16>
+      %pt_ph1_0 = vector.fragment<rhs> %pth_ph1_0 shape [%c16, %c16] : vector<16xf16>
+      %vl_ph1_0_0 = vector.fragment.load<lhs> %vt_view[%d0, %kb2_row] shape [%c16, %c16] : view<128x72xf16> -> vector<16xf16>
+      %vl_ph1_0_1 = vector.fragment.load<lhs> %vt_view[%d1, %kb2_row] shape [%c16, %c16] : view<128x72xf16> -> vector<16xf16>
+      scf.schedule.fence
+      %on_ph1_0_0 = vector.mma %vl_ph1_0_0, %pt_ph1_0, %os_ph1_0 : vector<16xf16>, vector<16xf16>, vector<8xf32>
+      scf.schedule.fence
+      %vl_ph1_0_2 = vector.fragment.load<lhs> %vt_view[%d2, %kb2_row] shape [%c16, %c16] : view<128x72xf16> -> vector<16xf16>
+      scf.schedule.fence
+      %on_ph1_1_0 = vector.mma %vl_ph1_0_1, %pt_ph1_0, %os_ph1_1 : vector<16xf16>, vector<16xf16>, vector<8xf32>
+      scf.schedule.fence
+      %vl_ph1_0_3 = vector.fragment.load<lhs> %vt_view[%d3, %kb2_row] shape [%c16, %c16] : view<128x72xf16> -> vector<16xf16>
+      scf.schedule.fence
+      %on_ph1_2_0 = vector.mma %vl_ph1_0_2, %pt_ph1_0, %os_ph1_2 : vector<16xf16>, vector<16xf16>, vector<8xf32>
+      scf.schedule.fence
+      %vl_ph1_0_4 = vector.fragment.load<lhs> %vt_view[%d4, %kb2_row] shape [%c16, %c16] : view<128x72xf16> -> vector<16xf16>
+      scf.schedule.fence
+      %on_ph1_3_0 = vector.mma %vl_ph1_0_3, %pt_ph1_0, %os_ph1_3 : vector<16xf16>, vector<16xf16>, vector<8xf32>
+      scf.schedule.fence
+      %vl_ph1_0_5 = vector.fragment.load<lhs> %vt_view[%d5, %kb2_row] shape [%c16, %c16] : view<128x72xf16> -> vector<16xf16>
+      scf.schedule.fence
+      %on_ph1_4_0 = vector.mma %vl_ph1_0_4, %pt_ph1_0, %os_ph1_4 : vector<16xf16>, vector<16xf16>, vector<8xf32>
+      scf.schedule.fence
+      %vl_ph1_0_6 = vector.fragment.load<lhs> %vt_view[%d6, %kb2_row] shape [%c16, %c16] : view<128x72xf16> -> vector<16xf16>
+      scf.schedule.fence
+      %on_ph1_5_0 = vector.mma %vl_ph1_0_5, %pt_ph1_0, %os_ph1_5 : vector<16xf16>, vector<16xf16>, vector<8xf32>
+      scf.schedule.fence
+      %vl_ph1_0_7 = vector.fragment.load<lhs> %vt_view[%d7, %kb2_row] shape [%c16, %c16] : view<128x72xf16> -> vector<16xf16>
+      scf.schedule.fence
+      %on_ph1_6_0 = vector.mma %vl_ph1_0_6, %pt_ph1_0, %os_ph1_6 : vector<16xf16>, vector<16xf16>, vector<8xf32>
+      scf.schedule.fence
+      %on_ph1_7_0 = vector.mma %vl_ph1_0_7, %pt_ph1_0, %os_ph1_7 : vector<16xf16>, vector<16xf16>, vector<8xf32>
+      %sh_ph1_1 = vector.subf %s3_pqk_7, %mnv_ph1 : vector<8xf32>
+      %p_ph1_1 = vector.exp2f<afn> %sh_ph1_1 : vector<8xf32>
+      %ls_ph1_1 = vector.reduce<addf> %p_ph1_1, %zero_f : vector<8xf32>, f32
+      %ph_ph1_1 = vector.fptrunc %p_ph1_1 : vector<8xf32> to vector<8xf16>
+      %phw_ph1_1 = vector.bitcast %ph_ph1_1 : vector<8xf16> to vector<4xi32>
+      %pi_ph1_1_0 = vector.extract %phw_ph1_1[%d0i] : vector<4xi32> -> i32
+      %po_ph1_1_0, %pu_ph1_1_0 = kernel.subgroup.shuffle<xor> %pi_ph1_1_0, %exchange, %width : i32, i32, i32
+      %pi_ph1_1_1 = vector.extract %phw_ph1_1[%d1i] : vector<4xi32> -> i32
+      %po_ph1_1_1, %pu_ph1_1_1 = kernel.subgroup.shuffle<xor> %pi_ph1_1_1, %exchange, %width : i32, i32, i32
+      %pi_ph1_1_2 = vector.extract %phw_ph1_1[%d2i] : vector<4xi32> -> i32
+      %po_ph1_1_2, %pu_ph1_1_2 = kernel.subgroup.shuffle<xor> %pi_ph1_1_2, %exchange, %width : i32, i32, i32
+      %pi_ph1_1_3 = vector.extract %phw_ph1_1[%d3i] : vector<4xi32> -> i32
+      %po_ph1_1_3, %pu_ph1_1_3 = kernel.subgroup.shuffle<xor> %pi_ph1_1_3, %exchange, %width : i32, i32, i32
+      %partw_ph1_1 = vector.from_elements %po_ph1_1_0, %po_ph1_1_1, %po_ph1_1_2, %po_ph1_1_3 : vector<4xi32>
+      %evenw_ph1_1 = scf.select %hi_half, %partw_ph1_1, %phw_ph1_1 : vector<4xi32>
+      %oddw_ph1_1 = scf.select %hi_half, %phw_ph1_1, %partw_ph1_1 : vector<4xi32>
+      %evenh_ph1_1 = vector.bitcast %evenw_ph1_1 : vector<4xi32> to vector<8xf16>
+      %oddh_ph1_1 = vector.bitcast %oddw_ph1_1 : vector<4xi32> to vector<8xf16>
+      %pth_ph1_1 = vector.interleave<0> %evenh_ph1_1, %oddh_ph1_1 : vector<8xf16>, vector<8xf16> -> vector<16xf16>
+      %pt_ph1_1 = vector.fragment<rhs> %pth_ph1_1 shape [%c16, %c16] : vector<16xf16>
+      %vl_ph1_1_0 = vector.fragment.load<lhs> %vt_view[%d0, %kb3_row] shape [%c16, %c16] : view<128x72xf16> -> vector<16xf16>
+      %vl_ph1_1_1 = vector.fragment.load<lhs> %vt_view[%d1, %kb3_row] shape [%c16, %c16] : view<128x72xf16> -> vector<16xf16>
+      scf.schedule.fence
+      %on_ph1_0 = vector.mma %vl_ph1_1_0, %pt_ph1_1, %on_ph1_0_0 : vector<16xf16>, vector<16xf16>, vector<8xf32>
+      scf.schedule.fence
+      %vl_ph1_1_2 = vector.fragment.load<lhs> %vt_view[%d2, %kb3_row] shape [%c16, %c16] : view<128x72xf16> -> vector<16xf16>
+      scf.schedule.fence
+      %on_ph1_1 = vector.mma %vl_ph1_1_1, %pt_ph1_1, %on_ph1_1_0 : vector<16xf16>, vector<16xf16>, vector<8xf32>
+      scf.schedule.fence
+      %vl_ph1_1_3 = vector.fragment.load<lhs> %vt_view[%d3, %kb3_row] shape [%c16, %c16] : view<128x72xf16> -> vector<16xf16>
+      scf.schedule.fence
+      %on_ph1_2 = vector.mma %vl_ph1_1_2, %pt_ph1_1, %on_ph1_2_0 : vector<16xf16>, vector<16xf16>, vector<8xf32>
+      scf.schedule.fence
+      %vl_ph1_1_4 = vector.fragment.load<lhs> %vt_view[%d4, %kb3_row] shape [%c16, %c16] : view<128x72xf16> -> vector<16xf16>
+      scf.schedule.fence
+      %on_ph1_3 = vector.mma %vl_ph1_1_3, %pt_ph1_1, %on_ph1_3_0 : vector<16xf16>, vector<16xf16>, vector<8xf32>
+      scf.schedule.fence
+      %vl_ph1_1_5 = vector.fragment.load<lhs> %vt_view[%d5, %kb3_row] shape [%c16, %c16] : view<128x72xf16> -> vector<16xf16>
+      scf.schedule.fence
+      %on_ph1_4 = vector.mma %vl_ph1_1_4, %pt_ph1_1, %on_ph1_4_0 : vector<16xf16>, vector<16xf16>, vector<8xf32>
+      scf.schedule.fence
+      %vl_ph1_1_6 = vector.fragment.load<lhs> %vt_view[%d6, %kb3_row] shape [%c16, %c16] : view<128x72xf16> -> vector<16xf16>
+      scf.schedule.fence
+      %on_ph1_5 = vector.mma %vl_ph1_1_5, %pt_ph1_1, %on_ph1_5_0 : vector<16xf16>, vector<16xf16>, vector<8xf32>
+      scf.schedule.fence
+      %vl_ph1_1_7 = vector.fragment.load<lhs> %vt_view[%d7, %kb3_row] shape [%c16, %c16] : view<128x72xf16> -> vector<16xf16>
+      scf.schedule.fence
+      %on_ph1_6 = vector.mma %vl_ph1_1_6, %pt_ph1_1, %on_ph1_6_0 : vector<16xf16>, vector<16xf16>, vector<8xf32>
+      scf.schedule.fence
+      %on_ph1_7 = vector.mma %vl_ph1_1_7, %pt_ph1_1, %on_ph1_7_0 : vector<16xf16>, vector<16xf16>, vector<8xf32>
+      %lsum_ph1 = scalar.addf %ls_ph1_0, %ls_ph1_1 : f32
+      %ln_ph1 = scalar.addf %lsc_ph1, %lsum_ph1 : f32
+      scf.if %is_ld16 {
+        vector.store %rk0, %k_view[%key_k, %k_d0] : vector<8xf16>, view<64x136xf16>
+        vector.store %rk1, %k_view[%key_k, %k_d1] : vector<8xf16>, view<64x136xf16>
+      }
+      kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+      scf.yield %mn_ph1, %ln_ph1, %on_ph1_0, %on_ph1_1, %on_ph1_2, %on_ph1_3, %on_ph1_4, %on_ph1_5, %on_ph1_6, %on_ph1_7 : f32, f32, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>
+    }
+
+    // O without normalisation to fo, then m (natural log units) and l to the far slot.
+    %nh_cfg = config.get @ggml.flash_attn.n_head : index
+    %pitch = index.mul %nh_cfg, %c128 : index
+    %out_layout = encoding.layout.strided [%c1, %pitch] : encoding<layout>
+    %out_fa = index.mul %first_token, %pitch : index
+    %head_col = index.mul %head, %c128 : index
+    %out_first = index.add %out_fa, %head_col : index
+    %four = index.constant 4 : offset
+    %out_off = index.scale %out_first, %four : index, offset -> offset
+    %out_view = buffer.view %fo[%out_off] : buffer -> view<128x16xf32, %out_layout>
+    vector.fragment.store<result> %o0, %out_view[%d0, %c0] shape [%c16, %c16] : vector<8xf32>, view<128x16xf32, %out_layout>
+    vector.fragment.store<result> %o1, %out_view[%d1, %c0] shape [%c16, %c16] : vector<8xf32>, view<128x16xf32, %out_layout>
+    vector.fragment.store<result> %o2, %out_view[%d2, %c0] shape [%c16, %c16] : vector<8xf32>, view<128x16xf32, %out_layout>
+    vector.fragment.store<result> %o3, %out_view[%d3, %c0] shape [%c16, %c16] : vector<8xf32>, view<128x16xf32, %out_layout>
+    vector.fragment.store<result> %o4, %out_view[%d4, %c0] shape [%c16, %c16] : vector<8xf32>, view<128x16xf32, %out_layout>
+    vector.fragment.store<result> %o5, %out_view[%d5, %c0] shape [%c16, %c16] : vector<8xf32>, view<128x16xf32, %out_layout>
+    vector.fragment.store<result> %o6, %out_view[%d6, %c0] shape [%c16, %c16] : vector<8xf32>, view<128x16xf32, %out_layout>
+    vector.fragment.store<result> %o7, %out_view[%d7, %c0] shape [%c16, %c16] : vector<8xf32>, view<128x16xf32, %out_layout>
+    %ol_p, %ol_u = kernel.subgroup.shuffle<xor> %l_final, %exchange, %width : f32, i32, i32
+    %l_tot = scalar.addf %l_final, %ol_p : f32
+    %m_ln = scalar.mulf %m_final, %ln2_f : f32
+    %is_lo_half = index.cmp eq, %lane_half, %c0 : index
+    scf.if %is_lo_half {
+      %ml0 = index.mul %q_token, %n_head : index
+      %ml1 = index.add %ml0, %head : index
+      %ml2 = index.mul %ml1, %c2 : index
+      %ml3 = index.add %ml2, %ml_off : index
+      %mi = index.assume %ml3 [range(%ml3, 1024, 2147483645), lt(%ml3, %f_span)] : index
+      %li0 = index.add %ml3, %c1 : index
+      %li = index.assume %li0 [range(%li0, 1025, 2147483646), lt(%li0, %f_span)] : index
+      view.store %m_ln, %fv_view[%mi] : f32, view<[%f_span]xf32>
+      view.store %l_tot, %fv_view[%li] : f32, view<[%f_span]xf32>
+    }
+  }
+  kernel.return
+}
+
+// Merges the far part into dst for the rows of groups with F > 0: dst holds the normalised result of the tile kernel. Wave w of
+// workgroup x takes row 8 x + w (query and head), lane j channels 4 j .. 4 j + 3.
+kernel.def target(@ggml_wave32) export("ggml_flash_attn_ext_far_combine") @ggml_flash_attn_ext_far_combine(%n_wg: index) {
+  %one = index.constant 1 : index
+  %wg_size = index.constant 256 : index
+  kernel.launch.config workgroups(%n_wg, %one, %one) workgroup_size(%wg_size, %one, %one) : index
+} launch(%n_rows_in: index, %n_head_in: index, %dst_span_in: index, %fo_span_in: index, %ml_off_in: index, %f_span_in: index, %dst: buffer, %fo: buffer, %far: buffer) {
+  %n_rows = index.assume %n_rows_in [range(%n_rows_in, 1, 2147483647)] : index
+  %n_head = index.assume %n_head_in [range(%n_head_in, 1, 2147483647)] : index
+  %dst_span = index.assume %dst_span_in [range(%dst_span_in, 128, 2147483647)] : index
+  %fo_span = index.assume %fo_span_in [range(%fo_span_in, 128, 2147483647)] : index
+  %ml_off = index.assume %ml_off_in [range(%ml_off_in, 1024, 2147483647)] : index
+  %f_span = index.assume %f_span_in [range(%f_span_in, 1026, 2147483647)] : index
+  %zero = index.constant 0 : offset
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c2 = index.constant 2 : index
+  %c4 = index.constant 4 : index
+  %c8 = index.constant 8 : index
+  %c32 = index.constant 32 : index
+  %c128 = index.constant 128 : index
+  %c1023 = index.constant 1023 : index
+  %c1024 = index.constant 1024 : index
+  %zero_i32 = scalar.constant 0 : i32
+  %wgx = kernel.workgroup.id<x> : index
+  %t0 = kernel.workitem.id<x> : index
+  %t = index.assume %t0 [range(%t0, 0, 255)] : index
+  %wave = index.div %t, %c32 : index
+  %lane = index.rem %t, %c32 : index
+  %r0 = index.mul %wgx, %c8 : index
+  %row = index.add %r0, %wave : index
+  %in = index.cmp ult, %row, %n_rows : index
+  %q = index.div %row, %n_head : index
+  %g0 = index.div %q, %c128 : index
+  %g1 = index.min %g0, %c1023 : index
+  %g = index.assume %g1 [range(%g1, 0, 1023), lt(%g1, %f_span)] : index
+  %f_view = buffer.view %far[%zero] : buffer -> view<[%f_span]xi32>
+  %fv_view = buffer.view %far[%zero] : buffer -> view<[%f_span]xf32>
+  %F = view.load %f_view[%g] : view<[%f_span]xi32> -> i32
+  %f_pos = scalar.cmpi sgt, %F, %zero_i32 : i32
+  %live = scalar.andi %f_pos, %in : i1
+  scf.if %live {
+    %rm0 = index.mul %row, %c2 : index
+    %tmi0 = index.add %rm0, %c1024 : index
+    %tmi = index.assume %tmi0 [range(%tmi0, 1024, 2147483645), lt(%tmi0, %f_span)] : index
+    %tli0 = index.add %tmi0, %c1 : index
+    %tli = index.assume %tli0 [range(%tli0, 1025, 2147483646), lt(%tli0, %f_span)] : index
+    %fmi0 = index.add %rm0, %ml_off : index
+    %fmi = index.assume %fmi0 [range(%fmi0, 1024, 2147483645), lt(%fmi0, %f_span)] : index
+    %fli0 = index.add %fmi0, %c1 : index
+    %fli = index.assume %fli0 [range(%fli0, 1025, 2147483646), lt(%fli0, %f_span)] : index
+    %mt = view.load %fv_view[%tmi] : view<[%f_span]xf32> -> f32
+    %lt = view.load %fv_view[%tli] : view<[%f_span]xf32> -> f32
+    %mf = view.load %fv_view[%fmi] : view<[%f_span]xf32> -> f32
+    %lf = view.load %fv_view[%fli] : view<[%f_span]xf32> -> f32
+    %mx = scalar.maxnumf %mt, %mf : f32
+    %dt = scalar.subf %mt, %mx : f32
+    %et = scalar.expf<afn> %dt : f32
+    %df = scalar.subf %mf, %mx : f32
+    %ef = scalar.expf<afn> %df : f32
+    %wt = scalar.mulf %lt, %et : f32
+    %w = scalar.fmaf %lf, %ef, %wt : f32
+    %one_f = scalar.constant 1.0 : f32
+    %inv = scalar.divf %one_f, %w : f32
+    %gt = scalar.mulf %wt, %inv : f32
+    %gf = scalar.mulf %ef, %inv : f32
+    %gt4 = vector.splat %gt : vector<4xf32>
+    %gf4 = vector.splat %gf : vector<4xf32>
+    %ch = index.mul %lane, %c4 : index
+    %rb = index.mul %row, %c128 : index
+    %di0 = index.add %rb, %ch : index
+    %dtop = index.sub %dst_span, %c4 : index
+    %di = index.assume %di0 [range(%di0, 0, 2147483643), multiple_of(%di0, 4), le(%di0, %dtop)] : index
+    %oi0 = index.add %di0, %c0 : index
+    %otop = index.sub %fo_span, %c4 : index
+    %oi = index.assume %oi0 [range(%oi0, 0, 2147483643), multiple_of(%oi0, 4), le(%oi0, %otop)] : index
+    %d_view = buffer.view %dst[%zero] : buffer -> view<[%dst_span]xf32>
+    %o_view = buffer.view %fo[%zero] : buffer -> view<[%fo_span]xf32>
+    %yt = vector.load %d_view[%di] : view<[%dst_span]xf32> -> vector<4xf32>
+    %of = vector.load %o_view[%oi] : view<[%fo_span]xf32> -> vector<4xf32>
+    %ya = vector.mulf %yt, %gt4 : vector<4xf32>
+    %yb = vector.mulf %of, %gf4 : vector<4xf32>
+    %y = vector.addf %ya, %yb : vector<4xf32>
+    vector.store %y, %d_view[%di] : vector<4xf32>, view<[%dst_span]xf32>
+  }
+  kernel.return
+}
