@@ -10,6 +10,10 @@ config.decl @ggml.mul_mat_id.glu : %value: index where [range(%value, 0, 1)]
 // 1: the 128-route kernel without glu stores f16 values (dst offset, strides and span in halves) and ggml_moe_combine reads them.
 config.decl @ggml.mul_mat_id.d_f16 : %value: index where [range(%value, 0, 1)]
 
+// 1: the 128-route kernel puts its f16 results in LDS and stores 8 halves at a time. The caller checks that each tile is
+// whole (n_ff % 64 == 0 with glu, else n_rows % 128 == 0) and that dst offset and strides are multiples of 8 halves.
+config.decl @ggml.mul_mat_id.epi_lds : %value: index where [range(%value, 0, 1)]
+
 target.decl @ggml_wave32
 
 template.decl @ggml.mma.k64_2x2(%x_stage: buffer, %w_stage: buffer, %col0: index, %row0: index, %acc00: vector<8xf32>, %acc01: vector<8xf32>, %acc10: vector<8xf32>, %acc11: vector<8xf32>) -> (vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>)
@@ -315,6 +319,8 @@ kernel.def export("ggml_mul_mat_id_x16") @ggml_mul_mat_id_x16(%n_items: index) {
 
 template.decl @ggml.mma.k64_2x4(%x_stage: buffer, %w_stage: buffer, %col0: index, %row0: index, %acc00: vector<8xf32>, %acc01: vector<8xf32>, %acc02: vector<8xf32>, %acc03: vector<8xf32>, %acc10: vector<8xf32>, %acc11: vector<8xf32>, %acc12: vector<8xf32>, %acc13: vector<8xf32>) -> (vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>)
 
+template.decl @ggml.mma.k64_1x4(%x_stage: buffer, %w_stage: buffer, %col0: index, %row0: index, %acc00: vector<8xf32>, %acc01: vector<8xf32>, %acc02: vector<8xf32>, %acc03: vector<8xf32>) -> (vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>)
+
 template.decl @ggml.mmid.wload(%wtype: index, %weight: buffer, %w_span: index, %row_base: index, %k: index) -> (vector<9xi32>)
 
 template.decl @ggml.mmid.wdecode(%wtype: index, %raw: vector<9xi32>, %k: index) -> (vector<8xf16>, vector<8xf16>, vector<8xf16>, vector<8xf16>)
@@ -425,10 +431,28 @@ func.def inline @ggml_hrx_mmid128_x32(%xh: buffer, %xh_span: index, %x_base: ind
   func.return %x0, %x1, %x2, %x3 : vector<8xf16>, vector<8xf16>, vector<8xf16>, vector<8xf16>
 }
 
+// The matrix ops of one K step: none (mma false), the first 16 columns only (mma_hi false) or all 32 columns.
+func.def inline @ggml_hrx_mmid128_mma(%x_stage: buffer, %w_stage: buffer, %col0: index, %row0: index, %mma: i1, %mma_hi: i1, %a00: vector<8xf32>, %a01: vector<8xf32>, %a02: vector<8xf32>, %a03: vector<8xf32>, %a10: vector<8xf32>, %a11: vector<8xf32>, %a12: vector<8xf32>, %a13: vector<8xf32>) -> (vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>) {
+  %n00, %n01, %n02, %n03, %n10, %n11, %n12, %n13 = scf.if %mma -> (vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>) {
+    %h00, %h01, %h02, %h03, %h10, %h11, %h12, %h13 = scf.if %mma_hi -> (vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>) {
+      %m00, %m01, %m02, %m03, %m10, %m11, %m12, %m13 = template.apply<@ggml.mma.k64_2x4>(%x_stage, %w_stage, %col0, %row0, %a00, %a01, %a02, %a03, %a10, %a11, %a12, %a13) : (buffer, buffer, index, index, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>) -> (vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>)
+      scf.yield %m00, %m01, %m02, %m03, %m10, %m11, %m12, %m13 : vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>
+    } else {
+      %m00, %m01, %m02, %m03 = template.apply<@ggml.mma.k64_1x4>(%x_stage, %w_stage, %col0, %row0, %a00, %a01, %a02, %a03) : (buffer, buffer, index, index, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>) -> (vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>)
+      scf.yield %m00, %m01, %m02, %m03, %a10, %a11, %a12, %a13 : vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>
+    }
+    scf.yield %h00, %h01, %h02, %h03, %h10, %h11, %h12, %h13 : vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>
+  } else {
+    scf.yield %a00, %a01, %a02, %a03, %a10, %a11, %a12, %a13 : vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>
+  }
+  func.return %n00, %n01, %n02, %n03, %n10, %n11, %n12, %n13 : vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>
+}
+
 // The K loop of ggml_mul_mat_id_wmma128. Two workitems for each input column and each weight row: 32 values each for each
 // K step. The global loads of the next K step overlap the matrix ops. The loaded values are not carried to the next
-// iteration: that made the register allocation move the accumulators. mma is false for a subgroup with no live route.
-func.def inline @ggml_hrx_mmid128_kloop(%wtype: index, %weight: buffer, %w_span: index, %w_base: index, %xh: buffer, %xh_span: index, %x_base: index, %k_end: index, %local: index, %part: index, %x_stage: buffer, %w_stage: buffer, %sub_col0: index, %sub_row0: index, %mma: i1) -> (vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>) {
+// iteration: that made the register allocation move the accumulators. mma is false for a subgroup with no live route, mma_hi
+// is false if its last 16 routes are not live.
+func.def inline @ggml_hrx_mmid128_kloop(%wtype: index, %weight: buffer, %w_span: index, %w_base: index, %xh: buffer, %xh_span: index, %x_base: index, %k_end: index, %local: index, %part: index, %x_stage: buffer, %w_stage: buffer, %sub_col0: index, %sub_row0: index, %mma: i1, %mma_hi: i1) -> (vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>) {
   %c0 = index.constant 0 : index
   %c8 = index.constant 8 : index
   %c16 = index.constant 16 : index
@@ -464,12 +488,7 @@ func.def inline @ggml_hrx_mmid128_kloop(%wtype: index, %weight: buffer, %w_span:
     %raw = template.apply<@ggml.mmid.wload>(%wtype, %weight, %w_span, %w_base, %k_w_next) : (index, buffer, index, index, index) -> (vector<9xi32>)
     %x0, %x1, %x2, %x3 = func.call @ggml_hrx_mmid128_x32(%xh, %xh_span, %x_base, %k_next) : (buffer, index, index, index) -> (vector<8xf16>, vector<8xf16>, vector<8xf16>, vector<8xf16>)
     scf.schedule.fence
-    %n00, %n01, %n02, %n03, %n10, %n11, %n12, %n13 = scf.if %mma -> (vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>) {
-      %m00, %m01, %m02, %m03, %m10, %m11, %m12, %m13 = template.apply<@ggml.mma.k64_2x4>(%x_stage, %w_stage, %sub_col0, %sub_row0, %a00, %a01, %a02, %a03, %a10, %a11, %a12, %a13) : (buffer, buffer, index, index, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>) -> (vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>)
-      scf.yield %m00, %m01, %m02, %m03, %m10, %m11, %m12, %m13 : vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>
-    } else {
-      scf.yield %a00, %a01, %a02, %a03, %a10, %a11, %a12, %a13 : vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>
-    }
+    %n00, %n01, %n02, %n03, %n10, %n11, %n12, %n13 = func.call @ggml_hrx_mmid128_mma(%x_stage, %w_stage, %sub_col0, %sub_row0, %mma, %mma_hi, %a00, %a01, %a02, %a03, %a10, %a11, %a12, %a13) : (buffer, buffer, index, index, i1, i1, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>) -> (vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>)
     scf.schedule.fence
     // The stage stores of the next K step wait until all subgroups are done with this one.
     kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
@@ -485,12 +504,7 @@ func.def inline @ggml_hrx_mmid128_kloop(%wtype: index, %weight: buffer, %w_span:
     kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
     scf.yield %n00, %n01, %n02, %n03, %n10, %n11, %n12, %n13 : vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>
   }
-  %out00, %out01, %out02, %out03, %out10, %out11, %out12, %out13 = scf.if %mma -> (vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>) {
-      %m00, %m01, %m02, %m03, %m10, %m11, %m12, %m13 = template.apply<@ggml.mma.k64_2x4>(%x_stage, %w_stage, %sub_col0, %sub_row0, %acc00, %acc01, %acc02, %acc03, %acc10, %acc11, %acc12, %acc13) : (buffer, buffer, index, index, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>) -> (vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>)
-      scf.yield %m00, %m01, %m02, %m03, %m10, %m11, %m12, %m13 : vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>
-    } else {
-      scf.yield %acc00, %acc01, %acc02, %acc03, %acc10, %acc11, %acc12, %acc13 : vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>
-    }
+  %out00, %out01, %out02, %out03, %out10, %out11, %out12, %out13 = func.call @ggml_hrx_mmid128_mma(%x_stage, %w_stage, %sub_col0, %sub_row0, %mma, %mma_hi, %acc00, %acc01, %acc02, %acc03, %acc10, %acc11, %acc12, %acc13) : (buffer, buffer, index, index, i1, i1, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>) -> (vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>)
   func.return %out00, %out01, %out02, %out03, %out10, %out11, %out12, %out13 : vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>
 }
 
@@ -605,6 +619,119 @@ func.def inline @ggml_hrx_mmid128_store_act(%dst: buffer, %d_span: index, %d_col
   func.return
 }
 
+// GLU mode with epi_lds: the f16 activations of a gate tile and its up tile into stage[col][out0 + 0..15] (pitch 72).
+func.def inline @ggml_hrx_mmid128_lds_act(%stage: buffer, %col0: index, %out0: index, %gate: vector<8xf32>, %up: vector<8xf32>, %es: f32, %p: vector<8xf32>) {
+  %lane0 = kernel.subgroup.lane.id : index
+  %lane = index.assume %lane0 [range(%lane0, 0, 31)] : index
+  %origin = index.constant 0 : offset
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c2 = index.constant 2 : index
+  %c8 = index.constant 8 : index
+  %c16 = index.constant 16 : index
+  %view = buffer.view %stage[%origin] : buffer -> view<128x72xf16>
+  %lane_col = index.div %lane, %c16 : index
+  %lane_row = index.rem %lane, %c16 : index
+  %out = index.add %out0, %lane_row : index
+  %col_first = index.add %col0, %lane_col : index
+  scf.for %e = [%c0 to %c8 step %c1] unroll {
+    %col_off = index.mul %e, %c2 : index
+    %col = index.add %col_first, %col_off : index
+    %g = vector.extract %gate[%e] : vector<8xf32> -> f32
+    %u = vector.extract %up[%e] : vector<8xf32> -> f32
+    %v = func.call @ggml_hrx_mmid_act(%g, %u, %es, %p) : (f32, f32, f32, vector<8xf32>) -> (f32)
+    %h = scalar.fptrunc %v : f32 to f16
+    view.store %h, %view[%col, %out] : f16, view<128x72xf16>
+  }
+  func.return
+}
+
+// Down mode with epi_lds: acc times es and the column weight as f16 into stage[col][out0 + 0..15] (pitch 72).
+func.def inline @ggml_hrx_mmid128_lds_val(%stage: buffer, %d_wts: buffer, %col0: index, %out0: index, %acc: vector<8xf32>, %es: f32) {
+  %lane0 = kernel.subgroup.lane.id : index
+  %lane = index.assume %lane0 [range(%lane0, 0, 31)] : index
+  %origin = index.constant 0 : offset
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c2 = index.constant 2 : index
+  %c8 = index.constant 8 : index
+  %c16 = index.constant 16 : index
+  %view = buffer.view %stage[%origin] : buffer -> view<128x72xf16>
+  %wts_view = buffer.view %d_wts[%origin] : buffer -> view<128xf32>
+  %lane_col = index.div %lane, %c16 : index
+  %lane_row = index.rem %lane, %c16 : index
+  %out = index.add %out0, %lane_row : index
+  %col_first = index.add %col0, %lane_col : index
+  scf.for %e = [%c0 to %c8 step %c1] unroll {
+    %col_off = index.mul %e, %c2 : index
+    %col0e = index.add %col_first, %col_off : index
+    %col = index.assume %col0e [range(%col0e, 0, 127)] : index
+    %a = vector.extract %acc[%e] : vector<8xf32> -> f32
+    %wt = view.load %wts_view[%col] : view<128xf32> -> f32
+    %scaled = scalar.mulf %a, %es : f32
+    %value = scalar.mulf %scaled, %wt : f32
+    %h = scalar.fptrunc %value : f32 to f16
+    view.store %h, %view[%col, %out] : f16, view<128x72xf16>
+  }
+  func.return
+}
+
+// Down mode with epi_lds: the 2 x 4 tiles of a subgroup (columns col0 and col1, rows 0 to 63) into stage.
+func.def inline @ggml_hrx_mmid128_lds_vals(%stage: buffer, %d_wts: buffer, %col0: index, %col1: index, %acc00: vector<8xf32>, %acc01: vector<8xf32>, %acc02: vector<8xf32>, %acc03: vector<8xf32>, %acc10: vector<8xf32>, %acc11: vector<8xf32>, %acc12: vector<8xf32>, %acc13: vector<8xf32>, %es: f32) {
+  %c0 = index.constant 0 : index
+  %c16 = index.constant 16 : index
+  %c32 = index.constant 32 : index
+  %c48 = index.constant 48 : index
+  func.call @ggml_hrx_mmid128_lds_val(%stage, %d_wts, %col0, %c0, %acc00, %es) : (buffer, buffer, index, index, vector<8xf32>, f32)
+  func.call @ggml_hrx_mmid128_lds_val(%stage, %d_wts, %col0, %c16, %acc01, %es) : (buffer, buffer, index, index, vector<8xf32>, f32)
+  func.call @ggml_hrx_mmid128_lds_val(%stage, %d_wts, %col0, %c32, %acc02, %es) : (buffer, buffer, index, index, vector<8xf32>, f32)
+  func.call @ggml_hrx_mmid128_lds_val(%stage, %d_wts, %col0, %c48, %acc03, %es) : (buffer, buffer, index, index, vector<8xf32>, f32)
+  func.call @ggml_hrx_mmid128_lds_val(%stage, %d_wts, %col1, %c0, %acc10, %es) : (buffer, buffer, index, index, vector<8xf32>, f32)
+  func.call @ggml_hrx_mmid128_lds_val(%stage, %d_wts, %col1, %c16, %acc11, %es) : (buffer, buffer, index, index, vector<8xf32>, f32)
+  func.call @ggml_hrx_mmid128_lds_val(%stage, %d_wts, %col1, %c32, %acc12, %es) : (buffer, buffer, index, index, vector<8xf32>, f32)
+  func.call @ggml_hrx_mmid128_lds_val(%stage, %d_wts, %col1, %c48, %acc13, %es) : (buffer, buffer, index, index, vector<8xf32>, f32)
+  func.return
+}
+
+// Stores stage[col][0..63] (f16, pitch 72) of the 128 columns at dst[base(col) + out0 + 0..63]: 8 halves for each store,
+// 4 stores for each of the 256 workitems. A column with base -1 is not stored.
+func.def inline @ggml_hrx_mmid128_lds_flush(%stage: buffer, %dst: buffer, %d_span: index, %d_cols: buffer, %t: index, %out0: index) {
+  %origin = index.constant 0 : offset
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c4 = index.constant 4 : index
+  %c7 = index.constant 7 : index
+  %c8 = index.constant 8 : index
+  %c256 = index.constant 256 : index
+  %zero = scalar.constant 0 : i32
+  %view = buffer.view %stage[%origin] : buffer -> view<128x72xf16>
+  %cols_view = buffer.view %d_cols[%origin] : buffer -> view<128xi32>
+  %dst_view = buffer.view %dst[%origin] : buffer -> view<[%d_span]xf16>
+  scf.for %i = [%c0 to %c4 step %c1] unroll {
+    %step = index.mul %i, %c256 : index
+    %chunk = index.add %t, %step : index
+    %col0 = index.div %chunk, %c8 : index
+    %col = index.assume %col0 [range(%col0, 0, 127)] : index
+    %seg = index.rem %chunk, %c8 : index
+    %k = index.mul %seg, %c8 : index
+    %v = vector.load %view[%col, %k] : view<128x72xf16> -> vector<8xf16>
+    %base32 = view.load %cols_view[%col] : view<128xi32> -> i32
+    %col_ok = scalar.cmpi sge, %base32, %zero : i32
+    scf.if %col_ok {
+      %base = index.cast %base32 : i32 to index
+      %rel = index.add %out0, %k : index
+      %index0 = index.add %base, %rel : index
+      %index = index.assume %index0 [range(%index0, 0, 2147483640)] : index
+      %last = index.add %index, %c7 : index
+      %in_span = index.cmp ult, %last, %d_span : index
+      scf.if %in_span {
+        vector.store %v, %dst_view[%index] : vector<8xf16>, view<[%d_span]xf16>
+      }
+    }
+  }
+  func.return
+}
+
 // MUL_MAT_ID over the records of mul_mat_id_routes.loom with a tile of 128 routes: 128 weight rows and one record for each
 // workgroup in y. The input is the f16 copy of ggml_mul_mat_id_x16 at xh_off (in halves) in the table buffer. The sums are in
 // f32 in the same order as in ggml_mul_mat_id_wmma. Each subgroup has 32 routes and 64 rows. A subgroup with no live route
@@ -669,6 +796,8 @@ kernel.def target(@ggml_wave32) export("ggml_mul_mat_id_wmma128") @ggml_mul_mat_
   %rec = index.assume %rec0 [range(%rec0, 0, 2147483646)] : index
   %weight_noalias, %table_noalias, %dst_noalias = buffer.assume.noalias %weight, %table, %dst : buffer, buffer, buffer
   %glu = index.cmp eq, %glu_cfg, %c1 : index
+  %epi_cfg = config.get @ggml.mul_mat_id.epi_lds : index
+  %epi_lds = index.cmp eq, %epi_cfg, %c1 : index
   %w_stage = buffer.alloca<workgroup> align(16) %w_stage_bytes : buffer
   %x_stage = buffer.alloca<workgroup> align(16) %x_stage_bytes : buffer
   %d_cols = buffer.alloca<workgroup> align(16) %cols_bytes : buffer
@@ -807,9 +936,11 @@ kernel.def target(@ggml_wave32) export("ggml_mul_mat_id_wmma128") @ggml_mul_mat_
     %sub_col0 = index.mul %ms, %c32 : index
     %sub_row0 = index.mul %ns, %c64 : index
     %sub_live = index.cmp ult, %sub_col0, %live : index
+    %sub_col_hi = index.add %sub_col0, %c16 : index
+    %sub_live_hi = index.cmp ult, %sub_col_hi, %live : index
 
     %acc00, %acc01, %acc02, %acc03, %acc10, %acc11, %acc12, %acc13 = scf.if %e_in -> (vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>) {
-      %val00, %val01, %val02, %val03, %val10, %val11, %val12, %val13 = func.call @ggml_hrx_mmid128_kloop(%wtype, %weight_noalias, %w_span, %w_base, %table_noalias, %xh_span, %x_base, %k_size, %local, %part, %x_stage, %w_stage, %sub_col0, %sub_row0, %sub_live) : (index, buffer, index, index, buffer, index, index, index, index, index, buffer, buffer, index, index, i1) -> (vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>)
+      %val00, %val01, %val02, %val03, %val10, %val11, %val12, %val13 = func.call @ggml_hrx_mmid128_kloop(%wtype, %weight_noalias, %w_span, %w_base, %table_noalias, %xh_span, %x_base, %k_size, %local, %part, %x_stage, %w_stage, %sub_col0, %sub_row0, %sub_live, %sub_live_hi) : (index, buffer, index, index, buffer, index, index, index, index, index, buffer, buffer, index, index, i1, i1) -> (vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>)
       scf.yield %val00, %val01, %val02, %val03, %val10, %val11, %val12, %val13 : vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>
     } else {
       %zero = template.apply<@ggml.mma.zero_acc>() : () -> (vector<8xf32>)
@@ -841,10 +972,36 @@ kernel.def target(@ggml_wave32) export("ggml_mul_mat_id_wmma128") @ggml_mul_mat_
       %sub_out0 = index.div %sub_row0, %c2 : index
       %act_row0 = index.add %tile_out0, %sub_out0 : index
       %act_row1 = index.add %act_row0, %c16 : index
-      func.call @ggml_hrx_mmid128_store_act(%dst_noalias, %d_span, %d_cols, %sub_col0, %act_row0, %n_ff, %acc00, %acc02, %es_value, %params) : (buffer, index, buffer, index, index, index, vector<8xf32>, vector<8xf32>, f32, vector<8xf32>)
-      func.call @ggml_hrx_mmid128_store_act(%dst_noalias, %d_span, %d_cols, %sub_col0, %act_row1, %n_ff, %acc01, %acc03, %es_value, %params) : (buffer, index, buffer, index, index, index, vector<8xf32>, vector<8xf32>, f32, vector<8xf32>)
-      func.call @ggml_hrx_mmid128_store_act(%dst_noalias, %d_span, %d_cols, %out_col1, %act_row0, %n_ff, %acc10, %acc12, %es_value, %params) : (buffer, index, buffer, index, index, index, vector<8xf32>, vector<8xf32>, f32, vector<8xf32>)
-      func.call @ggml_hrx_mmid128_store_act(%dst_noalias, %d_span, %d_cols, %out_col1, %act_row1, %n_ff, %acc11, %acc13, %es_value, %params) : (buffer, index, buffer, index, index, index, vector<8xf32>, vector<8xf32>, f32, vector<8xf32>)
+      scf.if %epi_lds {
+        %lds_row1 = index.add %sub_out0, %c16 : index
+        // The matrix ops of all subgroups read x_stage until here.
+        kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+        func.call @ggml_hrx_mmid128_lds_act(%x_stage, %sub_col0, %sub_out0, %acc00, %acc02, %es_value, %params) : (buffer, index, index, vector<8xf32>, vector<8xf32>, f32, vector<8xf32>)
+        func.call @ggml_hrx_mmid128_lds_act(%x_stage, %sub_col0, %lds_row1, %acc01, %acc03, %es_value, %params) : (buffer, index, index, vector<8xf32>, vector<8xf32>, f32, vector<8xf32>)
+        func.call @ggml_hrx_mmid128_lds_act(%x_stage, %out_col1, %sub_out0, %acc10, %acc12, %es_value, %params) : (buffer, index, index, vector<8xf32>, vector<8xf32>, f32, vector<8xf32>)
+        func.call @ggml_hrx_mmid128_lds_act(%x_stage, %out_col1, %lds_row1, %acc11, %acc13, %es_value, %params) : (buffer, index, index, vector<8xf32>, vector<8xf32>, f32, vector<8xf32>)
+        kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+        func.call @ggml_hrx_mmid128_lds_flush(%x_stage, %dst_noalias, %d_span, %d_cols, %t, %tile_out0) : (buffer, buffer, index, buffer, index, index)
+      } else {
+        func.call @ggml_hrx_mmid128_store_act(%dst_noalias, %d_span, %d_cols, %sub_col0, %act_row0, %n_ff, %acc00, %acc02, %es_value, %params) : (buffer, index, buffer, index, index, index, vector<8xf32>, vector<8xf32>, f32, vector<8xf32>)
+        func.call @ggml_hrx_mmid128_store_act(%dst_noalias, %d_span, %d_cols, %sub_col0, %act_row1, %n_ff, %acc01, %acc03, %es_value, %params) : (buffer, index, buffer, index, index, index, vector<8xf32>, vector<8xf32>, f32, vector<8xf32>)
+        func.call @ggml_hrx_mmid128_store_act(%dst_noalias, %d_span, %d_cols, %out_col1, %act_row0, %n_ff, %acc10, %acc12, %es_value, %params) : (buffer, index, buffer, index, index, index, vector<8xf32>, vector<8xf32>, f32, vector<8xf32>)
+        func.call @ggml_hrx_mmid128_store_act(%dst_noalias, %d_span, %d_cols, %out_col1, %act_row1, %n_ff, %acc11, %acc13, %es_value, %params) : (buffer, index, buffer, index, index, index, vector<8xf32>, vector<8xf32>, f32, vector<8xf32>)
+      }
+    } else {
+    scf.if %epi_lds {
+      kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+      // Subgroups with rows 0 to 63 use x_stage, the others w_stage.
+      %low_half = index.cmp eq, %ns, %c0 : index
+      scf.if %low_half {
+        func.call @ggml_hrx_mmid128_lds_vals(%x_stage, %d_wts, %sub_col0, %out_col1, %acc00, %acc01, %acc02, %acc03, %acc10, %acc11, %acc12, %acc13, %es_value) : (buffer, buffer, index, index, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, f32)
+      } else {
+        func.call @ggml_hrx_mmid128_lds_vals(%w_stage, %d_wts, %sub_col0, %out_col1, %acc00, %acc01, %acc02, %acc03, %acc10, %acc11, %acc12, %acc13, %es_value) : (buffer, buffer, index, index, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, f32)
+      }
+      kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+      %tile_row1 = index.add %tile_row0, %c64 : index
+      func.call @ggml_hrx_mmid128_lds_flush(%x_stage, %dst_noalias, %d_span, %d_cols, %t, %tile_row0) : (buffer, buffer, index, buffer, index, index)
+      func.call @ggml_hrx_mmid128_lds_flush(%w_stage, %dst_noalias, %d_span, %d_cols, %t, %tile_row1) : (buffer, buffer, index, buffer, index, index)
     } else {
     %out_row0 = index.add %tile_row0, %sub_row0 : index
     %out_row1 = index.add %out_row0, %c16 : index
@@ -858,6 +1015,7 @@ kernel.def target(@ggml_wave32) export("ggml_mul_mat_id_wmma128") @ggml_mul_mat_
     func.call @ggml_hrx_mmid128_store(%dst_noalias, %d_span, %d_cols, %d_wts, %out_col1, %out_row1, %n_rows, %acc11, %es_value) : (buffer, index, buffer, buffer, index, index, index, vector<8xf32>, f32)
     func.call @ggml_hrx_mmid128_store(%dst_noalias, %d_span, %d_cols, %d_wts, %out_col1, %out_row2, %n_rows, %acc12, %es_value) : (buffer, index, buffer, buffer, index, index, index, vector<8xf32>, f32)
     func.call @ggml_hrx_mmid128_store(%dst_noalias, %d_span, %d_cols, %d_wts, %out_col1, %out_row3, %n_rows, %acc13, %es_value) : (buffer, index, buffer, buffer, index, index, index, vector<8xf32>, f32)
+    }
     }
   }
   kernel.return

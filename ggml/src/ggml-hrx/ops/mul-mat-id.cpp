@@ -198,9 +198,14 @@ static bool ggml_hrx_mmid128_run(ggml_backend_hrx_context * ctx, const ggml_tens
     desc.symbol = "ggml_mul_mat_id_wmma128";
     desc.libs   = { "motifs/common.loom", "motifs/float.loom", "motifs/q4_0.loom", "motifs/q8_0.loom", "motifs/nvfp4.loom",
                     "motifs/wmma.loom", "matmul/lib/mm_core.loom", "matmul/lib/mm_wmma.loom", "matmul/lib/mm_id_wmma.loom" };
+    // f16 results through LDS with 16-byte stores: whole tiles and dst offsets of 8 halves. gfx1151, Inkling 2 Mini, 4096 tokens
+    // (model graph, device timestamps): down 6.95 -> 6.37 ms, gate/up 12.11 -> 11.90 ms per call.
+    const bool epi_lds = out_off >= 0 && out_off % 8 == 0 &&
+                         (glu != nullptr ? w->ne[1] / 2 % 64 == 0 : out_f16 && w->ne[1] % 128 == 0);
     desc.config = { { "ggml.mul_mat_id.weight_type", std::to_string(ggml_hrx_mul_mat_id_weight_type(w->type)) },
                     { "ggml.mul_mat_id.glu", glu != nullptr ? "1" : "0" },
-                    { "ggml.mul_mat_id.d_f16", out_f16 ? "1" : "0" } };
+                    { "ggml.mul_mat_id.d_f16", out_f16 ? "1" : "0" },
+                    { "ggml.mul_mat_id.epi_lds", epi_lds ? "1" : "0" } };
     std::vector<int64_t> scalars = {
         k, w->ne[1], w->ne[2], n_ids, ne11, sc.records,
         (int64_t) (w->nb[1] / 2), (int64_t) (w->nb[2] / 2), (int64_t) (ggml_nbytes(w) / 2),
