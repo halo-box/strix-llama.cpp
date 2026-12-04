@@ -26,6 +26,7 @@ static constexpr ggml_hrx_tune ggml_hrx_tune_rdna3_5 = [] {
     t.nodes_per_submit   = 64;
     t.nodes_first_submit = 8;
     t.mapped_readback    = false;
+    t.host_copy          = true;
     for (int i = 0; i < GGML_TYPE_COUNT; ++i) {
         t.mul_mat_vec[i] = {
             /* .max_cols     = */ 8,
@@ -60,9 +61,13 @@ static constexpr ggml_hrx_tune ggml_hrx_tune_rdna3_5 = [] {
     return t;
 }();
 
-// Untuned. These families use the RDNA3.5 values.
-static constexpr ggml_hrx_tune ggml_hrx_tune_rdna3 = ggml_hrx_tune_rdna3_5;
-static constexpr ggml_hrx_tune ggml_hrx_tune_rdna4 = ggml_hrx_tune_rdna3_5;
+// Untuned. These families use the RDNA3.5 values, except host_copy: they can be discrete GPUs.
+static constexpr ggml_hrx_tune ggml_hrx_tune_rdna3 = [] {
+    ggml_hrx_tune t = ggml_hrx_tune_rdna3_5;
+    t.host_copy = false;
+    return t;
+}();
+static constexpr ggml_hrx_tune ggml_hrx_tune_rdna4 = ggml_hrx_tune_rdna3;
 
 // Tuned on gfx1201.
 static constexpr ggml_hrx_tune ggml_hrx_tune_gfx1201 = [] {

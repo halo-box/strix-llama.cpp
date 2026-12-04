@@ -10,6 +10,11 @@
 #include <cstring>
 #include <limits>
 #include <optional>
+#include <thread>
+
+#ifdef __linux__
+#include <sys/mman.h>
+#endif
 
 static constexpr size_t GGML_HRX_ALIGNMENT = 256;
 
@@ -37,6 +42,7 @@ struct ggml_hrx_buffer_context {
     bool shared_pool = false;
     ggml_hrx_device_context * dev    = nullptr;
     hrx_buffer_t              buffer = nullptr;
+    uint8_t *                 host   = nullptr; // Host address of the memory if tune->host_copy, else nullptr.
 };
 
 static void ggml_hrx_weight_changed(ggml_backend_buffer_t buffer) {
@@ -172,12 +178,98 @@ static void ggml_backend_hrx_buffer_get_tensor(ggml_backend_buffer_t buffer, con
     }
 }
 
+struct ggml_hrx_host_copy {
+    uint8_t *       dst;
+    const uint8_t * src;
+    size_t          size;
+};
+
+// Llama state save/restore on gfx1151 (Ryzen AI Max+ 395), 128 ranges, 172 MB, into new untouched host memory as the server
+// allocates it: hrx_stream_copy_d2h 4.7 GB/s (1 MiB staging steps and one page fault per 4 KiB); host memcpy 5.7 GB/s,
+// with MADV_HUGEPAGE 15 GB/s, with 8 threads 37 GB/s. Writes to device memory: 19 GB/s, 45 GB/s with 8 threads.
+static void ggml_hrx_host_copy_run(const std::vector<ggml_hrx_host_copy> & copies, bool to_host) {
+    size_t total = 0;
+    for (const auto & c : copies) {
+        total += c.size;
+    }
+#ifdef __linux__
+    // One fault for each 2 MiB page instead of each 4 KiB page of new caller memory. The hint does not change the data.
+    // A state blob has small headers between the ranges, so join ranges with gaps up to 1 MiB.
+    auto advise = [](uintptr_t lo, uintptr_t hi) {
+        const uintptr_t huge = 2u << 20, a = (lo + huge - 1) & ~(huge - 1), b = hi & ~(huge - 1);
+        if (b > a) {
+            madvise((void *) a, b - a, MADV_HUGEPAGE);
+        }
+    };
+    if (to_host) {
+        uintptr_t lo = 0, hi = 0;
+        for (const auto & c : copies) {
+            const uintptr_t p = (uintptr_t) c.dst;
+            if (hi == 0 || p < hi || p - hi > (1u << 20)) {
+                advise(lo, hi);
+                lo = p;
+            }
+            hi = std::max(hi, p + c.size);
+        }
+        advise(lo, hi);
+    }
+#else
+    GGML_UNUSED(to_host);
+#endif
+    const size_t n_threads = std::clamp<size_t>(total / (16u << 20), 1, 8);
+    const size_t part      = (total + n_threads - 1) / n_threads;
+    auto worker = [&](size_t t) {
+        const size_t begin = t * part, end = std::min(total, begin + part);
+        size_t pos = 0;
+        for (const auto & c : copies) {
+            const size_t x = std::max(begin, pos), y = std::min(end, pos + c.size);
+            if (x < y) {
+                std::memcpy(c.dst + (x - pos), c.src + (x - pos), y - x);
+            }
+            pos += c.size;
+        }
+    };
+    std::vector<std::thread> threads;
+    for (size_t t = 1; t < n_threads; ++t) {
+        threads.emplace_back(worker, t);
+    }
+    worker(0);
+    for (auto & t : threads) {
+        t.join();
+    }
+}
+
 // A state save or restore moves many small ranges. The stream queues all copies, then the host waits one time.
 // The tensors can be in other buffers of the same type, on the same device.
 static void ggml_backend_hrx_buffer_set_tensor_n(ggml_backend_buffer_t buffer, ggml_tensor * const * tensors, const void * const * data,
                                                  const size_t * offsets, const size_t * sizes, size_t n_tensors) {
     ggml_hrx_device_context * dev = ((ggml_hrx_buffer_context *) buffer->context)->dev;
     std::lock_guard<std::mutex> lock(dev->buffer_mutex);
+    std::vector<ggml_hrx_host_copy> copies;
+    for (size_t i = 0; i < n_tensors && dev->tune->host_copy; ++i) {
+        auto * bctx = (ggml_hrx_buffer_context *) ggml_hrx_tensor_buffer(tensors[i])->context;
+        if (bctx->host == nullptr) {
+            copies.clear();
+            break;
+        }
+        if (sizes[i] != 0) {
+            copies.push_back({ bctx->host + ggml_hrx_tensor_offset(tensors[i]) + offsets[i], (const uint8_t *) data[i], sizes[i] });
+        }
+    }
+    if (!copies.empty()) {
+        // Earlier fills and uploads in buffer_stream must not overwrite the new data.
+        if (dev->upload_pending && !ggml_hrx_sync_buffer_stream(dev)) {
+            GGML_ABORT("%s: HRX upload failed", __func__);
+        }
+        for (size_t i = 0; i < n_tensors; ++i) {
+            ggml_backend_buffer_t buf = ggml_hrx_tensor_buffer(tensors[i]);
+            ggml_hrx_weight_changed(buf);
+            const size_t dst = ggml_hrx_tensor_offset(tensors[i]) + offsets[i];
+            GGML_ASSERT(dst <= buf->size && sizes[i] <= buf->size - dst);
+        }
+        ggml_hrx_host_copy_run(copies, false);
+        return;
+    }
     for (size_t i = 0; i < n_tensors; ++i) {
         if (sizes[i] == 0) {
             continue;
@@ -200,6 +292,27 @@ static void ggml_backend_hrx_buffer_get_tensor_n(ggml_backend_buffer_t buffer, c
                                                  const size_t * offsets, const size_t * sizes, size_t n_tensors) {
     ggml_hrx_device_context * dev = ((ggml_hrx_buffer_context *) buffer->context)->dev;
     std::lock_guard<std::mutex> lock(dev->buffer_mutex);
+    std::vector<ggml_hrx_host_copy> copies;
+    for (size_t i = 0; i < n_tensors && dev->tune->host_copy; ++i) {
+        ggml_backend_buffer_t buf  = ggml_hrx_tensor_buffer(tensors[i]);
+        auto *                bctx = (ggml_hrx_buffer_context *) buf->context;
+        const size_t          src  = ggml_hrx_tensor_offset(tensors[i]) + offsets[i];
+        if (bctx->host == nullptr) {
+            copies.clear();
+            break;
+        }
+        GGML_ASSERT(src <= buf->size && sizes[i] <= buf->size - src);
+        if (sizes[i] != 0) {
+            copies.push_back({ (uint8_t *) data[i], bctx->host + src, sizes[i] });
+        }
+    }
+    if (!copies.empty()) {
+        if (dev->upload_pending && !ggml_hrx_sync_buffer_stream(dev)) {
+            GGML_ABORT("%s: HRX download failed", __func__);
+        }
+        ggml_hrx_host_copy_run(copies, true);
+        return;
+    }
     for (size_t i = 0; i < n_tensors; ++i) {
         if (sizes[i] == 0) {
             continue;
@@ -272,6 +385,23 @@ static const char * ggml_backend_hrx_buffer_type_get_name(ggml_backend_buffer_ty
     return ((ggml_hrx_device_context *) buft->context)->name.c_str();
 }
 
+static uint8_t * ggml_hrx_host_address(ggml_hrx_device_context * dev, hrx_buffer_t buffer) {
+    if (buffer == nullptr || !dev->tune->host_copy) {
+        return nullptr;
+    }
+    hrx_memory_scope_t scope   = {};
+    uint64_t           address = 0;
+    hrx_status_t       status  = hrx_device_query_host_memory_scope(dev->device, &scope);
+    if (hrx_status_is_ok(status)) {
+        status = hrx_buffer_query_address(buffer, scope, HRX_BUFFER_INTERFACE_HOST, &address);
+    }
+    if (!hrx_status_is_ok(status)) {
+        hrx_status_ignore(status);
+        return nullptr;
+    }
+    return (uint8_t *) (uintptr_t) address;
+}
+
 static ggml_backend_buffer_t ggml_backend_hrx_buffer_type_alloc_buffer(ggml_backend_buffer_type_t buft, size_t size) {
     auto * dev = (ggml_hrx_device_context *) buft->context;
 
@@ -291,6 +421,7 @@ static ggml_backend_buffer_t ggml_backend_hrx_buffer_type_alloc_buffer(ggml_back
     auto * ctx   = new ggml_hrx_buffer_context;
     ctx->dev     = dev;
     ctx->buffer  = allocation;
+    ctx->host    = ggml_hrx_host_address(dev, allocation);
     return ggml_backend_buffer_init(buft, ggml_backend_hrx_buffer_interface, ctx, size);
 }
 
@@ -298,6 +429,7 @@ ggml_backend_buffer_t ggml_hrx_wrap_buffer(ggml_hrx_device_context * dev, hrx_bu
     auto * ctx   = new ggml_hrx_buffer_context;
     ctx->dev     = dev;
     ctx->buffer  = buffer;
+    ctx->host    = ggml_hrx_host_address(dev, buffer);
     ctx->shared_pool = true;
     return ggml_backend_buffer_init(&dev->buft, ggml_backend_hrx_buffer_interface, ctx, size);
 }
