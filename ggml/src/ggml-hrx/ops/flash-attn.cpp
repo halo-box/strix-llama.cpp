@@ -390,7 +390,7 @@ static bool ggml_hrx_flash_attn_ext_run(ggml_backend_hrx_context * ctx, const gg
         // Inkling's 5120-cell SWA cache takes about 3.5 ms per mature call on gfx1151 with four query tiles and three heads per group.
         const bool swa = strcmp(ctx->device->arch->name, "gfx1151") == 0 && use_range && bias.mm_on && bias.sub_on &&
                          ggml_hrx_flash_attn_ext_vec_mask(node) && n_seq == 1 && m_ne3 == 1 && n_head == 24 && ratio == 3 &&
-                         bias.n_bins == 1025 && n_q % 64 == 0 && n_kv == n_q + 1024 && n_kv <= 5120;
+                         bias.n_bins == 1025 && n_q >= 64 && n_kv % 64 == 0 && n_kv >= n_q + 1024 && n_kv <= 5120;
         const int64_t r_span    = use_range ? 36 * n_rowsb * n_words : 2;
         const ggml_tensor * cls = q;
         bool                cls_hit = false;
@@ -398,7 +398,7 @@ static bool ggml_hrx_flash_attn_ext_run(ggml_backend_hrx_context * ctx, const gg
             const int64_t key[12] = { (int64_t) (intptr_t) mask->data, (int64_t) (intptr_t) bias.indices->data, n_q, n_kv, m_ne2, m_ne3,
                                       ms[1], ms[2], ms[3], bias.on ? bias.n_bins : 0, bias.i_s1, swa ? -n_rowsb : n_rowsb };
             const bool cache = ggml_hrx_fa_cls_static(mask) && (!bias.on || ggml_hrx_fa_cls_static(bias.indices));
-            const int64_t swa_words = swa ? (n_q / 64) * (n_kv / 32 + 1) : 0;
+            const int64_t swa_words = swa ? (n_q + 63) / 64 * (n_kv / 32 + 1) : 0;
             ggml_hrx_fa_cls_slot * slot = ggml_hrx_fa_cls_get(ctx, key, cache, (size_t) (r_span + swa_words) * sizeof(int32_t), cls_hit);
             if (slot == nullptr) {
                 return false;
@@ -456,7 +456,7 @@ static bool ggml_hrx_flash_attn_ext_run(ggml_backend_hrx_context * ctx, const gg
                 prep.file = "flash_attn/flash_attn_ext_swa_f16.loom";
                 prep.symbol = "ggml_flash_attn_ext_swa_prep";
                 prep.libs = { "flash_attn/flash_attn_ext_f32_f16_tile.loom" };
-                ok = ggml_hrx_dispatch(ctx, ggml_hrx_get_kernel(ctx->device, prep), { n_q / 64 }, { n_q, n_kv, n_words, r_span }, { cls });
+                ok = ggml_hrx_dispatch(ctx, ggml_hrx_get_kernel(ctx->device, prep), { (n_q + 63) / 64 }, { n_q, n_kv, n_words, r_span }, { cls });
             }
             ctx->dispatch_writes = old_writes;
             if (!ok) {

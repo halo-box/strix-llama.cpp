@@ -18612,6 +18612,12 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     // and the sink and tap projections (F16 weights, at most 32 rows)
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F16, GGML_TYPE_F16, 24, 256, 2304, {1, 1}, {1, 1}));
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F16, GGML_TYPE_F16, 32, 300, 2304, {1, 1}, {1, 1}, {0, 1, 2, 3}, 2368));
+    // ragged token counts (HRX t256: the last tile overlaps the one before it; 255 stays on the F32 path)
+    for (int64_t n : {255, 257, 300, 2044}) {
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F16, 1024, n, 2304, {1, 1}, {1, 1}, {0, 1, 2, 3}, 2368));
+    }
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F16, 384, 4092, 2304, {1, 1}, {1, 1}));
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F16, 2304, 300, 3072, {1, 1}, {1, 1}, {0, 1, 2, 3}, 3136));
 
     for (int64_t n : {127, 128, 129}) {
         test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 128, n, 5120, {1, 1}, {1, 1}));
@@ -20236,6 +20242,11 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_flash_attn_ext_indexed_bias(128, 24, 8, 5120, 300, 1025, 0, true, mm));
     }
     test_cases.emplace_back(new test_flash_attn_ext_indexed_bias(128, 24, 8, 1536, 512, 1025, 1024, true, true, 700, 1, true));
+    // a wrapped window cache with a batch that is not a multiple of 64 (as the last ubatch of a server prompt)
+    for (int64_t nb : { 500, 470, 300 }) {
+        test_cases.emplace_back(new test_flash_attn_ext_indexed_bias(128, 24, 8, 1536, nb, 1025, 1024, true, true, 700));
+    }
+    test_cases.emplace_back(new test_flash_attn_ext_indexed_bias(128, 24, 8, 1536, 500, 1025, 1024, true, true, 700, 1, true));
     // two layers that share the classes of the mask and the indices
     test_cases.emplace_back(new test_flash_attn_ext_indexed_bias(128, 24, 8, 1536, 512, 1025, 1024, true, true, 700, 2));
     test_cases.emplace_back(new test_flash_attn_ext_indexed_bias(128, 24, 8, 5120, 300, 1025, 0, true, true, 0, 2));
@@ -21150,6 +21161,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
         test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F16, type_b, 24, 4096, 2304, {1, 1}, {1, 1}, {0, 1, 2, 3}, 0, 1, false, 0, 0, 0, true));
     }
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F16, 2304, 4096, 3072, {1, 1}, {1, 1}, {0, 1, 2, 3}, 3136, 1, false, 0, 0, 0, true));
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F16, 3072, 4092, 2304, {1, 1}, {1, 1}, {0, 1, 2, 3}, 0, 1, false, 0, 0, 0, true));
 
     // Inkling 2 attention at depth 32k with a 2048-token ubatch: global (causal) and local (window 1024) layers, prefill and decode
     test_cases.emplace_back(new test_flash_attn_ext_indexed_bias(128, 24, 8, 34816, 2048, 1025, 0));

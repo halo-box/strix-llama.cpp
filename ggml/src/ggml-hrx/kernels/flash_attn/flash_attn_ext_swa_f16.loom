@@ -1220,7 +1220,7 @@ kernel.def target(@ggml_wave32) export("ggml_flash_attn_ext_swa_prep") @ggml_fla
   %wg = index.constant 256 : index
   kernel.launch.config workgroups(%groups, %one, %one) workgroup_size(%wg, %one, %one) : index
 } launch(%n_q0: index, %n_kv0: index, %n_words0: index, %r_span0: index, %range: buffer) {
-  %n_q = index.assume %n_q0 [range(%n_q0, 64, 4096), multiple_of(%n_q0, 64)] : index
+  %n_q = index.assume %n_q0 [range(%n_q0, 64, 4096)] : index
   %n_kv = index.assume %n_kv0 [range(%n_kv0, 1088, 5120), multiple_of(%n_kv0, 64)] : index
   %n_words = index.assume %n_words0 [range(%n_words0, 1, 5)] : index
   %r_span = index.assume %r_span0 [range(%r_span0, 1, 46080)] : index
@@ -1248,7 +1248,9 @@ kernel.def target(@ggml_wave32) export("ggml_flash_attn_ext_swa_prep") @ggml_fla
   %shift12 = scalar.constant 12 : i32
   %yes = scalar.constant true : i1
   %no = scalar.constant false : i1
-  %token_tiles = index.div %n_q, %c16 : index
+  %c15 = index.constant 15 : index
+  %n_q15 = index.add %n_q, %c15 : index
+  %token_tiles = index.div %n_q15, %c16 : index
   %words = index.madd %n_kv, %c1, %c31 : index
   %count = index.div %words, %c32 : index
   %tid_ok = index.cmp ult, %t, %count : index
@@ -1265,6 +1267,7 @@ kernel.def target(@ggml_wave32) export("ggml_flash_attn_ext_swa_prep") @ggml_fla
       %mix = index.add %row, %span : index
       %to = index.add %mix, %span : index
       %fu = index.add %to, %span : index
+      %in = index.cmp ult, %qb, %token_tiles : index
       %at = func.call @ggml_hrx_fat_cls(%cls_view, %r_span, %row, %wd) : (view<[%r_span]xi32>, index, index, index) -> (i32)
       %tt = func.call @ggml_hrx_fat_cls(%cls_view, %r_span, %to, %wd) : (view<[%r_span]xi32>, index, index, index) -> (i32)
       %ft = func.call @ggml_hrx_fat_cls(%cls_view, %r_span, %fu, %wd) : (view<[%r_span]xi32>, index, index, index) -> (i32)
@@ -1276,9 +1279,11 @@ kernel.def target(@ggml_wave32) export("ggml_flash_attn_ext_swa_prep") @ggml_fla
       %aa = scalar.andi %at, %bit : i32
       %ta = scalar.andi %tt, %bit : i32
       %fa = scalar.andi %ft, %bit : i32
-      %act = scalar.cmpi ne, %aa, %z : i32
+      %act0 = scalar.cmpi ne, %aa, %z : i32
+      %act = scalar.andi %act0, %in : i1
       %toe = scalar.cmpi ne, %ta, %z : i32
-      %full = scalar.cmpi ne, %fa, %z : i32
+      %full0 = scalar.cmpi ne, %fa, %z : i32
+      %full = scf.select %in, %full0, %yes : i1
       %chosen = scf.select %any, %prev, %ea : i32
       %same = scalar.cmpi eq, %chosen, %ea : i32
       %match = scalar.andi %same, %toe : i1

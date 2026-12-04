@@ -697,17 +697,20 @@ kernel.def target(@ggml_wave32) export("ggml_mul_mat_wmma_q8_0_r256") @ggml_mul_
   kernel.return
 }
 // The Loom card tile: 256 input columns x 128 weight rows for each workgroup of 8 subgroups, 64 x 64 for each subgroup.
-// F16 input. Columns in steps of 256 and rows in steps of 128, one batch.
+// F16 input. At least 256 columns, rows in steps of 128, one batch. The last tile ends at the last column, so it overlaps
+// the tile before it and writes the same values there.
 kernel.def target(@ggml_wave32) export("ggml_mul_mat_wmma_q8_0_t256") @ggml_mul_mat_wmma_q8_0_t256(%n_rows: index, %n_cols: index, %n_batch: index) {
   %c1 = index.constant 1 : index
   %c256 = index.constant 256 : index
   %cnt = index.constant 256 : index
   %tn = index.constant 128 : index
-  %row_tiles = index.div %n_cols, %c256 : index
+  %c255 = index.constant 255 : index
+  %n_cols_up = index.add %n_cols, %c255 : index
+  %row_tiles = index.div %n_cols_up, %c256 : index
   %out_tiles = index.div %n_rows, %tn : index
   kernel.launch.config workgroups(%out_tiles, %row_tiles, %c1) workgroup_size(%cnt, %c1, %c1) : index
 } launch(%k_size_in: index, %n_rows_in: index, %n_cols_in: index, %ne12_in: index, %r2_in: index, %r3_in: index, %w_s1_in: index, %w_s2_in: index, %w_s3_in: index, %w_span_in: index, %x_s0_in: index, %x_s1_in: index, %x_s2_in: index, %x_s3_in: index, %x_span_in: index, %d_s1_in: index, %d_s2_in: index, %d_s3_in: index, %d_span_in: index, %w: buffer, %x: buffer, %y: buffer) {
-  %rows = index.assume %n_cols_in [range(%n_cols_in, 256, 1048576), multiple_of(%n_cols_in, 256)] : index
+  %rows = index.assume %n_cols_in [range(%n_cols_in, 256, 1048576)] : index
   %k = index.assume %k_size_in [range(%k_size_in, 64, 65536), multiple_of(%k_size_in, 64)] : index
   %n = index.assume %n_rows_in [range(%n_rows_in, 128, 262144), multiple_of(%n_rows_in, 128)] : index
   %x_s1 = index.assume %x_s1_in [range(%x_s1_in, 64, 1048576), multiple_of(%x_s1_in, 8)] : index
@@ -732,7 +735,9 @@ kernel.def target(@ggml_wave32) export("ggml_mul_mat_wmma_q8_0_t256") @ggml_mul_
   %tn = index.constant 128 : index
   %c144_off = index.constant 144 : offset
   %nibble_mask = vector.splati 252645135 : vector<4xi32>
-  %row_tile_count = index.div %rows, %c256 : index
+  %c255 = index.constant 255 : index
+  %rows_up = index.add %rows, %c255 : index
+  %row_tile_count = index.div %rows_up, %c256 : index
   %out_tile_count = index.div %n, %tn : index
   %row_group_id = kernel.workgroup.id<y> : index
   %out_group_id = kernel.workgroup.id<x> : index
@@ -757,7 +762,9 @@ kernel.def target(@ggml_wave32) export("ggml_mul_mat_wmma_q8_0_t256") @ggml_mul_
   %wave_cols = index.constant 64 : index
   %wave_col_value = index.mul %wave_col_group, %wave_cols : index
   %wave_col = index.assume %wave_col_value [range(%wave_col_value, 0, 64)] : index
-  %row_origin = index.mul %row_group, %c256 : index
+  %row_origin_full = index.mul %row_group, %c256 : index
+  %row_last = index.sub %rows, %c256 : index
+  %row_origin = index.min %row_origin_full, %row_last : index
   %out_origin = index.mul %out_group, %tn : index
   %blocks = index.div %k, %c32 : index
   %row_bytes = index.scale %w_s1, %two : index, offset -> offset

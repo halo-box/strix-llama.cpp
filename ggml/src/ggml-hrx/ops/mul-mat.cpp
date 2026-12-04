@@ -47,9 +47,9 @@ static bool ggml_hrx_mul_mat_weight_strides(const ggml_tensor * w, int64_t s[GGM
 }
 
 // F16 input, one batch, rows of x 16-byte aligned, K in steps of 64. Only two kernels take it: ggml_mul_mat_wmma_q8_0_t256 for Q8_0
-// weights in full tiles (rows in steps of 128, columns in steps of 256), and ggml_mul_mat_wmma_r32h for at most 32 rows of F16 weights.
+// weights (rows in steps of 128, at least 256 columns), and ggml_mul_mat_wmma_r32h for at most 32 rows of F16 weights.
 static bool ggml_hrx_mul_mat_x16_t256(const ggml_tensor * w, const ggml_tensor * x) {
-    return w->type == GGML_TYPE_Q8_0 && w->ne[1] % 128 == 0 && x->ne[1] % 256 == 0 && w->nb[1] % 2 == 0 && w->view_offs % 2 == 0;
+    return w->type == GGML_TYPE_Q8_0 && w->ne[1] % 128 == 0 && x->ne[1] >= 256 && w->nb[1] % 2 == 0 && w->view_offs % 2 == 0;
 }
 
 static bool ggml_hrx_mul_mat_x16_r32h(const ggml_tensor * w, const ggml_tensor * x) {
