@@ -1911,7 +1911,9 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
 
                 struct ggml_tensor * inp = ggml_backend_sched_graph_input(src);
 
-                if (inp != NULL && sched->n_copies > 1) {
+                // pre-allocated inputs (bound by the user to their own buffer, e.g. the MTP resident rows) are never
+                // allocated by the scheduler and must not be moved onto a ring slot
+                if (inp != NULL && sched->n_copies > 1 && inp->buffer == NULL && inp->data == NULL) {
                     const size_t inp_id         = hash_id(inp);
                     const int    inp_backend_id = sched->hv_tensor_backend_ids[inp_id];
 
@@ -2003,6 +2005,9 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
             struct ggml_tensor * leaf = graph->leafs[i];
             if ((leaf->flags & GGML_TENSOR_FLAG_INPUT) == 0) {
                 continue;
+            }
+            if (leaf->buffer != NULL || leaf->data != NULL) {
+                continue; // pre-allocated (user-bound) input: keep its binding, no ring slot
             }
 
             const size_t leaf_id = hash_id(leaf);
