@@ -19773,8 +19773,8 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     for (bool mm : { false, true }) {
         test_cases.emplace_back(new test_flash_attn_ext_indexed_bias(128, 24, 8, 8192, 64, 1025, 0, true, mm));
     }
-    // 7 heads with the table only as a MUL_MAT: a 21-wave prefetch kernel that Loom of hrx-system v0.3.0 builds with 255 VGPRs, too many for 6 waves
-    test_cases.emplace_back(new test_flash_attn_ext_indexed_bias(128, 56, 8, 8192, 64, 1025, 0, false, true));
+    // 7 heads with the table as a SUB of a MUL_MAT, which HRX fuses: the 21-wave prefetch kernel with bias_mm=1, 6 waves on each SIMD
+    test_cases.emplace_back(new test_flash_attn_ext_indexed_bias(128, 56, 8, 8192, 64, 1025, 0, true, true));
     // a mask without a bias, with 3, 5 and 7 heads for each KV head: 18, 20 and 21 waves (6 heads take 18 waves, as 3 do)
     test_cases.emplace_back(new test_flash_attn_ext(128, 128, 8, {3, 1}, 8192, 64, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
     test_cases.emplace_back(new test_flash_attn_ext(128, 128, 8, {5, 1}, 8192, 64, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
@@ -21243,7 +21243,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
     test_cases.emplace_back(new test_flash_attn_ext(576, 512, 1, {16, 1}, 49152, 1, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 1, 2, 3}, true, true,  2048));
 
     // GLM 4.7 Flash gqa20
-    test_cases.emplace_back(new test_flash_attn_ext(576, 512, 1, {20, 1}, 8192, 64, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 1, 2, 3}, true, true));
+    test_cases.emplace_back(new test_flash_attn_ext(576, 512, 1, {20, 1}, 8192, 32, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 1, 2, 3}, true, true));
     test_cases.emplace_back(new test_flash_attn_ext(576, 512, 1, {20, 1}, 8192, 512, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 1, 2, 3}, true, true));
 
     test_cases.emplace_back(new test_flash_attn_ext(96, 96, 2, {8, 1}, 8192, 128, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, {0, 2, 1, 3}, false));

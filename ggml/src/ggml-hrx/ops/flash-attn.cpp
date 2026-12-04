@@ -386,14 +386,14 @@ static bool ggml_hrx_flash_attn_ext_run(ggml_backend_hrx_context * ctx, const gg
         const int64_t thg    = ggml_hrx_flash_attn_ext_largest_divisor(ratio, 8);
         const int64_t tqt_pf = (16 + thg - 1) / thg;
         // The prefetch workgroup puts thg * tqt_pf waves on the 4 SIMDs of a WGP: 4 on each for 2, 4 or 8 heads of a KV head, 5 for 3, 5
-        // or 6 heads, 6 for 7 heads. A wave32 kernel takes at most 256 VGPRs, so with 1024 VGPRs a SIMD lane (gfx1102, gfx1103, gfx1150,
-        // gfx1152) 4 waves always fit and 5 or 6 never: there the rule is exact. With 1536 VGPRs (gfx1100, gfx1101, gfx1151) VGPRs are
-        // allocated in steps of 24, so 5 waves always fit but 6 only at 240 VGPRs or less: there the rule depends on the compiler.
-        // Loom of hrx-system v0.2.0 keeps every 21-wave prefetch kernel at 224-240 VGPRs (343 offline builds for the gfx11 targets).
-        // If a compiler takes more, the prefetch kernel does not build, and the dispatch below runs the short-KV workgroup.
+        // or 6 heads, 6 for 7 heads. The rule counts a wave32 kernel at its most, 256 VGPRs. With 1024 VGPRs a SIMD lane (gfx1102,
+        // gfx1103, gfx1150, gfx1152) it admits 4 waves, which always fit. There it is conservative: VGPRs are allocated in steps of 16,
+        // so 5 waves would fit at 192 VGPRs or less. With 1536 VGPRs (gfx1100, gfx1101, gfx1151) it admits 6, but in steps of 24 they
+        // fit only at 240 VGPRs or less: there the rule depends on the compiler. If a compiler takes more, the prefetch kernel does not
+        // build, and the dispatch below runs the short-KV workgroup.
         const bool    pf_fits   = (thg * tqt_pf + 3) / 4 <= ctx->device->arch->vgprs / 256;
         const int64_t tqt_short = std::max<int64_t>(1, std::min<int64_t>(4, 8 / thg));
-        bool          pf        = n_kv > GGML_HRX_FA_TILE_SHORT_KV && tqt_pf <= 8 && pf_fits;
+        const bool    pf        = n_kv > GGML_HRX_FA_TILE_SHORT_KV && tqt_pf <= 8 && pf_fits;
         int64_t       tqt       = pf ? tqt_pf : tqt_short;
         const int64_t r_span    = use_range ? 36 * n_rowsb * n_words : 2;
         const ggml_tensor * cls = q;
@@ -477,22 +477,21 @@ static bool ggml_hrx_flash_attn_ext_run(ggml_backend_hrx_context * ctx, const gg
             // On gfx1151 the 5120-key Inkling window took 6.31 ms with adjacent head groups and 7.61-7.91 ms with adjacent query tiles.
             const bool head_first = strcmp(ctx->device->arch->name, "gfx1151") == 0 && n_q == 4096 && n_kv == 5120 &&
                                     n_head == 24 && ratio == 3 && bias.mm_on;
-            auto get_kernel = [&]() {
+            auto get_kernel = [&](bool prefetch, int64_t qt) {
                 // Toeplitz tiles get the bias from matrix products. Their LDS (1728 bytes a wave) fits 18 waves.
-                const bool toep = use_range && bias.mm_on && thg * tqt <= 18;
-                tdesc.config = { { "ggml.flash_attn.hg", std::to_string(thg) }, { "ggml.flash_attn.qt", std::to_string(tqt) },
+                const bool toep = use_range && bias.mm_on && thg * qt <= 18;
+                tdesc.config = { { "ggml.flash_attn.hg", std::to_string(thg) }, { "ggml.flash_attn.qt", std::to_string(qt) },
                                  { "ggml.flash_attn.mask", mask != nullptr ? "1" : "0" }, { "ggml.flash_attn.bias", bias.on ? "1" : "0" },
                                  { "ggml.flash_attn.bias_sub", bias.sub_on ? "1" : "0" }, { "ggml.flash_attn.vec_mask", vec_mask ? "1" : "0" },
-                                 { "ggml.flash_attn.bias_mm", bias.mm_on ? "1" : "0" }, { "ggml.flash_attn.prefetch", pf ? "1" : "0" },
+                                 { "ggml.flash_attn.bias_mm", bias.mm_on ? "1" : "0" }, { "ggml.flash_attn.prefetch", prefetch ? "1" : "0" },
                                  { "ggml.flash_attn.toep", toep ? "1" : "0" }, { "ggml.flash_attn.head_first", head_first ? "1" : "0" } };
                 return ggml_hrx_get_kernel(ctx->device, tdesc);
             };
-            ggml_hrx_kernel * kernel = get_kernel();
+            ggml_hrx_kernel * kernel = get_kernel(pf, tqt);
             // A prefetch kernel that takes more VGPRs than pf_fits assumes does not build (see above): run the short-KV workgroup.
             if (kernel == nullptr && pf) {
-                pf     = false;
                 tqt    = tqt_short;
-                kernel = get_kernel();
+                kernel = get_kernel(false, tqt);
             }
             return ggml_hrx_dispatch(ctx, kernel, { (n_q + 16 * tqt - 1) / (16 * tqt), n_head / thg, n_seq },
                 {
