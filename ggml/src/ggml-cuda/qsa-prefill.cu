@@ -241,7 +241,7 @@ struct qsa3_layout {
 // WPE > 0 asks the compiler for that many waves per SIMD (fewer VGPRs per wave): more CTAs in flight to cover the
 // two barriers per 16 keys. 8 (192 VGPRs, no spill) is 4.5% faster than 7 on gfx1151 pp4096 and is what the launches
 // use. Same arithmetic either way.
-template<bool DIRECT, int WPE = 0, bool DIRECT_V = DIRECT> __global__ __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(WPE > 0 ? WPE : 1)))
+template<int GQA, bool DIRECT, int WPE = 0, bool DIRECT_V = DIRECT> __global__ __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(WPE > 0 ? WPE : 1)))
 void qsa3_attn_kernel(
         const float * __restrict__ q, const uint16_t * __restrict__ pk, const uint16_t * __restrict__ pv,
         const uint16_t * __restrict__ mask, const uint32_t * __restrict__ ublk, const uint16_t * __restrict__ umask,
@@ -250,12 +250,14 @@ void qsa3_attn_kernel(
 #if defined(__HIP_DEVICE_COMPILE__) && !defined(RDNA3)
     NO_DEVICE_CODE;
 #else
+    constexpr int NT = QSA3_G * GQA / 16;
+    static_assert(QSA3_G * GQA == 16 * NT && NT >= 1 && NT <= 8, "rows of a group must fill whole 16-row tiles");
     const int tid = threadIdx.x, lane = tid & 31, w = tid >> 5, r = lane & 15, hi = lane >> 4;
     const int g = blockIdx.x, kvh = blockIdx.y;
-    __shared__ float4 part[3][8][64];
-    __shared__ uint4  ptile[3][32];
-    __shared__ float  alpha_s[48];
-    __shared__ float  l_s[48];
+    __shared__ float4 part[NT][8][64];
+    __shared__ uint4  ptile[NT][32];
+    __shared__ float  alpha_s[16*NT];
+    __shared__ float  l_s[16*NT];
 
     const size_t nblk = (size_t) s.nk / 4;
     const uint16_t * pkg = nullptr;
@@ -276,14 +278,14 @@ void qsa3_attn_kernel(
     const uint16_t * gmsk = umask + (size_t) g * s.cap;
     const int nchunks = ucount[g] >> 2;
 
-    v16s qf[3][2];
+    v16s qf[NT][2];
     {
-        uint16_t * stage = reinterpret_cast<uint16_t *>(&part[0][0][0]) + w * (48 * 32);
+        uint16_t * stage = reinterpret_cast<uint16_t *>(&part[0][0][0]) + w * (16 * NT * 32);
         const _Float16 hs = (_Float16) s.scale;
 #pragma unroll
-        for (int c = 0; c < 12; ++c) {
+        for (int c = 0; c < 4*NT; ++c) {
             const int row = 4*c + (lane >> 3), dq = 4 * (lane & 7);
-            const int qi = row / 12, h = row - 12*qi;
+            const int qi = row / GQA, h = row - GQA*qi;
             const int query = QSA3_G * g + qi;
             float4 v = make_float4(0.f, 0.f, 0.f, 0.f);
             if (query < s.n_q) {
@@ -295,7 +297,7 @@ void qsa3_attn_kernel(
         }
         __syncthreads();
 #pragma unroll
-        for (int i = 0; i < 3; ++i)
+        for (int i = 0; i < NT; ++i)
 #pragma unroll
             for (int t = 0; t < 2; ++t) {
                 const uint16_t * src = stage + (16*i + r) * 32 + 16*t;
@@ -303,17 +305,17 @@ void qsa3_attn_kernel(
             }
         __syncthreads();
     }
-    v8f O[3][2];
+    v8f O[NT][2];
 #pragma unroll
-    for (int i = 0; i < 3; ++i)
+    for (int i = 0; i < NT; ++i)
 #pragma unroll
         for (int t = 0; t < 2; ++t)
 #pragma unroll
             for (int e = 0; e < 8; ++e) { O[i][t][e] = 0.f; }
     float m = -INFINITY, l = 0.f;
-    const int own_row = 16*w + r, own_qi = own_row / 12;
+    const int own_row = 16*w + r, own_qi = own_row / GQA;
     const int own_query = QSA3_G * g + own_qi;
-    const uint16_t * maskq = (mask && w < 3 && own_query < s.n_q)
+    const uint16_t * maskq = (mask && w < NT && own_query < s.n_q)
         ? reinterpret_cast<const uint16_t *>(reinterpret_cast<const char *>(mask) + (size_t) own_query * s.m1) : nullptr;
 
     auto load_desc = [&](const int c, uint32_t * b, uint32_t & m01, uint32_t & m23) {
@@ -369,9 +371,9 @@ void qsa3_attn_kernel(
     if (nchunks > 0) { load_desc(0, b, m01, m23); load_k(b, m01, m23, kf); }
 
     for (int c = 0; c < nchunks; ++c) {
-        v8f sc[3];
+        v8f sc[NT];
 #pragma unroll
-        for (int i = 0; i < 3; ++i) {
+        for (int i = 0; i < NT; ++i) {
 #pragma unroll
             for (int e = 0; e < 8; ++e) { sc[i][e] = 0.f; }
 #pragma unroll
@@ -412,14 +414,14 @@ void qsa3_attn_kernel(
         if (c + 1 < nchunks) { load_desc(c + 1, nb, nm01, nm23); load_k(nb, nm01, nm23, kfn); }
         else { kfn[0] = kf[0]; kfn[1] = kf[1]; }
 #pragma unroll
-        for (int i = 0; i < 3; ++i) {
+        for (int i = 0; i < NT; ++i) {
             if (i != w) {
                 part[i][w][lane*2+0] = make_float4(sc[i][0], sc[i][1], sc[i][2], sc[i][3]);
                 part[i][w][lane*2+1] = make_float4(sc[i][4], sc[i][5], sc[i][6], sc[i][7]);
             }
         }
         __syncthreads();
-        if (w < 3) {
+        if (w < NT) {
             float scf[8];
 #pragma unroll
             for (int e = 0; e < 8; ++e) { scf[e] = 0.f; }
@@ -476,19 +478,20 @@ void qsa3_attn_kernel(
             }
         }
         __syncthreads();
-        float al[3];
+        float al[NT];
+        bool rescale = false;
 #pragma unroll
-        for (int i = 0; i < 3; ++i) { al[i] = alpha_s[16*i + r]; }
-        if (__ballot(al[0] != 1.f || al[1] != 1.f || al[2] != 1.f)) {
+        for (int i = 0; i < NT; ++i) { al[i] = alpha_s[16*i + r]; rescale |= al[i] != 1.f; }
+        if (__ballot(rescale)) {
 #pragma unroll
-            for (int i = 0; i < 3; ++i)
+            for (int i = 0; i < NT; ++i)
 #pragma unroll
                 for (int t = 0; t < 2; ++t)
 #pragma unroll
                     for (int e = 0; e < 8; ++e) { O[i][t][e] *= al[i]; }
         }
 #pragma unroll
-        for (int i = 0; i < 3; ++i) {
+        for (int i = 0; i < NT; ++i) {
             const v16s pf = __builtin_bit_cast(v16s, (uint4[2]){ptile[i][r*2+0], ptile[i][r*2+1]});
 #pragma unroll
             for (int t = 0; t < 2; ++t) { O[i][t] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(vf[t], pf, O[i][t]); }
@@ -497,11 +500,11 @@ void qsa3_attn_kernel(
         b[0] = nb[0]; b[1] = nb[1]; b[2] = nb[2]; b[3] = nb[3]; m01 = nm01; m23 = nm23;
     }
 
-    if (w < 3 && hi == 0) { l_s[own_row] = l; }
+    if (w < NT && hi == 0) { l_s[own_row] = l; }
     __syncthreads();
     float * ostage = reinterpret_cast<float *>(&part[0][0][0]) + w * (16 * 32);
 #pragma unroll
-    for (int i = 0; i < 3; ++i) {
+    for (int i = 0; i < NT; ++i) {
         const float li = l_s[16*i + r];
 #pragma unroll
         for (int t = 0; t < 2; ++t)
@@ -511,7 +514,7 @@ void qsa3_attn_kernel(
 #pragma unroll
         for (int c = 0; c < 4; ++c) {
             const int rr = 4*c + (lane >> 3), dq = 4 * (lane & 7);
-            const int row = 16*i + rr, qi = row / 12, h = row - 12*qi;
+            const int row = 16*i + rr, qi = row / GQA, h = row - GQA*qi;
             const int query = QSA3_G * g + qi;
             if (query < s.n_q) {
                 // gated output: sigmoid(gate) * O with op_sigmoid's expression, as cont_sigmoid_mul_v4
@@ -553,7 +556,7 @@ bool ggml_cuda_flash_attn_ext_qsa_prefill_supported_dev(int device, const ggml_t
         dst->type==GGML_TYPE_F32 && ids->type==GGML_TYPE_I32 &&
         q->ne[0]==256 && k->ne[0]==256 && v->ne[0]==256 && q->ne[1]>=128 && q->ne[1]<=INT_MAX &&
         k->ne[1]>0 && k->ne[1]<=GGML_QSA_MAX_KEYS && k->ne[1]%4==0 && v->ne[1]==k->ne[1] &&
-        k->ne[2]>0 && k->ne[2]<=65535 && q->ne[2]==12*k->ne[2] && v->ne[2]==k->ne[2] &&
+        k->ne[2]>0 && k->ne[2]<=65535 && (q->ne[2]==12*k->ne[2] || q->ne[2]==8*k->ne[2]) && v->ne[2]==k->ne[2] &&
         // split KV streams (one per sequence): ne[3] streams, run one after the other on per-stream views (maskless only)
         k->ne[3]==q->ne[3] && v->ne[3]==q->ne[3] && (q->ne[3]==1 || (!m && ids->ne[3]==q->ne[3])) &&
         ggml_nelements(k)/4/k->ne[3]<=INT_MAX &&
@@ -609,18 +612,22 @@ static void qsa_prefill_impl1(ggml_backend_cuda_context & ctx, ggml_tensor * dst
         CUDA_CHECK(cudaGetLastError());
     }
     qsa3_layout layout{q->nb[1], q->nb[2], dst->nb[1], dst->nb[2], m ? m->nb[1] : 0,
-                       k->nb[1], v->nb[1], k->nb[2], v->nb[2], nk, n_q, 12, cap, scale,
+                       k->nb[1], v->nb[1], k->nb[2], v->nb[2], nk, n_q, (int) (q->ne[2] / k->ne[2]), cap, scale,
                        (int) q->ne[2], gate ? (int) (gate->nb[1] / sizeof(float)) : 0};
     const float * gp = gate ? (const float *) gate->data : nullptr;
     const ggml_cuda_kernel_launch_params launch(dim3(ngroups, k->ne[2]), dim3(256), 0, ctx.stream());
-    if (!qsa_direct) {
-        ggml_cuda_kernel_launch(qsa3_attn_kernel<true, 8, false>, launch, (const float *) q->data, (const uint16_t *) k->data, packed_v.get(),
-                                m ? (const uint16_t *) m->data : nullptr, (const uint32_t *) ublk.get(), (const uint16_t *) umask.get(),
+    const uint16_t * vp = qsa_direct ? (const uint16_t *) v->data : packed_v.get();
+    const uint16_t * mp = m ? (const uint16_t *) m->data : nullptr;
+    auto run = [&](auto kernel) {
+        ggml_cuda_kernel_launch(kernel, launch, (const float *) q->data, (const uint16_t *) k->data, vp, mp,
+                                (const uint32_t *) ublk.get(), (const uint16_t *) umask.get(),
                                 (const int *) ucount.get(), out32, layout, gp, dst16, dst16_f16);
+    };
+    if (layout.gqa == 12) {
+        if (qsa_direct) { run(qsa3_attn_kernel<12, true, 8>); } else { run(qsa3_attn_kernel<12, true, 8, false>); }
     } else {
-        ggml_cuda_kernel_launch(qsa3_attn_kernel<true, 8>, launch, (const float *) q->data, (const uint16_t *) k->data, (const uint16_t *) v->data,
-                                m ? (const uint16_t *) m->data : nullptr, (const uint32_t *) ublk.get(), (const uint16_t *) umask.get(),
-                                (const int *) ucount.get(), out32, layout, gp, dst16, dst16_f16);
+        GGML_ASSERT(layout.gqa == 8);
+        if (qsa_direct) { run(qsa3_attn_kernel<8, true, 8>); } else { run(qsa3_attn_kernel<8, true, 8, false>); }
     }
     CUDA_CHECK(cudaGetLastError());
 }

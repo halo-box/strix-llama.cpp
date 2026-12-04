@@ -20552,6 +20552,15 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_qsa_prefill_maskless(513,4096,2051));
     test_cases.emplace_back(new test_qsa_prefill_maskless(640,4096,257));
     test_cases.emplace_back(new test_qsa_prefill_maskless(513,4096,2051,12,false));
+    for (bool interleaved : {false,true}) {
+        test_cases.emplace_back(new test_qsa_prefill(513,4096,257,interleaved,false,1,8));
+        test_cases.emplace_back(new test_qsa_prefill(640,40064,2051,interleaved,false,1,8));
+    }
+    test_cases.emplace_back(new test_qsa_prefill(640,4096,257,true,true,1,8));
+    test_cases.emplace_back(new test_qsa_prefill(640,4096,257,true,false,2,8));
+    test_cases.emplace_back(new test_qsa_prefill_maskless(513,4096,2051,8));
+    test_cases.emplace_back(new test_qsa_prefill_maskless(2048,131072,2051,8));
+    test_cases.emplace_back(new test_qsa_prefill_maskless(513,4096,2051,8,false));
     // complete-block rows (Flash-Next: 512 blocks of 4 cells + a 3-cell tail, GQA 12): partial and empty rows,
     // GQA 4 and 8, and deep caches (32k / 64k cells) with scattered picks
     for (int ratio : {4,8,12}) test_cases.emplace_back(new test_qsa_prefill_maskless(130,4096,2051,ratio,true,40));
