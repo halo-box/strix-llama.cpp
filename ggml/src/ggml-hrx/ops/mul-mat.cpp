@@ -46,9 +46,33 @@ static bool ggml_hrx_mul_mat_weight_strides(const ggml_tensor * w, int64_t s[GGM
     return ggml_is_quantized(w->type) || s[0] == 1;
 }
 
+// F16 input, one batch, rows of x 16-byte aligned, K in steps of 64. Only two kernels take it: ggml_mul_mat_wmma_q8_0_t256 for Q8_0
+// weights in full tiles (rows in steps of 128, columns in steps of 256), and ggml_mul_mat_wmma_r32h for at most 32 rows of F16 weights.
+static bool ggml_hrx_mul_mat_x16_t256(const ggml_tensor * w, const ggml_tensor * x) {
+    return w->type == GGML_TYPE_Q8_0 && w->ne[1] % 128 == 0 && x->ne[1] % 256 == 0 && w->nb[1] % 2 == 0 && w->view_offs % 2 == 0;
+}
+
+static bool ggml_hrx_mul_mat_x16_r32h(const ggml_tensor * w, const ggml_tensor * x) {
+    return w->type == GGML_TYPE_F16 && w->ne[1] <= 32 && x->ne[1] >= 128 && w->nb[1] % 16 == 0 && w->view_offs % 16 == 0;
+}
+
+static bool ggml_hrx_mul_mat_x16_ok(const ggml_hrx_device_context * dev, const ggml_tensor * op) {
+    const ggml_tensor * w = op->src[0];
+    const ggml_tensor * x = op->src[1];
+    return (ggml_hrx_mul_mat_x16_t256(w, x) || ggml_hrx_mul_mat_x16_r32h(w, x)) && op->type == GGML_TYPE_F32 &&
+           dev->arch->matrix_op == GGML_HRX_MATRIX_OP_WMMA_GFX11 && dev->arch->wave32 && ggml_prec_get_acc(op) != GGML_PREC_F32 &&
+           ggml_get_op_params_i32(op, 1) != GGML_HINT_EXACT_BATCH && w->ne[0] % 64 == 0 && x->ne[1] > 0 && w->ne[2] * w->ne[3] == 1 &&
+           x->ne[2] * x->ne[3] == 1 && w->nb[0] == ggml_type_size(w->type) && x->nb[0] == sizeof(ggml_fp16_t) && x->nb[1] % 16 == 0 &&
+           x->view_offs % 16 == 0 && op->nb[0] == sizeof(float) && op->nb[1] % sizeof(float) == 0 && ggml_nbytes(w) <= INT_MAX &&
+           ggml_nbytes(x) <= INT_MAX && ggml_nbytes(op) <= INT_MAX;
+}
+
 bool ggml_hrx_supports_mul_mat(const ggml_hrx_device_context * dev, const ggml_tensor * op) {
     const ggml_tensor * w = op->src[0];
     const ggml_tensor * x = op->src[1];
+    if (x->type == GGML_TYPE_F16) {
+        return ggml_hrx_mul_mat_x16_ok(dev, op);
+    }
     if (ggml_hrx_mul_mat_weight_type(w->type) < 0 || x->type != GGML_TYPE_F32 || op->type != GGML_TYPE_F32) {
         return false;
     }
@@ -242,6 +266,25 @@ bool ggml_hrx_op_mul_mat(ggml_backend_hrx_context * ctx, const ggml_tensor * nod
     ggml_hrx_mul_mat_weight_strides(w, ws);
     ggml_hrx_elem_strides(x, xs);
     ggml_hrx_elem_strides(node, ds);
+
+    // The input is the RNE F16 cast of the F32 input, and the sums are in the order of the F32-input kernels: the same result.
+    if (x->type == GGML_TYPE_F16) {
+        const bool t256 = ggml_hrx_mul_mat_x16_t256(w, x);
+        ggml_hrx_kernel_desc desc;
+        desc.file   = t256 ? "matmul/mul_mat_wmma_q8_0.loom" : "matmul/mul_mat_wmma.loom";
+        desc.symbol = t256 ? "ggml_mul_mat_wmma_q8_0_t256" : "ggml_mul_mat_wmma_r32h";
+        desc.libs   = ggml_hrx_mul_mat_libs;
+        desc.libs.push_back("matmul/lib/mm_wmma.loom");
+        desc.libs.push_back("motifs/wmma.loom");
+        return ggml_hrx_dispatch(ctx, ggml_hrx_get_kernel(ctx->device, desc), { w->ne[1], x->ne[1], 1 },
+            {
+                w->ne[0], w->ne[1], x->ne[1], 1, 1, 1,
+                ws[1], ws[2], ws[3], (int64_t) (ggml_nbytes(w) / ggml_hrx_mul_mat_weight_unit(w->type)),
+                xs[0], xs[1], xs[2], xs[3], (int64_t) (ggml_nbytes(x) / sizeof(ggml_fp16_t)),
+                ds[1], ds[2], ds[3], (int64_t) (ggml_nbytes(node) / sizeof(float)),
+            },
+            { w, x, node });
+    }
 
     const ggml_hrx_mul_mat_vec_tune & mv = ctx->device->tune->mul_mat_vec[w->type];
     // GGML_HINT_EXACT_BATCH: each column must equal the n == 1 result bit for bit. Up to max_cols columns,

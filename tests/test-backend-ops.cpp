@@ -6655,6 +6655,19 @@ struct test_autofuse_chain : public test_case {
             ggml_set_output(a);
             outs.push_back(a);
             out = ggml_concat(ctx, ggml_rms_norm(ctx, a, 1e-6f), ggml_rms_norm(ctx, input(ctx, ne[0], ne[1], ne[2], ne[3]), 1e-6f), 0);
+        } else if (chain == "norm_f16" || chain == "norm_f16_only") {
+            // rms_norm x weight, then an F16 copy; norm_f16 reads the F32 value again
+            ggml_tensor * a = ggml_mul(ctx, ggml_rms_norm(ctx, x, 1e-6f), input(ctx, ne[0], 1, 1, 1));
+            if (chain == "norm_f16") {
+                ggml_set_output(a);
+                outs.push_back(a);
+            }
+            out = ggml_cast(ctx, a, GGML_TYPE_F16);
+        } else if (chain == "gate_f16_pad") {
+            // x * sigmoid(gate), copied into the rows of an F16 tensor with a padded pitch
+            ggml_tensor * pad = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, ne[0] + 64, ne[1]);
+            ggml_tensor * g   = ggml_mul(ctx, x, ggml_sigmoid(ctx, input(ctx, ne[0], ne[1], 1, 1)));
+            out = ggml_cpy(ctx, g, ggml_view_2d(ctx, pad, ne[0], ne[1], pad->nb[1], 0));
         } else if (chain == "conv_state") {
             // x is [C, T]: the conv input is past and x, its last 3 columns go to cell 1 of a state, then ssm_conv
             ggml_tensor * past  = input(ctx, 3, ne[0], 1, 1);
@@ -16763,6 +16776,9 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_autofuse_chain("states_t",    {2304, 3, n, 1}));
         test_cases.emplace_back(new test_autofuse_chain("gate_concat", {2304, n, 1, 1}));
         test_cases.emplace_back(new test_autofuse_chain("gate_concat_mixed", {2304, n, 1, 1}));
+        test_cases.emplace_back(new test_autofuse_chain("norm_f16",      {2304, n, 1, 1}));
+        test_cases.emplace_back(new test_autofuse_chain("norm_f16_only", {2304, n, 1, 1}));
+        test_cases.emplace_back(new test_autofuse_chain("gate_f16_pad",  {3072, n, 1, 1}));
     }
     // ssm_conv is fused up to 16 tokens
     for (int64_t n : {1, 16, 512}) {
@@ -18582,6 +18598,14 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     }
     // Inkling 2 attention output projection with 256 bytes of pitch padding on the input rows
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 2304, 2048, 3072, {1, 1}, {1, 1}, {0, 1, 2, 3}, 3136, 1, false, 0, 0, 0, true));
+    // Inkling 2 dense projections with F16 inputs (HRX: full 256-column tiles only): q and gate, K and V, rel, attention output
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F16, 3072,  512, 2304, {1, 1}, {1, 1}));
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F16, 1024,  768, 2304, {1, 1}, {1, 1}, {0, 1, 2, 3}, 2368));
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F16,  384,  256, 2304, {1, 1}, {1, 1}));
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F16, 2304, 1024, 3072, {1, 1}, {1, 1}, {0, 1, 2, 3}, 3136));
+    // and the sink and tap projections (F16 weights, at most 32 rows)
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F16, GGML_TYPE_F16, 24, 256, 2304, {1, 1}, {1, 1}));
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F16, GGML_TYPE_F16, 32, 300, 2304, {1, 1}, {1, 1}, {0, 1, 2, 3}, 2368));
 
     for (int64_t n : {127, 128, 129}) {
         test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 128, n, 5120, {1, 1}, {1, 1}));
@@ -21111,6 +21135,14 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
     for (int64_t k_v : { 0, 3136 }) {
         test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 2304, 4096, 3072, {1, 1}, {1, 1}, {0, 1, 2, 3}, k_v, 1, false, 0, 0, 0, true));
     }
+    // Inkling 2 projections at a 4096-token ubatch, F32 and F16 inputs (q and gate, K and V, rel, sink; attention output)
+    for (ggml_type type_b : { GGML_TYPE_F32, GGML_TYPE_F16 }) {
+        for (int64_t m : { 3072, 1024, 384 }) {
+            test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, type_b, m, 4096, 2304, {1, 1}, {1, 1}, {0, 1, 2, 3}, 0, 1, false, 0, 0, 0, true));
+        }
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F16, type_b, 24, 4096, 2304, {1, 1}, {1, 1}, {0, 1, 2, 3}, 0, 1, false, 0, 0, 0, true));
+    }
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F16, 2304, 4096, 3072, {1, 1}, {1, 1}, {0, 1, 2, 3}, 3136, 1, false, 0, 0, 0, true));
 
     // Inkling 2 attention at depth 32k with a 2048-token ubatch: global (causal) and local (window 1024) layers, prefill and decode
     test_cases.emplace_back(new test_flash_attn_ext_indexed_bias(128, 24, 8, 34816, 2048, 1025, 0));

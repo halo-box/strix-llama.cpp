@@ -2481,6 +2481,8 @@ struct llama_model_inkling2 : public llama_model_base {
         std::unordered_map<const ggml_tensor *, ggml_tensor *> block_norms;
         // from this many tokens the attention output rows get a padded pitch on PADDED_ROW_PITCH backends (see build_layer)
         static constexpr int64_t kPadRowPitchMinTokens = 128;
+        // from this many tokens the dense projections may read F16 inputs on F16_ACTIVATIONS backends (see mm_f16)
+        static constexpr int64_t kF16InputMinTokens = 256;
         ggml_tensor * clip(ggml_tensor * cur, ggml_tensor * scale, float threshold);
         ggml_tensor * convolve(
                 ggml_tensor * cur,
@@ -2491,6 +2493,8 @@ struct llama_model_inkling2 : public llama_model_base {
                 llm_graph_input_rs * inp,
                 int64_t offset);
         ggml_tensor * control(ggml_tensor * cur, ggml_tensor * message, const loop_layer & loop, int ctrl);
+        // w x x16 if the backend of w takes this F16 input, else nullptr
+        ggml_tensor * mm_f16(ggml_tensor * w, ggml_tensor * x16);
 
     protected:
         // the helpers alone, a derived graph builds its own body
@@ -2510,6 +2514,8 @@ struct llama_model_inkling2 : public llama_model_base {
         ggml_tensor * inp_out_ids = nullptr;
         ggml_tensor * tau         = nullptr; // log-scaled positions
         ggml_tensor * attn_o_pad  = nullptr; // input rows of the attention output projection with a padded pitch, shared by the layers
+        ggml_tensor * attn_o_pad16 = nullptr; // the same rows in F16
+        ggml_tensor * attn_in_pad16[3] = {}; // F16 Q, K and V inputs of the projections with a padded pitch, shared by the layers
     };
 
     std::unique_ptr<llm_graph_context> build_arch_graph(const llm_graph_params & params) const override;
