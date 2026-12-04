@@ -11,7 +11,6 @@
 #include <vector>
 
 class llama_memory_hybrid_idx_context;
-class llm_graph_input_qsa_cache;
 
 // ref: https://github.com/ggml-org/llama.cpp/pull/28068
 static inline ggml_tensor * build_gdn_l2_norm(ggml_context * ctx, ggml_tensor * x, float eps) {
@@ -2880,6 +2879,7 @@ struct llama_model_qwen4exp : public llama_model_base {
 
     class llm_graph_input_qsa;
     class llm_graph_input_qsa_k;
+    class llm_graph_input_qsa_cache;
 
     // Set when the n-gram table is left on disk (--lazy-mode on-direct): per_layer_tok_embd is
     // counted as created but never allocated, mapped or read, and build_ple takes its
