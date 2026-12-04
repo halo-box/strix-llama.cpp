@@ -1,20 +1,30 @@
 #include "loom-jit.h"
 
+#include "ggml-impl.h"
+
 #include "loomc/launch_config.h"
 #include "loomc/loomc.h"
 #include "loomc/target/amdgpu.h"
 
+#include <atomic>
 #include <clocale>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <map>
 #include <memory>
 #include <mutex>
 #include <new>
 #include <string>
+#include <system_error>
 #include <vector>
 
 #ifndef _WIN32
+#include <dlfcn.h>
 #include <locale.h>
+#include <sys/stat.h>
+#include <unistd.h>
 #endif
 
 static constexpr size_t GGML_HRX_LOOM_MAX_LAUNCH_RESULTS = 1024;
@@ -40,6 +50,9 @@ struct ggml_hrx_loom_jit {
     loomc_compiler_t *           compiler           = nullptr;
     loomc_pass_program_t *       pass_program       = nullptr;
     std::string                  targets; // Loom source that defines the kernel targets.
+    std::string                  processor;
+    std::string                  cache_dir; // Empty if the kernel cache is off.
+    std::string                  cache_id;  // Identity of the compiler and of this backend binary.
 
     ~ggml_hrx_loom_jit() {
         loomc_pass_program_release(pass_program);
@@ -267,6 +280,239 @@ static hrx_status_t archive_sources(ggml_hrx_loom_jit * jit, loomc_linker_t * li
     return finish_index(builder.get(), index);
 }
 
+static hrx_status_t load_launch_program(const loomc_artifact_t * artifact, const char * symbol,
+                                        std::unique_ptr<ggml_hrx_loom_launch_program> & out) {
+    std::unique_ptr<ggml_hrx_loom_launch_program> launch(new (std::nothrow) ggml_hrx_loom_launch_program());
+    if (!launch) {
+        return make_status(HRX_STATUS_OUT_OF_MEMORY, "allocate Loom launch program");
+    }
+    hrx_status_t status = status_from_loom(loomc_launch_config_program_load(artifact, loomc_allocator_system(), &launch->program),
+                                           "load Loom launch config");
+    if (!hrx_status_is_ok(status)) {
+        return status;
+    }
+    status = status_from_loom(loomc_launch_config_program_lookup_function(launch->program, loomc_make_cstring_view(symbol), &launch->function),
+                              "find Loom launch config function");
+    if (!hrx_status_is_ok(status)) {
+        return status;
+    }
+    out = std::move(launch);
+    return hrx_ok_status();
+}
+
+// Disk cache of compiled kernels (code object + launch config). The key includes the libloomc and backend files, so a new SDK or build does not read old entries.
+// GGML_HRX_CACHE_DIR sets the directory; an empty value turns the cache off.
+
+static constexpr char GGML_HRX_CACHE_MAGIC[8] = { 'G', 'H', 'R', 'X', 'K', 'C', '0', '1' };
+
+static uint64_t fnv1a(uint64_t h, const void * data, size_t size) {
+    const uint8_t * p = (const uint8_t *) data;
+    for (size_t i = 0; i < size; ++i) {
+        h = (h ^ p[i]) * 0x100000001b3ull;
+    }
+    return h;
+}
+
+static constexpr uint64_t FNV_BASIS = 0xcbf29ce484222325ull;
+
+static std::string cache_dir_from_env() {
+    if (const char * dir = getenv("GGML_HRX_CACHE_DIR")) {
+        return dir;
+    }
+    if (const char * xdg = getenv("XDG_CACHE_HOME"); xdg != nullptr && xdg[0] != '\0') {
+        return std::string(xdg) + "/ggml-hrx";
+    }
+    if (const char * home = getenv("HOME"); home != nullptr && home[0] != '\0') {
+        return std::string(home) + "/.cache/ggml-hrx";
+    }
+    return {};
+}
+
+// Path, size and modification time of the file that holds addr. Empty if unknown.
+static std::string binary_identity(const void * addr) {
+#if defined(_WIN32) || defined(LOOMC_ARTIFACT_ROLE_COMPILE_REPORT)
+    GGML_UNUSED(addr);
+    return {};
+#else
+    Dl_info info = {};
+    struct stat st = {};
+    if (dladdr(addr, &info) == 0 || info.dli_fname == nullptr || stat(info.dli_fname, &st) != 0) {
+        return {};
+    }
+    return std::string(info.dli_fname) + ":" + std::to_string((long long) st.st_size) + ":" + std::to_string((long long) st.st_mtim.tv_sec) +
+           "." + std::to_string((long long) st.st_mtim.tv_nsec);
+#endif
+}
+
+struct cache_key {
+    std::string meta;
+    uint64_t    hash = 0;
+    std::string path;
+};
+
+static cache_key make_cache_key(const ggml_hrx_loom_jit * jit, const ggml_hrx_loom_compile_options * options) {
+    cache_key key;
+    key.meta = jit->cache_id + "\n" + jit->processor + "\n" + jit->targets + "\n" + options->symbol + "\n";
+    uint64_t h = FNV_BASIS;
+    auto add_source = [&](const ggml_hrx_loom_source & src) {
+        key.meta += std::string(src.identifier != nullptr ? src.identifier : "") + ":" + std::to_string(src.size) + "\n";
+        h = fnv1a(h, src.data, src.size);
+    };
+    add_source(options->source);
+    for (size_t i = 0; i < options->n_deps; ++i) {
+        add_source(options->deps[i]);
+    }
+    for (size_t i = 0; i < options->n_config; ++i) {
+        key.meta += std::string(options->config[i].key) + "=" + options->config[i].value + "\n";
+    }
+    key.hash = fnv1a(h, key.meta.data(), key.meta.size());
+    char name[32];
+    snprintf(name, sizeof(name), "%016llx.bin", (unsigned long long) key.hash);
+    key.path = jit->cache_dir + "/" + name;
+    return key;
+}
+
+static void put_u64(std::vector<uint8_t> & out, uint64_t v) {
+    const size_t n = out.size();
+    out.resize(n + 8);
+    std::memcpy(out.data() + n, &v, 8);
+}
+
+static void put_bytes(std::vector<uint8_t> & out, const void * data, size_t size) {
+    put_u64(out, size);
+    out.insert(out.end(), (const uint8_t *) data, (const uint8_t *) data + size);
+}
+
+struct cache_reader {
+    const std::vector<uint8_t> & data;
+    size_t                       pos = 0;
+
+    bool u64(uint64_t & v) {
+        if (data.size() - pos < 8) {
+            return false;
+        }
+        std::memcpy(&v, data.data() + pos, 8);
+        pos += 8;
+        return true;
+    }
+
+    bool bytes(const uint8_t *& p, size_t & size) {
+        uint64_t n = 0;
+        if (!u64(n) || data.size() - pos < n) {
+            return false;
+        }
+        p    = data.data() + pos;
+        size = (size_t) n;
+        pos += size;
+        return true;
+    }
+};
+
+static bool read_file(const std::string & path, std::vector<uint8_t> & data) {
+    FILE * f = fopen(path.c_str(), "rb");
+    if (f == nullptr) {
+        return false;
+    }
+    bool ok = fseek(f, 0, SEEK_END) == 0;
+    const long size = ok ? ftell(f) : -1;
+    ok = ok && size > 0 && fseek(f, 0, SEEK_SET) == 0;
+    if (ok) {
+        data.resize((size_t) size);
+        ok = fread(data.data(), 1, data.size(), f) == data.size();
+    }
+    fclose(f);
+    return ok;
+}
+
+// Returns false on a miss or on a file that does not check. Then the caller compiles.
+static bool cache_load(const cache_key & key, const char * symbol, ggml_hrx_loom_compile_result * out_result) {
+    std::vector<uint8_t> data;
+    if (!read_file(key.path, data) || data.size() < sizeof(GGML_HRX_CACHE_MAGIC) + 8 ||
+        std::memcmp(data.data(), GGML_HRX_CACHE_MAGIC, sizeof(GGML_HRX_CACHE_MAGIC)) != 0) {
+        return false;
+    }
+    uint64_t sum = 0;
+    std::memcpy(&sum, data.data() + data.size() - 8, 8);
+    if (fnv1a(FNV_BASIS, data.data(), data.size() - 8) != sum) {
+        return false;
+    }
+    cache_reader    r     = { data, sizeof(GGML_HRX_CACHE_MAGIC) };
+    const uint8_t * meta  = nullptr;
+    const uint8_t * hsaco = nullptr;
+    const uint8_t * lc    = nullptr;
+    size_t          n_meta = 0, n_hsaco = 0, n_lc = 0;
+    uint64_t        hash  = 0;
+    if (!r.bytes(meta, n_meta) || !r.u64(hash) || !r.bytes(hsaco, n_hsaco) || !r.bytes(lc, n_lc) || r.pos != data.size() - 8 ||
+        hash != key.hash || n_meta != key.meta.size() || std::memcmp(meta, key.meta.data(), n_meta) != 0 || n_hsaco == 0) {
+        return false;
+    }
+
+#if defined(LOOMC_ARTIFACT_ROLE_COMPILE_REPORT)
+    // The cache is off with this SDK (binary_identity). Its artifact descriptor has no kind field.
+    GGML_UNUSED(symbol);
+    GGML_UNUSED(out_result);
+    GGML_UNUSED(hsaco);
+    GGML_UNUSED(lc);
+    return false;
+#else
+    loomc_byte_sequence_t * contents = nullptr;
+    loomc_status_t          ls = loomc_byte_sequence_create_copy(loomc_make_byte_span(lc, n_lc), loomc_allocator_system(), &contents);
+    if (!loomc_status_is_ok(ls)) {
+        loomc_status_free(ls);
+        return false;
+    }
+    loomc_artifact_t artifact = {};
+    artifact.kind       = LOOMC_ARTIFACT_KIND_LAUNCH_CONFIG;
+    artifact.format     = loomc_make_cstring_view(LOOMC_ARTIFACT_FORMAT_LOOM_BYTECODE);
+    artifact.identifier = loomc_make_cstring_view(symbol);
+    artifact.contents   = contents;
+    std::unique_ptr<ggml_hrx_loom_launch_program> launch;
+    hrx_status_t status = load_launch_program(&artifact, symbol, launch);
+    loomc_byte_sequence_release(contents);
+    if (!hrx_status_is_ok(status)) {
+        hrx_status_ignore(status);
+        return false;
+    }
+    out_result->hsaco.assign(hsaco, hsaco + n_hsaco);
+    out_result->launch = launch.release();
+    return true;
+#endif
+}
+
+// Writes a temporary file and renames it, so readers in other processes never see a partial file. Errors are ignored.
+static void cache_store(const cache_key & key, const std::string & dir, const std::vector<uint8_t> & hsaco,
+                        const std::vector<uint8_t> & launch_bytes) {
+    std::vector<uint8_t> data(GGML_HRX_CACHE_MAGIC, GGML_HRX_CACHE_MAGIC + sizeof(GGML_HRX_CACHE_MAGIC));
+    put_bytes(data, key.meta.data(), key.meta.size());
+    put_u64(data, key.hash);
+    put_bytes(data, hsaco.data(), hsaco.size());
+    put_bytes(data, launch_bytes.data(), launch_bytes.size());
+    put_u64(data, fnv1a(FNV_BASIS, data.data(), data.size()));
+
+    std::error_code ec;
+    std::filesystem::create_directories(dir, ec);
+#ifdef _WIN32
+    const long long pid = 0;
+#else
+    const long long pid = getpid();
+#endif
+    static std::atomic<uint64_t> n_tmp{0};
+    const std::string tmp = key.path + ".tmp" + std::to_string(pid) + "." + std::to_string(n_tmp++);
+    FILE * f = fopen(tmp.c_str(), "wb");
+    if (f == nullptr) {
+        return;
+    }
+    const bool ok = fwrite(data.data(), 1, data.size(), f) == data.size();
+    if (fclose(f) != 0 || !ok) {
+        std::filesystem::remove(tmp, ec);
+        return;
+    }
+    std::filesystem::rename(tmp, key.path, ec);
+    if (ec) {
+        std::filesystem::remove(tmp, ec);
+    }
+}
+
 } // namespace
 
 hrx_status_t ggml_hrx_loom_jit_create(const char * processor, const char * kernel_target, ggml_hrx_loom_jit ** out_jit) {
@@ -337,6 +583,17 @@ hrx_status_t ggml_hrx_loom_jit_create(const char * processor, const char * kerne
         return status;
     }
 
+    jit->processor = processor;
+    jit->cache_dir = cache_dir_from_env();
+    if (!jit->cache_dir.empty()) {
+        const std::string loomc = binary_identity((const void *) &loomc_compile_module);
+        const std::string self  = binary_identity((const void *) &ggml_hrx_loom_compile);
+        jit->cache_id = loomc + "\n" + self;
+        if (loomc.empty() || self.empty()) {
+            jit->cache_dir.clear();
+        }
+    }
+
     *out_jit = jit.release();
     return hrx_ok_status();
 }
@@ -346,7 +603,7 @@ void ggml_hrx_loom_jit_free(ggml_hrx_loom_jit * jit) {
 }
 
 static hrx_status_t ggml_hrx_loom_compile_impl(ggml_hrx_loom_jit * jit, const ggml_hrx_loom_compile_options * options,
-                                               ggml_hrx_loom_compile_result * out_result) {
+                                               ggml_hrx_loom_compile_result * out_result, std::vector<uint8_t> & launch_bytes) {
     out_result->hsaco.clear();
     out_result->launch = nullptr;
     if (options->source.data == nullptr || options->source.size == 0 || options->symbol == nullptr) {
@@ -463,17 +720,12 @@ static hrx_status_t ggml_hrx_loom_compile_impl(ggml_hrx_loom_jit * jit, const gg
     if (launch_artifact == nullptr) {
         return make_status(HRX_STATUS_NOT_FOUND, "Loom did not return a launch config");
     }
-    std::unique_ptr<ggml_hrx_loom_launch_program> launch(new (std::nothrow) ggml_hrx_loom_launch_program());
-    if (!launch) {
-        return make_status(HRX_STATUS_OUT_OF_MEMORY, "allocate Loom launch program");
-    }
-    status = status_from_loom(loomc_launch_config_program_load(launch_artifact, loomc_allocator_system(), &launch->program),
-                              "load Loom launch config");
+    std::unique_ptr<ggml_hrx_loom_launch_program> launch;
+    status = load_launch_program(launch_artifact, symbol, launch);
     if (!hrx_status_is_ok(status)) {
         return status;
     }
-    status = status_from_loom(loomc_launch_config_program_lookup_function(launch->program, loomc_make_cstring_view(symbol), &launch->function),
-                              "find Loom launch config function");
+    status = copy_artifact(launch_artifact, launch_bytes);
     if (!hrx_status_is_ok(status)) {
         return status;
     }
@@ -551,25 +803,42 @@ hrx_status_t ggml_hrx_loom_launch_program_eval(ggml_hrx_loom_launch_program * pr
 
 // The Loom parser reads float literals in the locale of the thread. A locale with a decimal comma
 // (llama.cpp tools call setlocale(LC_ALL, "")) makes "0.0" a parse error. Compile with the C numeric locale.
-hrx_status_t ggml_hrx_loom_compile(ggml_hrx_loom_jit * jit, const ggml_hrx_loom_compile_options * options,
-                                   ggml_hrx_loom_compile_result * out_result) {
+static hrx_status_t ggml_hrx_loom_compile_c_locale(ggml_hrx_loom_jit * jit, const ggml_hrx_loom_compile_options * options,
+                                                   ggml_hrx_loom_compile_result * out_result, std::vector<uint8_t> & launch_bytes) {
 #ifdef _WIN32
     const int prev_mode = _configthreadlocale(_ENABLE_PER_THREAD_LOCALE);
     const char * cur = setlocale(LC_NUMERIC, nullptr);
     const std::string prev = cur != nullptr ? cur : "C";
     setlocale(LC_NUMERIC, "C");
-    hrx_status_t status = ggml_hrx_loom_compile_impl(jit, options, out_result);
+    hrx_status_t status = ggml_hrx_loom_compile_impl(jit, options, out_result, launch_bytes);
     setlocale(LC_NUMERIC, prev.c_str());
     _configthreadlocale(prev_mode);
     return status;
 #else
     static locale_t c_numeric = newlocale(LC_NUMERIC_MASK, "C", duplocale(LC_GLOBAL_LOCALE));
     if (c_numeric == (locale_t) 0) {
-        return ggml_hrx_loom_compile_impl(jit, options, out_result);
+        return ggml_hrx_loom_compile_impl(jit, options, out_result, launch_bytes);
     }
     const locale_t prev = uselocale(c_numeric);
-    hrx_status_t status = ggml_hrx_loom_compile_impl(jit, options, out_result);
+    hrx_status_t status = ggml_hrx_loom_compile_impl(jit, options, out_result, launch_bytes);
     uselocale(prev);
     return status;
 #endif
+}
+
+hrx_status_t ggml_hrx_loom_compile(ggml_hrx_loom_jit * jit, const ggml_hrx_loom_compile_options * options,
+                                   ggml_hrx_loom_compile_result * out_result) {
+    cache_key key;
+    if (!jit->cache_dir.empty() && options->source.data != nullptr && options->symbol != nullptr) {
+        key = make_cache_key(jit, options);
+        if (cache_load(key, options->symbol, out_result)) {
+            return hrx_ok_status();
+        }
+    }
+    std::vector<uint8_t> launch_bytes;
+    hrx_status_t status = ggml_hrx_loom_compile_c_locale(jit, options, out_result, launch_bytes);
+    if (hrx_status_is_ok(status) && !key.path.empty()) {
+        cache_store(key, jit->cache_dir, out_result->hsaco, launch_bytes);
+    }
+    return status;
 }
