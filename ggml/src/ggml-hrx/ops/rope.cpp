@@ -27,8 +27,17 @@ bool ggml_hrx_supports_rope(const ggml_hrx_device_context * dev, const ggml_tens
     const int n_dims = params[1];
     const int mode   = params[2];
     const int n_offs = params[15];
-    if (mode != GGML_ROPE_TYPE_NORMAL && mode != GGML_ROPE_TYPE_NEOX) {
+    if (mode != GGML_ROPE_TYPE_NORMAL && mode != GGML_ROPE_TYPE_NEOX && mode != GGML_ROPE_TYPE_MROPE && mode != GGML_ROPE_TYPE_IMROPE) {
         return false;
+    }
+    if (mode == GGML_ROPE_TYPE_MROPE || mode == GGML_ROPE_TYPE_IMROPE) {
+        const int32_t * sec = params + 11;
+        const int64_t   sum = (int64_t) sec[0] + sec[1] + sec[2] + sec[3];
+        // pos holds 4 position streams per token.
+        if (sec[0] < 0 || sec[1] < 0 || sec[2] < 0 || sec[3] < 0 || (sec[0] == 0 && sec[1] == 0 && sec[2] == 0) || sum > src->ne[0] ||
+            pos->ne[0] < 4 * src->ne[2]) {
+            return false;
+        }
     }
     if (src->ne[0] % 2 != 0 || n_dims <= 0 || n_dims % 2 != 0 || n_offs < 0 || n_offs % 2 != 0 ||
         n_offs + n_dims > src->ne[0]) {
@@ -90,7 +99,8 @@ bool ggml_hrx_op_rope(ggml_backend_hrx_context * ctx, const ggml_tensor * node) 
     desc.symbol = "ggml_rope_f32";
     desc.config = {
         { "ggml.rope.freq_factors", ff != nullptr ? "1" : "0" },
-        { "ggml.rope.neox", mode == GGML_ROPE_TYPE_NEOX ? "1" : "0" },
+        { "ggml.rope.neox", mode != GGML_ROPE_TYPE_NORMAL ? "1" : "0" },
+        { "ggml.rope.mrope", mode == GGML_ROPE_TYPE_MROPE ? "1" : mode == GGML_ROPE_TYPE_IMROPE ? "2" : "0" },
     };
     desc.config.push_back(ggml_hrx_elementwise_wg_config(ctx->device));
     ggml_hrx_kernel * kernel = ggml_hrx_get_kernel(ctx->device, desc);
@@ -108,6 +118,7 @@ bool ggml_hrx_op_rope(ggml_backend_hrx_context * ctx, const ggml_tensor * node) 
             ggml_hrx_rope_float_bits(log2_theta_scale), ggml_hrx_rope_float_bits(freq_scale),
             ggml_hrx_rope_float_bits(ext_factor), ggml_hrx_rope_float_bits(corr_dims[0]),
             ggml_hrx_rope_float_bits(corr_dims[1]), ggml_hrx_rope_float_bits(mscale),
+            params[11], params[12], params[13], params[14],
         },
         { src, pos, ff_buf, node });
 }
