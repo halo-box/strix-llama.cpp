@@ -387,14 +387,19 @@ static bool ggml_hrx_flash_attn_ext_run(ggml_backend_hrx_context * ctx, const gg
         const int64_t tqt = pf ? (16 + thg - 1) / thg : std::max<int64_t>(1, std::min<int64_t>(4, 8 / thg));
         // Toeplitz tiles get the bias from matrix products. Their LDS (1728 bytes a wave) fits 18 waves.
         const bool    toep      = use_range && bias.mm_on && thg * tqt <= 18;
+        // Inkling's 5120-cell SWA cache takes about 3.5 ms per mature call on gfx1151 with four query tiles and three heads per group.
+        const bool swa = strcmp(ctx->device->arch->name, "gfx1151") == 0 && use_range && bias.mm_on && bias.sub_on &&
+                         ggml_hrx_flash_attn_ext_vec_mask(node) && n_seq == 1 && m_ne3 == 1 && n_head == 24 && ratio == 3 &&
+                         bias.n_bins == 1025 && n_q % 64 == 0 && n_kv == n_q + 1024 && n_kv <= 5120;
         const int64_t r_span    = use_range ? 36 * n_rowsb * n_words : 2;
         const ggml_tensor * cls = q;
         bool                cls_hit = false;
         if (use_range) {
             const int64_t key[12] = { (int64_t) (intptr_t) mask->data, (int64_t) (intptr_t) bias.indices->data, n_q, n_kv, m_ne2, m_ne3,
-                                      ms[1], ms[2], ms[3], bias.on ? bias.n_bins : 0, bias.i_s1, n_rowsb };
+                                      ms[1], ms[2], ms[3], bias.on ? bias.n_bins : 0, bias.i_s1, swa ? -n_rowsb : n_rowsb };
             const bool cache = ggml_hrx_fa_cls_static(mask) && (!bias.on || ggml_hrx_fa_cls_static(bias.indices));
-            ggml_hrx_fa_cls_slot * slot = ggml_hrx_fa_cls_get(ctx, key, cache, (size_t) r_span * sizeof(int32_t), cls_hit);
+            const int64_t swa_words = swa ? (n_q / 64) * (n_kv / 32 + 1) : 0;
+            ggml_hrx_fa_cls_slot * slot = ggml_hrx_fa_cls_get(ctx, key, cache, (size_t) (r_span + swa_words) * sizeof(int32_t), cls_hit);
             if (slot == nullptr) {
                 return false;
             }
@@ -443,9 +448,16 @@ static bool ggml_hrx_flash_attn_ext_run(ggml_backend_hrx_context * ctx, const gg
             std::vector<const ggml_tensor *> cls_writes = { cls };
             const std::vector<const ggml_tensor *> * old_writes = ctx->dispatch_writes;
             ctx->dispatch_writes = &cls_writes;
-            const bool ok = ggml_hrx_dispatch(ctx, ggml_hrx_get_kernel(ctx->device, rdesc), { n_rowsb, n_words },
+            bool ok = ggml_hrx_dispatch(ctx, ggml_hrx_get_kernel(ctx->device, rdesc), { n_rowsb, n_words },
                     { n_kv, n_q, m_ne2, ms[1], ms[2], ms[3], m_span, bias.i_s1, bias.i_span, bias.n_bins, n_rowsb, n_words, 0, r_span },
                     { mask, bias.indices, cls });
+            if (ok && swa) {
+                ggml_hrx_kernel_desc prep;
+                prep.file = "flash_attn/flash_attn_ext_swa_f16.loom";
+                prep.symbol = "ggml_flash_attn_ext_swa_prep";
+                prep.libs = { "flash_attn/flash_attn_ext_f32_f16_tile.loom" };
+                ok = ggml_hrx_dispatch(ctx, ggml_hrx_get_kernel(ctx->device, prep), { n_q / 64 }, { n_q, n_kv, n_words, r_span }, { cls });
+            }
             ctx->dispatch_writes = old_writes;
             if (!ok) {
                 return false;
@@ -515,25 +527,39 @@ static bool ggml_hrx_flash_attn_ext_run(ggml_backend_hrx_context * ctx, const gg
                              { "ggml.flash_attn.bias_mm", bias.mm_on ? "1" : "0" }, { "ggml.flash_attn.prefetch", pf ? "1" : "0" },
                              { "ggml.flash_attn.toep", toep ? "1" : "0" }, { "ggml.flash_attn.head_first", head_first ? "1" : "0" },
                              { "ggml.flash_attn.far", far ? "1" : "0" } };
+            if (swa) {
+                tdesc.libs = { tdesc.file };
+                tdesc.file = "flash_attn/flash_attn_ext_swa_f16.loom";
+                tdesc.symbol = "ggml_flash_attn_ext_swa_f16";
+                tdesc.config = { { "ggml.flash_attn.swa_regular", "1" } };
+            }
+            const int64_t query_tiles = swa ? 4 : tqt;
             std::vector<const ggml_tensor *> t_writes = writes;
             const std::vector<const ggml_tensor *> * old_writes = ctx->dispatch_writes;
             if (far) {
                 t_writes.push_back(fcls);
                 ctx->dispatch_writes = &t_writes;
             }
-            const bool t_ok = ggml_hrx_dispatch(ctx, ggml_hrx_get_kernel(ctx->device, tdesc), { (n_q + 16 * tqt - 1) / (16 * tqt), n_head / thg, n_seq },
-                {
-                    n_q, n_head, n_kv, ratio, n_seq / k->ne[3],
-                    qs[1], qs[2], qs[3], (int64_t) (ggml_nbytes(q) / 4),
-                    ks[1], ks[2], ks[3], vs[1], vs[2], vs[3],
-                    m_ne2, m_ne3, ms[1], ms[2], ms[3], m_span,
-                    ggml_nelements(node), (int64_t) scale_bits,
-                    sinks != nullptr ? 1 : 0, sinks != nullptr ? sinks->ne[0] : 1,
-                    bias.n_bins, bias.i_s1, bias.t_span, bias.i_span,
-                    bias.s_s1, bias.s_s2, bias.s_span, use_range ? 1 : 0, far ? f_off : 0, r_span, n_qb, n_rowsb, n_words,
-                    bias.w_s1, bias.r_s1, bias.r_s2, bias.r_span,
-                },
-                { q, k, v, mask != nullptr ? mask : q, sinks != nullptr ? sinks : q, node, fcls, bias.table, bias.indices, bias.s, bias.r });
+            auto dispatch_tile = [&]() {
+                return ggml_hrx_dispatch(ctx, ggml_hrx_get_kernel(ctx->device, tdesc), { (n_q + 16 * query_tiles - 1) / (16 * query_tiles), n_head / thg, n_seq },
+                    {
+                        n_q, n_head, n_kv, ratio, n_seq / k->ne[3],
+                        qs[1], qs[2], qs[3], (int64_t) (ggml_nbytes(q) / 4),
+                        ks[1], ks[2], ks[3], vs[1], vs[2], vs[3],
+                        m_ne2, m_ne3, ms[1], ms[2], ms[3], m_span,
+                        ggml_nelements(node), (int64_t) scale_bits,
+                        sinks != nullptr ? 1 : 0, sinks != nullptr ? sinks->ne[0] : 1,
+                        bias.n_bins, bias.i_s1, bias.t_span, bias.i_span,
+                        bias.s_s1, bias.s_s2, bias.s_span, use_range ? 1 : 0, far ? f_off : 0, r_span, n_qb, n_rowsb, n_words,
+                        bias.w_s1, bias.r_s1, bias.r_s2, bias.r_span,
+                    },
+                    { q, k, v, mask != nullptr ? mask : q, sinks != nullptr ? sinks : q, node, fcls, bias.table, bias.indices, bias.s, bias.r });
+            };
+            bool t_ok = dispatch_tile();
+            if (t_ok && swa) {
+                tdesc.config = { { "ggml.flash_attn.swa_regular", "0" } };
+                t_ok = dispatch_tile();
+            }
             if (!t_ok || !far) {
                 ctx->dispatch_writes = old_writes;
                 return t_ok;

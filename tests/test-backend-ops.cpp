@@ -14053,6 +14053,8 @@ struct test_flash_attn_ext_indexed_bias : public test_case {
     const int64_t ring;   // cell c holds position (c + kv - ring) % kv, as a sliding window cache that wrapped around
     const int64_t layers; // FA nodes with their own bias table that share the mask and the indices, as the layers of a graph
 
+    const bool irregular_bin;
+
     std::string vars() override {
         std::string s = VARS_TO_STR6(hs, nh, nh_kv, kv, nb, bins);
         if (window >= 0) {
@@ -14069,6 +14071,9 @@ struct test_flash_attn_ext_indexed_bias : public test_case {
         }
         if (layers > 1) {
             s += ",layers=" + std::to_string(layers);
+        }
+        if (irregular_bin) {
+            s += ",irregular_bin=1";
         }
         return s;
     }
@@ -14088,8 +14093,8 @@ struct test_flash_attn_ext_indexed_bias : public test_case {
     }
 
     test_flash_attn_ext_indexed_bias(int64_t hs = 128, int64_t nh = 24, int64_t nh_kv = 8, int64_t kv = 256, int64_t nb = 1, int64_t bins = 1025,
-                                     int64_t window = -1, bool sub = false, bool mm = false, int64_t ring = 0, int64_t layers = 1)
-        : hs(hs), nh(nh), nh_kv(nh_kv), kv(kv), nb(nb), bins(bins), window(window), sub(sub), mm(mm), ring(ring), layers(layers) {}
+                                     int64_t window = -1, bool sub = false, bool mm = false, int64_t ring = 0, int64_t layers = 1, bool irregular_bin = false)
+        : hs(hs), nh(nh), nh_kv(nh_kv), kv(kv), nb(nb), bins(bins), window(window), sub(sub), mm(mm), ring(ring), layers(layers), irregular_bin(irregular_bin) {}
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
         // window >= 0: the heads of a token are next to each other, as in the KV cache
@@ -14143,7 +14148,8 @@ struct test_flash_attn_ext_indexed_bias : public test_case {
                 for (int64_t j = 0; j < nb; ++j) {
                     for (int64_t c = 0; c < kv; ++c) {
                         const int64_t distance = kv - nb + j - (c + kv - ring) % kv;
-                        data[j*kv + c] = (int32_t) (distance >= 0 && distance < bins - 1 ? distance : bins - 1);
+                        const int32_t bin = (int32_t) (distance >= 0 && distance < bins - 1 ? distance : bins - 1);
+                        data[j*kv + c] = irregular_bin && j == 0 && distance == 0 ? 1 : bin;
                     }
                 }
                 ggml_backend_tensor_set(t, data.data(), 0, data.size()*sizeof(int32_t));
@@ -20229,6 +20235,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_flash_attn_ext_indexed_bias(128, 24, 8, 1536, 512, 1025, 1024, true, mm, 700));
         test_cases.emplace_back(new test_flash_attn_ext_indexed_bias(128, 24, 8, 5120, 300, 1025, 0, true, mm));
     }
+    test_cases.emplace_back(new test_flash_attn_ext_indexed_bias(128, 24, 8, 1536, 512, 1025, 1024, true, true, 700, 1, true));
     // two layers that share the classes of the mask and the indices
     test_cases.emplace_back(new test_flash_attn_ext_indexed_bias(128, 24, 8, 1536, 512, 1025, 1024, true, true, 700, 2));
     test_cases.emplace_back(new test_flash_attn_ext_indexed_bias(128, 24, 8, 5120, 300, 1025, 0, true, true, 0, 2));
