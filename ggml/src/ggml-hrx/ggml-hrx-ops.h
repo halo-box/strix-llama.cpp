@@ -37,7 +37,7 @@ bool ggml_hrx_op_get_rows(ggml_backend_hrx_context * ctx, const ggml_tensor * no
 bool ggml_hrx_supports_set_rows(const ggml_hrx_device_context * dev, const ggml_tensor * op);
 bool ggml_hrx_op_set_rows(ggml_backend_hrx_context * ctx, const ggml_tensor * node);
 
-bool ggml_hrx_supports_rms_norm(const ggml_hrx_device_context * dev, const ggml_tensor * op);
+bool ggml_hrx_supports_rms_norm(const ggml_hrx_device_context * dev, const ggml_tensor * op); // RMS_NORM L2_NORM
 bool ggml_hrx_op_rms_norm(ggml_backend_hrx_context * ctx, const ggml_tensor * node);
 // CONCAT rows + RMS_NORM + SOFT_MAX(MUL_MAT) weights + MUL_MAT: a softmax-weighted mix of RMS-normalized rows
 int  ggml_hrx_fuse_rms_norm_mix(ggml_backend_hrx_context * ctx, const ggml_cgraph * cgraph, int i, std::vector<int> * absorbed);
@@ -63,8 +63,20 @@ bool ggml_hrx_op_cumsum(ggml_backend_hrx_context * ctx, const ggml_tensor * node
 bool ggml_hrx_supports_sum(const ggml_hrx_device_context * dev, const ggml_tensor * op);
 bool ggml_hrx_op_sum(ggml_backend_hrx_context * ctx, const ggml_tensor * node);
 
+// ops/dsv4-hc.cpp: DSV4_HC_PRE, DSV4_HC_POST and DSV4_HC_COMB with 4 streams.
+bool ggml_hrx_supports_dsv4_hc(const ggml_hrx_device_context * dev, const ggml_tensor * op);
+bool ggml_hrx_op_dsv4_hc(ggml_backend_hrx_context * ctx, const ggml_tensor * node);
+// SCALE + SIGMOID + SCALE of the post weights, absorbed into DSV4_HC_POST.
+int  ggml_hrx_fuse_dsv4_hc_post_gate(ggml_backend_hrx_context * ctx, const ggml_cgraph * cgraph, int i, std::vector<int> * absorbed);
+// DSV4_HC_POST + RMS_NORM + MUL with gamma as one dispatch (the weight chain too if there is one).
+int  ggml_hrx_fuse_dsv4_hc_post_norm(ggml_backend_hrx_context * ctx, const ggml_cgraph * cgraph, int i, std::vector<int> * absorbed);
+
 bool ggml_hrx_supports_ssm_conv(const ggml_hrx_device_context * dev, const ggml_tensor * op);
 bool ggml_hrx_op_ssm_conv(ggml_backend_hrx_context * ctx, const ggml_tensor * node);
+bool ggml_hrx_supports_gated_delta_net(const ggml_hrx_device_context * dev, const ggml_tensor * op);
+bool ggml_hrx_op_gated_delta_net(ggml_backend_hrx_context * ctx, const ggml_tensor * node);
+// GATED_DELTA_NET and the CPY of its state slots into the recurrent cache: the kernel writes the cache.
+int  ggml_hrx_fuse_gated_delta_net_cache(ggml_backend_hrx_context * ctx, const ggml_cgraph * cgraph, int i, std::vector<int> * absorbed);
 // SSM_CONV of CONCAT(past, transposed cur), optionally with SCALE(ADD(cur, .)): the CONCAT writes only the columns of
 // x that are read later, the SSM_CONV reads cur instead of x.
 int  ggml_hrx_fuse_ssm_conv_tail(ggml_backend_hrx_context * ctx, const ggml_cgraph * cgraph, int i, std::vector<int> * absorbed);
@@ -78,6 +90,8 @@ void ggml_hrx_mul_mat_group_order(const ggml_hrx_device_context * dev, ggml_cgra
 void ggml_hrx_flash_attn_alloc_deps(ggml_cgraph * cgraph, ggml_backend_graph_optimize_params * params);
 bool ggml_hrx_supports_mul_mat_id(const ggml_hrx_device_context * dev, const ggml_tensor * op);
 bool ggml_hrx_op_mul_mat_id(ggml_backend_hrx_context * ctx, const ggml_tensor * node);
+// ops/moe-router.cpp: SOFT_MAX, descending ARGSORT with its top-k view, GET_ROWS, SUM_ROWS, CLAMP and DIV of the MoE router as one dispatch.
+int  ggml_hrx_fuse_moe_router(ggml_backend_hrx_context * ctx, const ggml_cgraph * cgraph, int i, std::vector<int> * absorbed);
 // ops/mul-mat-id.cpp: merged gate/up MUL_MAT_ID, expert scale, SITU activation and down MUL_MAT_ID.
 int  ggml_hrx_fuse_moe_glu(ggml_backend_hrx_context * ctx, const ggml_cgraph * cgraph, int i, std::vector<int> * absorbed);
 

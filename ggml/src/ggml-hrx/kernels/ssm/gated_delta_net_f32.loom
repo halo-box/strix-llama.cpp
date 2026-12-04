@@ -1,0 +1,279 @@
+// Gated delta net with a scalar gate and 128 x 128 states, as the CPU op. The state of a head is stored with the value index
+// j as the row: S[j * 128 + i]. Per token: S = exp(g) S, d[j] = (v[j] - S[j] . k) beta, S[j] += d[j] k, out[j] = S[j] . q / sqrt(128).
+// q and k are rows of 128 values of head h % n_kheads. The rows of q, k and v have any strides (in elements). g and beta
+// are contiguous [heads, tokens, seqs]. dst: the outputs [128, heads, tokens, seqs], then the state slots [128 x 128, heads, seqs]
+// for each slot. Slot s is the state s tokens before the last one. Slots from the token count on are not written.
+// With cache 1 the slots go to the cache buffer instead: slot s of sequence b at s * cache_s2 + b * cache_s1 (a state of 128 x 128 x heads
+// values, contiguous), and dst gets only the outputs.
+
+// 1: the state slots go to the cache buffer. 0: to dst.
+config.decl @ggml.gdn.cache : %value: index where [range(%value, 0, 1)]
+
+target.decl @ggml_wave32
+
+// One token for 4 value columns. A lane has rows 16 r .. 16 r + 15 of each column, the 8 lanes of a group have all 128 rows.
+func.def inline @ggml_hrx_gdn_step(%s0: vector<16xf32>, %s1: vector<16xf32>, %s2: vector<16xf32>, %s3: vector<16xf32>, %kv: vector<16xf32>, %qv: vector<16xf32>, %vv: vector<4xf32>, %decay: f32, %beta: f32) -> (vector<16xf32>, vector<16xf32>, vector<16xf32>, vector<16xf32>, vector<4xf32>) {
+  %zero = scalar.constant 0.0 : f32
+  %scale = scalar.constant 0.08838834764831845 : f32
+  %p0 = vector.dotf<reassoc|contract> %s0, %kv, %zero : vector<16xf32>, vector<16xf32>, f32
+  %p1 = vector.dotf<reassoc|contract> %s1, %kv, %zero : vector<16xf32>, vector<16xf32>, f32
+  %p2 = vector.dotf<reassoc|contract> %s2, %kv, %zero : vector<16xf32>, vector<16xf32>, f32
+  %p3 = vector.dotf<reassoc|contract> %s3, %kv, %zero : vector<16xf32>, vector<16xf32>, f32
+  %r0 = kernel.subgroup.reduce<addf> %p0 {cluster_size = 8} : f32
+  %r1 = kernel.subgroup.reduce<addf> %p1 {cluster_size = 8} : f32
+  %r2 = kernel.subgroup.reduce<addf> %p2 {cluster_size = 8} : f32
+  %r3 = kernel.subgroup.reduce<addf> %p3 {cluster_size = 8} : f32
+  %p = vector.from_elements %r0, %r1, %r2, %r3 : vector<4xf32>
+  %decay4 = vector.splat %decay : vector<4xf32>
+  %beta4 = vector.splat %beta : vector<4xf32>
+  %pred = vector.mulf %p, %decay4 : vector<4xf32>
+  %res = vector.subf %vv, %pred : vector<4xf32>
+  %delta = vector.mulf %res, %beta4 : vector<4xf32>
+  %d0 = vector.extract %delta[0] : vector<4xf32> -> f32
+  %d1 = vector.extract %delta[1] : vector<4xf32> -> f32
+  %d2 = vector.extract %delta[2] : vector<4xf32> -> f32
+  %d3 = vector.extract %delta[3] : vector<4xf32> -> f32
+  %decay16 = vector.splat %decay : vector<16xf32>
+  %sd0 = vector.mulf %s0, %decay16 : vector<16xf32>
+  %sd1 = vector.mulf %s1, %decay16 : vector<16xf32>
+  %sd2 = vector.mulf %s2, %decay16 : vector<16xf32>
+  %sd3 = vector.mulf %s3, %decay16 : vector<16xf32>
+  %dv0 = vector.splat %d0 : vector<16xf32>
+  %dv1 = vector.splat %d1 : vector<16xf32>
+  %dv2 = vector.splat %d2 : vector<16xf32>
+  %dv3 = vector.splat %d3 : vector<16xf32>
+  %n0 = vector.fmaf %kv, %dv0, %sd0 : vector<16xf32>
+  %n1 = vector.fmaf %kv, %dv1, %sd1 : vector<16xf32>
+  %n2 = vector.fmaf %kv, %dv2, %sd2 : vector<16xf32>
+  %n3 = vector.fmaf %kv, %dv3, %sd3 : vector<16xf32>
+  %q0 = vector.dotf<reassoc|contract> %n0, %qv, %zero : vector<16xf32>, vector<16xf32>, f32
+  %q1 = vector.dotf<reassoc|contract> %n1, %qv, %zero : vector<16xf32>, vector<16xf32>, f32
+  %q2 = vector.dotf<reassoc|contract> %n2, %qv, %zero : vector<16xf32>, vector<16xf32>, f32
+  %q3 = vector.dotf<reassoc|contract> %n3, %qv, %zero : vector<16xf32>, vector<16xf32>, f32
+  %o0 = kernel.subgroup.reduce<addf> %q0 {cluster_size = 8} : f32
+  %o1 = kernel.subgroup.reduce<addf> %q1 {cluster_size = 8} : f32
+  %o2 = kernel.subgroup.reduce<addf> %q2 {cluster_size = 8} : f32
+  %o3 = kernel.subgroup.reduce<addf> %q3 {cluster_size = 8} : f32
+  %o = vector.from_elements %o0, %o1, %o2, %o3 : vector<4xf32>
+  %scale4 = vector.splat %scale : vector<4xf32>
+  %out = vector.mulf %o, %scale4 : vector<4xf32>
+  func.return %n0, %n1, %n2, %n3, %out : vector<16xf32>, vector<16xf32>, vector<16xf32>, vector<16xf32>, vector<4xf32>
+}
+
+// One wave for 16 value columns of one head and sequence: lane r + 8 c holds rows 16 r .. 16 r + 15 of the columns 4 c .. 4 c + 3.
+kernel.def target(@ggml_wave32) export("ggml_gated_delta_net_f32") @ggml_gated_delta_net_f32(%n_heads: index, %n_seqs: index) {
+  %c1 = index.constant 1 : index
+  %c8 = index.constant 8 : index
+  %c32 = index.constant 32 : index
+  kernel.launch.config workgroups(%c8, %n_heads, %n_seqs) workgroup_size(%c32, %c1, %c1) : index
+} launch(%n_tokens_in: index, %n_heads_in: index, %n_kheads_in: index, %n_slots_in: index, %q_s1_in: index, %q_s2_in: index, %q_s3_in: index, %q_span_in: index, %k_s1_in: index, %k_s2_in: index, %k_s3_in: index, %k_span_in: index, %v_s1_in: index, %v_s2_in: index, %v_s3_in: index, %v_span_in: index, %gb_span_in: index, %state_span_in: index, %attn_elems_in: index, %snap_elems_in: index, %dst_span_in: index, %cache_s1_in: index, %cache_s2_in: index, %cache_span_in: index, %q: buffer, %k: buffer, %v: buffer, %g: buffer, %beta: buffer, %state: buffer, %dst: buffer, %cache: buffer) {
+  // supports_gated_delta_net checks these ranges. The strides and the spans are multiples of 4.
+  %n_tokens = index.assume %n_tokens_in [range(%n_tokens_in, 1, 2147483647)] : index
+  %n_heads = index.assume %n_heads_in [range(%n_heads_in, 1, 65535)] : index
+  %n_kheads = index.assume %n_kheads_in [range(%n_kheads_in, 1, 65535)] : index
+  %n_slots = index.assume %n_slots_in [range(%n_slots_in, 1, 2147483647)] : index
+  %q_s1 = index.assume %q_s1_in [range(%q_s1_in, 0, 2147483647), multiple_of(%q_s1_in, 4)] : index
+  %q_s2 = index.assume %q_s2_in [range(%q_s2_in, 0, 2147483647), multiple_of(%q_s2_in, 4)] : index
+  %q_s3 = index.assume %q_s3_in [range(%q_s3_in, 0, 2147483647), multiple_of(%q_s3_in, 4)] : index
+  %q_span = index.assume %q_span_in [range(%q_span_in, 16, 2147483647), multiple_of(%q_span_in, 4)] : index
+  %k_s1 = index.assume %k_s1_in [range(%k_s1_in, 0, 2147483647), multiple_of(%k_s1_in, 4)] : index
+  %k_s2 = index.assume %k_s2_in [range(%k_s2_in, 0, 2147483647), multiple_of(%k_s2_in, 4)] : index
+  %k_s3 = index.assume %k_s3_in [range(%k_s3_in, 0, 2147483647), multiple_of(%k_s3_in, 4)] : index
+  %k_span = index.assume %k_span_in [range(%k_span_in, 16, 2147483647), multiple_of(%k_span_in, 4)] : index
+  %v_s1 = index.assume %v_s1_in [range(%v_s1_in, 0, 2147483647), multiple_of(%v_s1_in, 4)] : index
+  %v_s2 = index.assume %v_s2_in [range(%v_s2_in, 0, 2147483647), multiple_of(%v_s2_in, 4)] : index
+  %v_s3 = index.assume %v_s3_in [range(%v_s3_in, 0, 2147483647), multiple_of(%v_s3_in, 4)] : index
+  %v_span = index.assume %v_span_in [range(%v_span_in, 4, 2147483647), multiple_of(%v_span_in, 4)] : index
+  %gb_span = index.assume %gb_span_in [range(%gb_span_in, 1, 2147483647)] : index
+  %state_span = index.assume %state_span_in [range(%state_span_in, 16384, 2147483647), multiple_of(%state_span_in, 16384)] : index
+  %attn_elems = index.assume %attn_elems_in [range(%attn_elems_in, 1, 2147483647), multiple_of(%attn_elems_in, 4)] : index
+  %snap_elems = index.assume %snap_elems_in [range(%snap_elems_in, 1, 2147483647), multiple_of(%snap_elems_in, 4)] : index
+  %dst_span = index.assume %dst_span_in [range(%dst_span_in, 16384, 2147483647), multiple_of(%dst_span_in, 4)] : index
+  %cache_s1 = index.assume %cache_s1_in [range(%cache_s1_in, 0, 2147483647), multiple_of(%cache_s1_in, 4)] : index
+  %cache_s2 = index.assume %cache_s2_in [range(%cache_s2_in, 0, 2147483647), multiple_of(%cache_s2_in, 4)] : index
+  %cache_span = index.assume %cache_span_in [range(%cache_span_in, 16384, 2147483647), multiple_of(%cache_span_in, 4)] : index
+  %zero_i = index.constant 0 : index
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c4 = index.constant 4 : index
+  %c8 = index.constant 8 : index
+  %c15 = index.constant 15 : index
+  %c16 = index.constant 16 : index
+  %c128 = index.constant 128 : index
+  %c3 = index.constant 3 : index
+  %q_lim = index.sub %q_span, %c15 : index
+  %k_lim = index.sub %k_span, %c15 : index
+  %v_lim = index.sub %v_span, %c3 : index
+  %st_lim = index.sub %state_span, %c15 : index
+  %dst_lim = index.sub %dst_span, %c15 : index
+  %dst_lim4 = index.sub %dst_span, %c3 : index
+  %cache_lim = index.sub %cache_span, %c15 : index
+  %c16384 = index.constant 16384 : index
+  %zero = index.constant 0 : offset
+  %tile = kernel.workgroup.id<x> : index
+  %head = kernel.workgroup.id<y> : index
+  %seq = kernel.workgroup.id<z> : index
+  %lane_raw = kernel.workitem.id<x> : index
+  %lane = index.assume %lane_raw [range(%lane_raw, 0, 31)] : index
+  %r_raw = index.rem %lane, %c8 : index
+  %r = index.assume %r_raw [range(%r_raw, 0, 7)] : index
+  %cg_raw = index.div %lane, %c8 : index
+  %cg = index.assume %cg_raw [range(%cg_raw, 0, 3)] : index
+  %row0 = index.mul %r, %c16 : index
+  %tile_col = index.mul %tile, %c16 : index
+  %grp_col = index.mul %cg, %c4 : index
+  %col0 = index.add %tile_col, %grp_col : index
+
+  %q_view = buffer.view %q[%zero] : buffer -> view<[%q_span]xf32>
+  %k_view = buffer.view %k[%zero] : buffer -> view<[%k_span]xf32>
+  %v_view = buffer.view %v[%zero] : buffer -> view<[%v_span]xf32>
+  %g_view = buffer.view %g[%zero] : buffer -> view<[%gb_span]xf32>
+  %b_view = buffer.view %beta[%zero] : buffer -> view<[%gb_span]xf32>
+  %state_view = buffer.view %state[%zero] : buffer -> view<[%state_span]xf32>
+  %dst_view = buffer.view %dst[%zero] : buffer -> view<[%dst_span]xf32>
+  %cache_view = buffer.view %cache[%zero] : buffer -> view<[%cache_span]xf32>
+
+  // Uniform element offsets at token 0. The lane part (below 128) is added last, so that it is a 32-bit vector offset.
+  %kh = index.rem %head, %n_kheads : index
+  %q_u0 = index.madd %kh, %q_s1, %zero_i : index
+  %q_u1 = index.madd %seq, %q_s3, %q_u0 : index
+  %k_u0 = index.madd %kh, %k_s1, %zero_i : index
+  %k_u1 = index.madd %seq, %k_s3, %k_u0 : index
+  %v_u0 = index.madd %head, %v_s1, %zero_i : index
+  %v_u1 = index.madd %seq, %v_s3, %v_u0 : index
+  // g and beta: [head, token, seq]
+  %gb_s = index.mul %seq, %n_tokens : index
+  %gb_base = index.madd %gb_s, %n_heads, %head : index
+  // The state and the slots: [i, j, head, seq]
+  %hs = index.madd %seq, %n_heads, %head : index
+  %st_hs = index.mul %hs, %c16384 : index
+  %st_col = index.madd %col0, %c128, %row0 : index
+  %st_base = index.add %st_hs, %st_col : index
+  %st1 = index.add %st_base, %c128 : index
+  %st2 = index.add %st1, %c128 : index
+  %st3 = index.add %st2, %c128 : index
+  %o_base = index.madd %gb_base, %c128, %col0 : index
+  %cache_base = index.madd %seq, %cache_s1, %st_col : index
+  %cache_hbase = index.madd %head, %c16384, %cache_base : index
+  %use_cache = config.get @ggml.gdn.cache : index
+  %is_cache = index.cmp eq, %use_cache, %c1 : index
+  %tok_stride = index.mul %n_heads, %c128 : index
+  %is_r0 = index.cmp eq, %r, %c0 : index
+
+  %st_base_a = index.assume %st_base [range(%st_base, 0, 2147483631), lt(%st_base, %st_lim)] : index
+  %st1_a = index.assume %st1 [range(%st1, 0, 2147483631), lt(%st1, %st_lim)] : index
+  %st2_a = index.assume %st2 [range(%st2, 0, 2147483631), lt(%st2, %st_lim)] : index
+  %st3_a = index.assume %st3 [range(%st3, 0, 2147483631), lt(%st3, %st_lim)] : index
+  %s0_init = vector.load %state_view[%st_base_a] : view<[%state_span]xf32> -> vector<16xf32>
+  %s1_init = vector.load %state_view[%st1_a] : view<[%state_span]xf32> -> vector<16xf32>
+  %s2_init = vector.load %state_view[%st2_a] : view<[%state_span]xf32> -> vector<16xf32>
+  %s3_init = vector.load %state_view[%st3_a] : view<[%state_span]xf32> -> vector<16xf32>
+  %q_i0 = index.add %q_u1, %row0 : index
+  %k_i0 = index.add %k_u1, %row0 : index
+  %v_i0 = index.add %v_u1, %col0 : index
+  %q_off0 = index.assume %q_i0 [range(%q_i0, 0, 2147483631), lt(%q_i0, %q_lim)] : index
+  %k_off0 = index.assume %k_i0 [range(%k_i0, 0, 2147483631), lt(%k_i0, %k_lim)] : index
+  %v_off0 = index.assume %v_i0 [range(%v_i0, 0, 2147483643), lt(%v_i0, %v_lim)] : index
+  %gb_off0 = index.assume %gb_base [range(%gb_base, 0, 2147483646), lt(%gb_base, %gb_span)] : index
+  %q_init = vector.load %q_view[%q_off0] : view<[%q_span]xf32> -> vector<16xf32>
+  %k_init = vector.load %k_view[%k_off0] : view<[%k_span]xf32> -> vector<16xf32>
+  %v_init = vector.load %v_view[%v_off0] : view<[%v_span]xf32> -> vector<4xf32>
+  %g_init = view.load %g_view[%gb_off0] : view<[%gb_span]xf32> -> f32
+  %b_init = view.load %b_view[%gb_off0] : view<[%gb_span]xf32> -> f32
+
+  // The last min(n_slots, n_tokens) tokens store their states.
+  %last = index.sub %n_tokens, %c1 : index
+  %n_keep = index.min %n_slots, %n_tokens : index
+  %n_main = index.sub %n_tokens, %n_keep : index
+  %m0, %m1, %m2, %m3, %mq, %mk, %mv, %mg, %mb = scf.for %t = [%c0 to %n_main step %c1](%s0 = %s0_init : vector<16xf32>, %s1 = %s1_init : vector<16xf32>, %s2 = %s2_init : vector<16xf32>, %s3 = %s3_init : vector<16xf32>, %qv = %q_init : vector<16xf32>, %kv = %k_init : vector<16xf32>, %vv = %v_init : vector<4xf32>, %gv = %g_init : f32, %bv = %b_init : f32) -> (vector<16xf32>, vector<16xf32>, vector<16xf32>, vector<16xf32>, vector<16xf32>, vector<16xf32>, vector<4xf32>, f32, f32) {
+    // Loads of the next token.
+    %t1 = index.add %t, %c1 : index
+    %tn = index.min %t1, %last : index
+    %qn_u = index.madd %tn, %q_s2, %q_u1 : index
+    %kn_u = index.madd %tn, %k_s2, %k_u1 : index
+    %vn_u = index.madd %tn, %v_s2, %v_u1 : index
+    %qn_i = index.add %qn_u, %row0 : index
+    %kn_i = index.add %kn_u, %row0 : index
+    %vn_i = index.add %vn_u, %col0 : index
+    %gn_i = index.madd %tn, %n_heads, %gb_base : index
+    %qn_a = index.assume %qn_i [range(%qn_i, 0, 2147483631), lt(%qn_i, %q_lim)] : index
+    %kn_a = index.assume %kn_i [range(%kn_i, 0, 2147483631), lt(%kn_i, %k_lim)] : index
+    %vn_a = index.assume %vn_i [range(%vn_i, 0, 2147483643), lt(%vn_i, %v_lim)] : index
+    %gn_a = index.assume %gn_i [range(%gn_i, 0, 2147483646), lt(%gn_i, %gb_span)] : index
+    %qn = vector.load %q_view[%qn_a] : view<[%q_span]xf32> -> vector<16xf32>
+    %kn = vector.load %k_view[%kn_a] : view<[%k_span]xf32> -> vector<16xf32>
+    %vn = vector.load %v_view[%vn_a] : view<[%v_span]xf32> -> vector<4xf32>
+    %gn = view.load %g_view[%gn_a] : view<[%gb_span]xf32> -> f32
+    %bn = view.load %b_view[%gn_a] : view<[%gb_span]xf32> -> f32
+
+    %decay = scalar.expf<afn> %gv : f32
+    %n0, %n1, %n2, %n3, %out = func.call @ggml_hrx_gdn_step(%s0, %s1, %s2, %s3, %kv, %qv, %vv, %decay, %bv) : (vector<16xf32>, vector<16xf32>, vector<16xf32>, vector<16xf32>, vector<16xf32>, vector<16xf32>, vector<4xf32>, f32, f32) -> (vector<16xf32>, vector<16xf32>, vector<16xf32>, vector<16xf32>, vector<4xf32>)
+    scf.if %is_r0 {
+      %o_i = index.madd %t, %tok_stride, %o_base : index
+      %o_a = index.assume %o_i [range(%o_i, 0, 2147483643), lt(%o_i, %dst_lim4)] : index
+      vector.store %out, %dst_view[%o_a] : vector<4xf32>, view<[%dst_span]xf32>
+    }
+    scf.yield %n0, %n1, %n2, %n3, %qn, %kn, %vn, %gn, %bn : vector<16xf32>, vector<16xf32>, vector<16xf32>, vector<16xf32>, vector<16xf32>, vector<16xf32>, vector<4xf32>, f32, f32
+  }
+
+  // Slot s holds the state s tokens before the last one.
+  %u0, %u1, %u2, %u3, %uq, %uk, %uv, %ug, %ub = scf.for %t = [%n_main to %n_tokens step %c1](%s0 = %m0 : vector<16xf32>, %s1 = %m1 : vector<16xf32>, %s2 = %m2 : vector<16xf32>, %s3 = %m3 : vector<16xf32>, %qv = %mq : vector<16xf32>, %kv = %mk : vector<16xf32>, %vv = %mv : vector<4xf32>, %gv = %mg : f32, %bv = %mb : f32) -> (vector<16xf32>, vector<16xf32>, vector<16xf32>, vector<16xf32>, vector<16xf32>, vector<16xf32>, vector<4xf32>, f32, f32) {
+    %t1 = index.add %t, %c1 : index
+    %tn = index.min %t1, %last : index
+    %qn_u = index.madd %tn, %q_s2, %q_u1 : index
+    %kn_u = index.madd %tn, %k_s2, %k_u1 : index
+    %vn_u = index.madd %tn, %v_s2, %v_u1 : index
+    %qn_i = index.add %qn_u, %row0 : index
+    %kn_i = index.add %kn_u, %row0 : index
+    %vn_i = index.add %vn_u, %col0 : index
+    %gn_i = index.madd %tn, %n_heads, %gb_base : index
+    %qn_a = index.assume %qn_i [range(%qn_i, 0, 2147483631), lt(%qn_i, %q_lim)] : index
+    %kn_a = index.assume %kn_i [range(%kn_i, 0, 2147483631), lt(%kn_i, %k_lim)] : index
+    %vn_a = index.assume %vn_i [range(%vn_i, 0, 2147483643), lt(%vn_i, %v_lim)] : index
+    %gn_a = index.assume %gn_i [range(%gn_i, 0, 2147483646), lt(%gn_i, %gb_span)] : index
+    %qn = vector.load %q_view[%qn_a] : view<[%q_span]xf32> -> vector<16xf32>
+    %kn = vector.load %k_view[%kn_a] : view<[%k_span]xf32> -> vector<16xf32>
+    %vn = vector.load %v_view[%vn_a] : view<[%v_span]xf32> -> vector<4xf32>
+    %gn = view.load %g_view[%gn_a] : view<[%gb_span]xf32> -> f32
+    %bn = view.load %b_view[%gn_a] : view<[%gb_span]xf32> -> f32
+
+    %decay = scalar.expf<afn> %gv : f32
+    %n0, %n1, %n2, %n3, %out = func.call @ggml_hrx_gdn_step(%s0, %s1, %s2, %s3, %kv, %qv, %vv, %decay, %bv) : (vector<16xf32>, vector<16xf32>, vector<16xf32>, vector<16xf32>, vector<16xf32>, vector<16xf32>, vector<4xf32>, f32, f32) -> (vector<16xf32>, vector<16xf32>, vector<16xf32>, vector<16xf32>, vector<4xf32>)
+    scf.if %is_r0 {
+      %o_i = index.madd %t, %tok_stride, %o_base : index
+      %o_a = index.assume %o_i [range(%o_i, 0, 2147483643), lt(%o_i, %dst_lim4)] : index
+      vector.store %out, %dst_view[%o_a] : vector<4xf32>, view<[%dst_span]xf32>
+    }
+    %slot = index.sub %last, %t : index
+    scf.if %is_cache {
+      %c_slot = index.madd %slot, %cache_s2, %cache_hbase : index
+      %c1_i = index.add %c_slot, %c128 : index
+      %c2_i = index.add %c1_i, %c128 : index
+      %c3_i = index.add %c2_i, %c128 : index
+      %c0_a = index.assume %c_slot [range(%c_slot, 0, 2147483631), lt(%c_slot, %cache_lim)] : index
+      %c1_a = index.assume %c1_i [range(%c1_i, 0, 2147483631), lt(%c1_i, %cache_lim)] : index
+      %c2_a = index.assume %c2_i [range(%c2_i, 0, 2147483631), lt(%c2_i, %cache_lim)] : index
+      %c3_a = index.assume %c3_i [range(%c3_i, 0, 2147483631), lt(%c3_i, %cache_lim)] : index
+      vector.store %n0, %cache_view[%c0_a] : vector<16xf32>, view<[%cache_span]xf32>
+      vector.store %n1, %cache_view[%c1_a] : vector<16xf32>, view<[%cache_span]xf32>
+      vector.store %n2, %cache_view[%c2_a] : vector<16xf32>, view<[%cache_span]xf32>
+      vector.store %n3, %cache_view[%c3_a] : vector<16xf32>, view<[%cache_span]xf32>
+    } else {
+      %slot_i = index.madd %slot, %snap_elems, %attn_elems : index
+      %d0_i = index.add %slot_i, %st_base : index
+      %d1_i = index.add %slot_i, %st1 : index
+      %d2_i = index.add %slot_i, %st2 : index
+      %d3_i = index.add %slot_i, %st3 : index
+      %d0 = index.assume %d0_i [range(%d0_i, 0, 2147483631), lt(%d0_i, %dst_lim)] : index
+      %d1 = index.assume %d1_i [range(%d1_i, 0, 2147483631), lt(%d1_i, %dst_lim)] : index
+      %d2 = index.assume %d2_i [range(%d2_i, 0, 2147483631), lt(%d2_i, %dst_lim)] : index
+      %d3 = index.assume %d3_i [range(%d3_i, 0, 2147483631), lt(%d3_i, %dst_lim)] : index
+      vector.store %n0, %dst_view[%d0] : vector<16xf32>, view<[%dst_span]xf32>
+      vector.store %n1, %dst_view[%d1] : vector<16xf32>, view<[%dst_span]xf32>
+      vector.store %n2, %dst_view[%d2] : vector<16xf32>, view<[%dst_span]xf32>
+      vector.store %n3, %dst_view[%d3] : vector<16xf32>, view<[%dst_span]xf32>
+    }
+    scf.yield %n0, %n1, %n2, %n3, %qn, %kn, %vn, %gn, %bn : vector<16xf32>, vector<16xf32>, vector<16xf32>, vector<16xf32>, vector<16xf32>, vector<16xf32>, vector<4xf32>, f32, f32
+  }
+  kernel.return
+}

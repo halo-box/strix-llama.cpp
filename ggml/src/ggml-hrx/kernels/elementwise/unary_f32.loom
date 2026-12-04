@@ -1,6 +1,6 @@
 // Unary ops, CLAMP, FILL, SCALE, REPEAT and ARANGE. Strides are in elements. p0 and p1 are f32 bits.
 
-config.decl @ggml.unary.op : %value: index where [range(%value, 0, 16)]
+config.decl @ggml.unary.op : %value: index where [range(%value, 0, 17)]
 // 1 means that src index k is (dst index k) % (src ne k). Only REPEAT sets it.
 config.decl @ggml.unary.src_mod : %value: index where [range(%value, 0, 1)]
 // Number of dims after the caller merges contiguous dims. 4 means 3 or 4.
@@ -118,6 +118,10 @@ func.def inline @ggml_hrx_unary_op(%op: index, %x: f32, %p0: f32, %p1: f32) -> (
     case 16 {
       %scale = scalar.fmaf %x, %p0, %p1 : f32
       scf.yield %scale : f32
+    }
+    case 17 {
+      %softplus = scalar.softplusf %x : f32
+      scf.yield %softplus : f32
     }
     default {
       scf.yield %x : f32

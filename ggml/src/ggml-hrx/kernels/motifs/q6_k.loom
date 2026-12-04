@@ -1,0 +1,494 @@
+// Plain ggml block_q6_K: 128 bytes of low nibbles (ql), 64 bytes of high 2 bits (qh), 16 int8 scales, f16 d.
+// A block has 210 bytes and only 2-byte alignment. A half of 128 values has 64 bytes of ql and 32 bytes of qh.
+// Value 128 h + 32 q + l: code = ((ql[64 h + 32 (q % 2) + l] >> 4 (q / 2)) & 15) | (((qh[32 h + l] >> 2 q) & 3) << 4),
+// value = d * scales[8 h + 2 q + l / 16] * (code - 32)
+
+template.decl @ggml.mem.half(%weight: buffer, %span: index, %index: index) -> (i16)
+
+template.decl @ggml.mem.half_word(%weight: buffer, %span: index, %index: index) -> (vector<1xi32>)
+
+template.decl @ggml.u8.affine4(%word: i32, %scale: f32, %bias: f32) -> (vector<4xf32>)
+
+template.decl @ggml.f16.bits_f32(%bits: i16) -> (f32)
+
+func.decl @ggml_hrx_halves8_at(%weight: buffer, %w_span: index, %index: index) -> (vector<8xi16>)
+
+func.decl @ggml_hrx_halves4_at(%weight: buffer, %w_span: index, %index: index) -> (vector<4xi16>)
+
+func.decl @ggml_hrx_half_at(%weight: buffer, %w_span: index, %index: index) -> (i16)
+
+template.decl @ggml.weight.block(%wtype: index) -> (index, index)
+
+template.def<@ggml.weight.block> device @ggml_q6_k_block_shape(%wtype: index) -> (index, index) where [eq(%wtype, 6)] {
+  %values = index.constant 256 : index
+  %units = index.constant 105 : index
+  template.return %values, %units : index, index
+}
+
+// Code bytes of 4 values: low nibbles of the ql word, shifted by ql_shift, and 2 bits of the qh word, shifted by qh_shift.
+func.def inline @ggml_q6_k_codes(%ql: i32, %qh: i32, %ql_shift: i32, %qh_shift: i32) -> (i32) {
+  %nibbles = scalar.constant 252645135 : i32
+  %pairs = scalar.constant 50529027 : i32
+  %four = scalar.constant 4 : i32
+  %ql_shifted = scalar.shrui %ql, %ql_shift : i32
+  %low = scalar.andi %ql_shifted, %nibbles : i32
+  %qh_shifted = scalar.shrui %qh, %qh_shift : i32
+  %qh_bits = scalar.andi %qh_shifted, %pairs : i32
+  %high = scalar.shli %qh_bits, %four : i32
+  %codes = scalar.ori %low, %high : i32
+  func.return %codes : i32
+}
+
+// f32 of the int8 scale at index idx (0 to 7) of the 8 scale bytes of one half.
+func.def inline @ggml_q6_k_scale(%w0: i32, %w1: i32, %idx: index) -> (f32) {
+  %c4 = index.constant 4 : index
+  %c8 = index.constant 8 : index
+  %is_high = index.cmp uge, %idx, %c4 : index
+  %byte = index.rem %idx, %c4 : index
+  %shift_bits = index.mul %byte, %c8 : index
+  %shift = index.cast %shift_bits : index to i32
+  %word = scf.select %is_high, %w1, %w0 : i32
+  %shifted = scalar.shrui %word, %shift : i32
+  %byte_i8 = scalar.trunci %shifted : i32 to i8
+  %value = scalar.sitofp %byte_i8 : i8 to f32
+  func.return %value : f32
+}
+
+template.decl @ggml.weight.values4(%wtype: index, %weight: buffer, %w_span: index, %block_base: index, %j: index) -> (vector<4xf32>)
+
+// j is a multiple of 4 and below 256.
+template.def<@ggml.weight.values4> device @ggml_q6_k_values4(%wtype: index, %weight: buffer, %w_span: index, %block_base: index, %j: index) -> (vector<4xf32>) where [eq(%wtype, 6)] {
+  %c2 = index.constant 2 : index
+  %c4 = index.constant 4 : index
+  %c8 = index.constant 8 : index
+  %c16 = index.constant 16 : index
+  %c32 = index.constant 32 : index
+  %c64 = index.constant 64 : index
+  %c96 = index.constant 96 : index
+  %c104 = index.constant 104 : index
+  %c128 = index.constant 128 : index
+  %minus_32 = scalar.constant -32.0 : f32
+  %j_in = index.assume %j [range(%j, 0, 252)] : index
+  %half = index.div %j_in, %c128 : index
+  %in_half = index.rem %j_in, %c128 : index
+  %quarter = index.div %in_half, %c32 : index
+  %lane = index.rem %in_half, %c32 : index
+  %q_low = index.rem %quarter, %c2 : index
+  %q_high = index.div %quarter, %c2 : index
+  %ql_h = index.mul %half, %c32 : index
+  %ql_q = index.mul %q_low, %c16 : index
+  %ql_l = index.div %lane, %c2 : index
+  %ql_0 = index.add %ql_h, %ql_q : index
+  %ql_1 = index.add %ql_0, %ql_l : index
+  %ql_index = index.add %block_base, %ql_1 : index
+  %qh_h = index.mul %half, %c16 : index
+  %qh_0 = index.add %qh_h, %ql_l : index
+  %qh_1 = index.add %qh_0, %c64 : index
+  %qh_index = index.add %block_base, %qh_1 : index
+  %sc_h = index.mul %half, %c4 : index
+  %sc_0 = index.add %sc_h, %quarter : index
+  %sc_1 = index.add %sc_0, %c96 : index
+  %sc_index = index.add %block_base, %sc_1 : index
+  %d_index = index.add %block_base, %c104 : index
+  %ql_vector = template.apply<@ggml.mem.half_word>(%weight, %w_span, %ql_index) : (buffer, index, index) -> (vector<1xi32>)
+  %qh_vector = template.apply<@ggml.mem.half_word>(%weight, %w_span, %qh_index) : (buffer, index, index) -> (vector<1xi32>)
+  %ql = vector.extract %ql_vector[0] : vector<1xi32> -> i32
+  %qh = vector.extract %qh_vector[0] : vector<1xi32> -> i32
+  %ql_shift_index = index.mul %q_high, %c4 : index
+  %qh_shift_index = index.mul %quarter, %c2 : index
+  %ql_shift = index.cast %ql_shift_index : index to i32
+  %qh_shift = index.cast %qh_shift_index : index to i32
+  %codes = func.call @ggml_q6_k_codes(%ql, %qh, %ql_shift, %qh_shift) : (i32, i32, i32, i32) -> (i32)
+  %sc_bits = template.apply<@ggml.mem.half>(%weight, %w_span, %sc_index) : (buffer, index, index) -> (i16)
+  %sc_word = scalar.extui %sc_bits : i16 to i32
+  %sc_pair = index.div %lane, %c16 : index
+  %sc_shift_bits = index.mul %sc_pair, %c8 : index
+  %sc_shift = index.cast %sc_shift_bits : index to i32
+  %sc_shifted = scalar.shrui %sc_word, %sc_shift : i32
+  %sc_i8 = scalar.trunci %sc_shifted : i32 to i8
+  %sc = scalar.sitofp %sc_i8 : i8 to f32
+  %d_bits = template.apply<@ggml.mem.half>(%weight, %w_span, %d_index) : (buffer, index, index) -> (i16)
+  %d = template.apply<@ggml.f16.bits_f32>(%d_bits) : (i16) -> (f32)
+  %scale = scalar.mulf %d, %sc : f32
+  %bias = scalar.mulf %scale, %minus_32 : f32
+  %result = template.apply<@ggml.u8.affine4>(%codes, %scale, %bias) : (i32, f32, f32) -> (vector<4xf32>)
+  template.return %result : vector<4xf32>
+}
+
+template.decl @ggml.weight.superblock(%wtype: index) -> (offset, offset, index)
+
+template.def<@ggml.weight.superblock> device @ggml_q6_k_superblock(%wtype: index) -> (offset, offset, index) where [eq(%wtype, 6)] {
+  %unit = index.constant 2 : offset
+  %sb = index.constant 210 : offset
+  %units = index.constant 105 : index
+  template.return %unit, %sb, %units : offset, offset, index
+}
+
+// Part p of a superblock: half p / 8 and the 4 lanes 4 (p % 8) of its 4 quarters. The offsets are those of the 4 results.
+func.def inline @ggml_q6_k_offsets16(%part: index) -> (index, index, index, index) {
+  %c4 = index.constant 4 : index
+  %c8 = index.constant 8 : index
+  %c32 = index.constant 32 : index
+  %c128 = index.constant 128 : index
+  %part_in = index.assume %part [range(%part, 0, 15)] : index
+  %half = index.div %part_in, %c8 : index
+  %chunk = index.rem %part_in, %c8 : index
+  %h_base = index.mul %half, %c128 : index
+  %l_base = index.mul %chunk, %c4 : index
+  %o0 = index.add %h_base, %l_base : index
+  %o1 = index.add %o0, %c32 : index
+  %o2 = index.add %o1, %c32 : index
+  %o3 = index.add %o2, %c32 : index
+  func.return %o0, %o1, %o2, %o3 : index, index, index, index
+}
+
+template.decl @ggml.weight.offsets16(%wtype: index, %part: index) -> (index, index, index, index)
+
+template.def<@ggml.weight.offsets16> device @ggml_q6_k_offsets16_def(%wtype: index, %part: index) -> (index, index, index, index) where [eq(%wtype, 6)] {
+  %o0, %o1, %o2, %o3 = func.call @ggml_q6_k_offsets16(%part) : (index) -> (index, index, index, index)
+  template.return %o0, %o1, %o2, %o3 : index, index, index, index
+}
+
+template.decl @ggml.weight.part16(%wtype: index, %weight: buffer, %sb_byte: offset, %part: index) -> (vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>, index, index, index, index)
+
+template.def<@ggml.weight.part16> device @ggml_q6_k_part16(%wtype: index, %weight: buffer, %sb_byte: offset, %part: index) -> (vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>, index, index, index, index) where [eq(%wtype, 6)] {
+  %c0 = index.constant 0 : index
+  %c4 = index.constant 4 : index
+  %c8 = index.constant 8 : index
+  %c32 = index.constant 32 : index
+  %c64 = index.constant 64 : index
+  %c0_i32 = scalar.constant 0 : i32
+  %s2 = scalar.constant 2 : i32
+  %s4 = scalar.constant 4 : i32
+  %s6 = scalar.constant 6 : i32
+  %s16 = scalar.constant 16 : i32
+  %b128 = index.constant 128 : offset
+  %b192 = index.constant 192 : offset
+  %b208 = index.constant 208 : offset
+  %minus_32 = scalar.constant -32.0 : f32
+  %part_in = index.assume %part [range(%part, 0, 15)] : index
+  %half = index.div %part_in, %c8 : index
+  %chunk = index.rem %part_in, %c8 : index
+  %l = index.mul %chunk, %c4 : index
+  %ql_h = index.mul %half, %c64 : index
+  %ql_0 = index.add %ql_h, %l : index
+  %ql_1 = index.add %ql_0, %c32 : index
+  %qh_h = index.mul %half, %c32 : index
+  %qh_0 = index.add %qh_h, %l : index
+  %sc_h = index.mul %half, %c8 : index
+  %ql0_add = index.cast %ql_0 : index to offset
+  %ql1_add = index.cast %ql_1 : index to offset
+  %qh_add = index.cast %qh_0 : index to offset
+  %sc_add = index.cast %sc_h : index to offset
+  %ql0_byte = index.add %sb_byte, %ql0_add : offset
+  %ql1_byte = index.add %sb_byte, %ql1_add : offset
+  %qh_off = index.add %b128, %qh_add : offset
+  %qh_byte = index.add %sb_byte, %qh_off : offset
+  %sc_off = index.add %b192, %sc_add : offset
+  %sc_byte = index.add %sb_byte, %sc_off : offset
+  %d_byte = index.add %sb_byte, %b208 : offset
+  %ql0_view = buffer.view %weight[%ql0_byte] : buffer -> view<1xi32>
+  %ql1_view = buffer.view %weight[%ql1_byte] : buffer -> view<1xi32>
+  %qh_view = buffer.view %weight[%qh_byte] : buffer -> view<1xi32>
+  %sc_view = buffer.view %weight[%sc_byte] : buffer -> view<2xi32>
+  %d_view = buffer.view %weight[%d_byte] : buffer -> view<1xf16>
+  %ql0 = view.load %ql0_view[%c0] : view<1xi32> -> i32
+  %ql1 = view.load %ql1_view[%c0] : view<1xi32> -> i32
+  %qh = view.load %qh_view[%c0] : view<1xi32> -> i32
+  %sc_words = vector.load %sc_view[%c0] : view<2xi32> -> vector<2xi32>
+  %d_half = view.load %d_view[%c0] : view<1xf16> -> f16
+  %d = scalar.extf %d_half : f16 to f32
+  %sc0_word = vector.extract %sc_words[0] : vector<2xi32> -> i32
+  %sc1_word = vector.extract %sc_words[1] : vector<2xi32> -> i32
+  // The 4 scales of the quarters are the bytes 2 q + l / 16 of the 8.
+  %pair = index.div %chunk, %c4 : index
+  %pair_bits = index.mul %pair, %c8 : index
+  %pair_shift = index.cast %pair_bits : index to i32
+  %sc0_shifted = scalar.shrui %sc0_word, %pair_shift : i32
+  %sc1_shifted = scalar.shrui %sc1_word, %pair_shift : i32
+  %sc_0_i8 = scalar.trunci %sc0_shifted : i32 to i8
+  %sc0_hi = scalar.shrui %sc0_shifted, %s16 : i32
+  %sc_1_i8 = scalar.trunci %sc0_hi : i32 to i8
+  %sc_2_i8 = scalar.trunci %sc1_shifted : i32 to i8
+  %sc1_hi = scalar.shrui %sc1_shifted, %s16 : i32
+  %sc_3_i8 = scalar.trunci %sc1_hi : i32 to i8
+  %sc0f = scalar.sitofp %sc_0_i8 : i8 to f32
+  %sc1f = scalar.sitofp %sc_1_i8 : i8 to f32
+  %sc2f = scalar.sitofp %sc_2_i8 : i8 to f32
+  %sc3f = scalar.sitofp %sc_3_i8 : i8 to f32
+  %scale0 = scalar.mulf %d, %sc0f : f32
+  %scale1 = scalar.mulf %d, %sc1f : f32
+  %scale2 = scalar.mulf %d, %sc2f : f32
+  %scale3 = scalar.mulf %d, %sc3f : f32
+  %bias0 = scalar.mulf %scale0, %minus_32 : f32
+  %bias1 = scalar.mulf %scale1, %minus_32 : f32
+  %bias2 = scalar.mulf %scale2, %minus_32 : f32
+  %bias3 = scalar.mulf %scale3, %minus_32 : f32
+  %code0 = func.call @ggml_q6_k_codes(%ql0, %qh, %c0_i32, %c0_i32) : (i32, i32, i32, i32) -> (i32)
+  %code1 = func.call @ggml_q6_k_codes(%ql1, %qh, %c0_i32, %s2) : (i32, i32, i32, i32) -> (i32)
+  %code2 = func.call @ggml_q6_k_codes(%ql0, %qh, %s4, %s4) : (i32, i32, i32, i32) -> (i32)
+  %code3 = func.call @ggml_q6_k_codes(%ql1, %qh, %s4, %s6) : (i32, i32, i32, i32) -> (i32)
+  %w0 = template.apply<@ggml.u8.affine4>(%code0, %scale0, %bias0) : (i32, f32, f32) -> (vector<4xf32>)
+  %w1 = template.apply<@ggml.u8.affine4>(%code1, %scale1, %bias1) : (i32, f32, f32) -> (vector<4xf32>)
+  %w2 = template.apply<@ggml.u8.affine4>(%code2, %scale2, %bias2) : (i32, f32, f32) -> (vector<4xf32>)
+  %w3 = template.apply<@ggml.u8.affine4>(%code3, %scale3, %bias3) : (i32, f32, f32) -> (vector<4xf32>)
+  %o0, %o1, %o2, %o3 = func.call @ggml_q6_k_offsets16(%part_in) : (index) -> (index, index, index, index)
+  template.return %w0, %w1, %w2, %w3, %o0, %o1, %o2, %o3 : vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>, index, index, index, index
+}
+
+// The 8 values of lane group part, for the quarters 2 c and 2 c + 1 of half h, as f16 for the matrix ops. part is below 4.
+func.def inline @ggml_q6_k_wmma8(%weight: buffer, %block_base: index, %valid: i1, %half: index, %chunk: index, %part: index) -> (vector<8xf16>, vector<8xf16>) {
+  %c0 = index.constant 0 : index
+  %c2 = index.constant 2 : index
+  %c4 = index.constant 4 : index
+  %c8 = index.constant 8 : index
+  %c32 = index.constant 32 : index
+  %c64 = index.constant 64 : index
+  %b2 = index.constant 2 : offset
+  %b128 = index.constant 128 : offset
+  %b192 = index.constant 192 : offset
+  %b208 = index.constant 208 : offset
+  %nibbles = vector.splati 252645135 : vector<2xi32>
+  %pairs = vector.splati 50529027 : vector<2xi32>
+  %four = vector.splati 4 : vector<2xi32>
+  %zero8 = vector.splatf 0.0 : vector<8xf16>
+  %minus_32 = scalar.constant -32.0 : f32
+  %two = scalar.constant 2 : i32
+  // An invalid row reads block 0 and the values are dropped. Thus the loads need no branch.
+  %base = scf.select %valid, %block_base, %c0 : index
+  %byte = index.scale %base, %b2 : index, offset -> offset
+  %l = index.mul %part, %c8 : index
+  %ql_h = index.mul %half, %c64 : index
+  %ql_0 = index.add %ql_h, %l : index
+  %ql_1 = index.add %ql_0, %c32 : index
+  %qh_h = index.mul %half, %c32 : index
+  %qh_0 = index.add %qh_h, %l : index
+  %sc_h = index.mul %half, %c8 : index
+  %ql0_add = index.cast %ql_0 : index to offset
+  %ql1_add = index.cast %ql_1 : index to offset
+  %qh_add = index.cast %qh_0 : index to offset
+  %sc_add = index.cast %sc_h : index to offset
+  %ql0_byte = index.add %byte, %ql0_add : offset
+  %ql1_byte = index.add %byte, %ql1_add : offset
+  %qh_off = index.add %b128, %qh_add : offset
+  %qh_byte = index.add %byte, %qh_off : offset
+  %sc_off = index.add %b192, %sc_add : offset
+  %sc_byte = index.add %byte, %sc_off : offset
+  %d_byte = index.add %byte, %b208 : offset
+  %ql0_view = buffer.view %weight[%ql0_byte] : buffer -> view<2xi32>
+  %ql1_view = buffer.view %weight[%ql1_byte] : buffer -> view<2xi32>
+  %qh_view = buffer.view %weight[%qh_byte] : buffer -> view<2xi32>
+  %sc_view = buffer.view %weight[%sc_byte] : buffer -> view<2xi32>
+  %d_view = buffer.view %weight[%d_byte] : buffer -> view<1xf16>
+  %ql_a = vector.load %ql0_view[%c0] : view<2xi32> -> vector<2xi32>
+  %ql_b = vector.load %ql1_view[%c0] : view<2xi32> -> vector<2xi32>
+  %qh = vector.load %qh_view[%c0] : view<2xi32> -> vector<2xi32>
+  %sc_words = vector.load %sc_view[%c0] : view<2xi32> -> vector<2xi32>
+  %d_half = view.load %d_view[%c0] : view<1xf16> -> f16
+  %d = scalar.extf %d_half : f16 to f32
+  %sc0_word = vector.extract %sc_words[0] : vector<2xi32> -> i32
+  %sc1_word = vector.extract %sc_words[1] : vector<2xi32> -> i32
+  // The quarters 2 c and 2 c + 1 use the scales 4 c + part / 2 and 4 c + 2 + part / 2.
+  %c_base = index.mul %chunk, %c4 : index
+  %p_half = index.div %part, %c2 : index
+  %idx_low = index.add %c_base, %p_half : index
+  %idx_high = index.add %idx_low, %c2 : index
+  %sc_low = func.call @ggml_q6_k_scale(%sc0_word, %sc1_word, %idx_low) : (i32, i32, index) -> (f32)
+  %sc_high = func.call @ggml_q6_k_scale(%sc0_word, %sc1_word, %idx_high) : (i32, i32, index) -> (f32)
+  %scale_low = scalar.mulf %d, %sc_low : f32
+  %scale_high = scalar.mulf %d, %sc_high : f32
+  %bias_low = scalar.mulf %scale_low, %minus_32 : f32
+  %bias_high = scalar.mulf %scale_high, %minus_32 : f32
+  %shift_index = index.mul %chunk, %c4 : index
+  %ql_shift_i32 = index.cast %shift_index : index to i32
+  %qh_shift_high = scalar.ori %ql_shift_i32, %two : i32
+  %ql_shift = vector.splat %ql_shift_i32 : vector<2xi32>
+  %qh_shift_l = vector.splat %ql_shift_i32 : vector<2xi32>
+  %qh_shift_h = vector.splat %qh_shift_high : vector<2xi32>
+  %ql_a_shifted = vector.shrui %ql_a, %ql_shift : vector<2xi32>
+  %ql_b_shifted = vector.shrui %ql_b, %ql_shift : vector<2xi32>
+  %low_part = vector.andi %ql_a_shifted, %nibbles : vector<2xi32>
+  %high_part = vector.andi %ql_b_shifted, %nibbles : vector<2xi32>
+  %qh_l_shifted = vector.shrui %qh, %qh_shift_l : vector<2xi32>
+  %qh_h_shifted = vector.shrui %qh, %qh_shift_h : vector<2xi32>
+  %qh_l_bits = vector.andi %qh_l_shifted, %pairs : vector<2xi32>
+  %qh_h_bits = vector.andi %qh_h_shifted, %pairs : vector<2xi32>
+  %qh_l_up = vector.shli %qh_l_bits, %four : vector<2xi32>
+  %qh_h_up = vector.shli %qh_h_bits, %four : vector<2xi32>
+  %low_codes = vector.ori %low_part, %qh_l_up : vector<2xi32>
+  %high_codes = vector.ori %high_part, %qh_h_up : vector<2xi32>
+  %low_bytes = vector.bitcast %low_codes : vector<2xi32> to vector<8xi8>
+  %high_bytes = vector.bitcast %high_codes : vector<2xi32> to vector<8xi8>
+  %low_f32 = vector.uitofp %low_bytes : vector<8xi8> to vector<8xf32>
+  %high_f32 = vector.uitofp %high_bytes : vector<8xi8> to vector<8xf32>
+  %sl = vector.splat %scale_low : vector<8xf32>
+  %bl = vector.splat %bias_low : vector<8xf32>
+  %sh = vector.splat %scale_high : vector<8xf32>
+  %bh = vector.splat %bias_high : vector<8xf32>
+  %low_values = vector.fmaf %low_f32, %sl, %bl : vector<8xf32>
+  %high_values = vector.fmaf %high_f32, %sh, %bh : vector<8xf32>
+  %low_f16 = vector.fptrunc %low_values : vector<8xf32> to vector<8xf16>
+  %high_f16 = vector.fptrunc %high_values : vector<8xf32> to vector<8xf16>
+  %low_out = scf.select %valid, %low_f16, %zero8 : vector<8xf16>
+  %high_out = scf.select %valid, %high_f16, %zero8 : vector<8xf16>
+  func.return %low_out, %high_out : vector<8xf16>, vector<8xf16>
+}
+
+template.decl @ggml.weight.wmma16(%wtype: index, %weight: buffer, %w_span: index, %row_base: index, %row_valid: i1, %k: index, %k_size: index, %part: index) -> (vector<8xf16>, vector<8xf16>)
+
+// k is a multiple of 64 and below K. The low half is the first 32 values of the 64, the high half the next 32.
+template.def<@ggml.weight.wmma16> device @ggml_q6_k_wmma16(%wtype: index, %weight: buffer, %w_span: index, %row_base: index, %row_valid: i1, %k: index, %k_size: index, %part: index) -> (vector<8xf16>, vector<8xf16>) where [eq(%wtype, 6)] {
+  %c2 = index.constant 2 : index
+  %c64 = index.constant 64 : index
+  %c105 = index.constant 105 : index
+  %c128 = index.constant 128 : index
+  %c256 = index.constant 256 : index
+  %k_bounded = index.assume %k [range(%k, 0, 2147483646)] : index
+  %block = index.div %k_bounded, %c256 : index
+  %block_offset = index.mul %block, %c105 : index
+  %block_base = index.add %row_base, %block_offset : index
+  %half_index = index.div %k_bounded, %c128 : index
+  %half = index.rem %half_index, %c2 : index
+  %chunk_index = index.div %k_bounded, %c64 : index
+  %chunk = index.rem %chunk_index, %c2 : index
+  %k_in = index.cmp ult, %k_bounded, %k_size : index
+  %valid = scalar.andi %row_valid, %k_in : i1
+  %low, %high = func.call @ggml_q6_k_wmma8(%weight, %block_base, %valid, %half, %chunk, %part) : (buffer, index, i1, index, index, index) -> (vector<8xf16>, vector<8xf16>)
+  template.return %low, %high : vector<8xf16>, vector<8xf16>
+}
+
+// Staging of one K step (64 values, chunk step of the superblock: half step / 2, quarters 2 (step % 2) and 2 (step % 2) + 1)
+// for the large matrix-op kernel. block_base is the index of the superblock in halves. A row has two lanes, part 0 and 1,
+// which take 16 lanes l of the quarters each. Returns ql of the first quarter, ql of the second quarter, qh, and the two
+// scale words, d and 0. A block is in the span.
+template.decl @ggml.weight.kq_load(%wtype: index, %weight: buffer, %w_span: index, %block_base: index, %step: index, %part: index) -> (vector<4xi32>, vector<4xi32>, vector<4xi32>, vector<4xi32>)
+
+template.def<@ggml.weight.kq_load> device @ggml_q6_k_kq_load(%wtype: index, %weight: buffer, %w_span: index, %block_base: index, %step: index, %part: index) -> (vector<4xi32>, vector<4xi32>, vector<4xi32>, vector<4xi32>) where [eq(%wtype, 6)] {
+  %c2 = index.constant 2 : index
+  %c4 = index.constant 4 : index
+  %c8 = index.constant 8 : index
+  %c16 = index.constant 16 : index
+  %c32 = index.constant 32 : index
+  %c64 = index.constant 64 : index
+  %c96 = index.constant 96 : index
+  %c104 = index.constant 104 : index
+  %zero_i32 = scalar.constant 0 : i32
+  %step_in = index.assume %step [range(%step, 0, 3)] : index
+  %part_in = index.assume %part [range(%part, 0, 1)] : index
+  %half = index.div %step_in, %c2 : index
+  %l = index.mul %part_in, %c8 : index
+  %ql_h = index.mul %half, %c32 : index
+  %ql_0 = index.add %ql_h, %l : index
+  %ql_1 = index.add %ql_0, %c16 : index
+  %qh_h = index.mul %half, %c16 : index
+  %qh_0 = index.add %qh_h, %l : index
+  %qh_1 = index.add %qh_0, %c64 : index
+  %sc_h = index.mul %half, %c4 : index
+  %sc_0 = index.add %sc_h, %c96 : index
+  %ql0_index = index.add %block_base, %ql_0 : index
+  %ql1_index = index.add %block_base, %ql_1 : index
+  %qh_index = index.add %block_base, %qh_1 : index
+  %sc_index = index.add %block_base, %sc_0 : index
+  %d_index = index.add %block_base, %c104 : index
+  %ql_a_h = func.call @ggml_hrx_halves8_at(%weight, %w_span, %ql0_index) : (buffer, index, index) -> (vector<8xi16>)
+  %ql_b_h = func.call @ggml_hrx_halves8_at(%weight, %w_span, %ql1_index) : (buffer, index, index) -> (vector<8xi16>)
+  %qh_h8 = func.call @ggml_hrx_halves8_at(%weight, %w_span, %qh_index) : (buffer, index, index) -> (vector<8xi16>)
+  %sc_h4 = func.call @ggml_hrx_halves4_at(%weight, %w_span, %sc_index) : (buffer, index, index) -> (vector<4xi16>)
+  %d_bits = func.call @ggml_hrx_half_at(%weight, %w_span, %d_index) : (buffer, index, index) -> (i16)
+  %ql_a = vector.bitcast %ql_a_h : vector<8xi16> to vector<4xi32>
+  %ql_b = vector.bitcast %ql_b_h : vector<8xi16> to vector<4xi32>
+  %qh = vector.bitcast %qh_h8 : vector<8xi16> to vector<4xi32>
+  %sc_words = vector.bitcast %sc_h4 : vector<4xi16> to vector<2xi32>
+  %sc0 = vector.extract %sc_words[0] : vector<2xi32> -> i32
+  %sc1 = vector.extract %sc_words[1] : vector<2xi32> -> i32
+  %d_word = scalar.extui %d_bits : i16 to i32
+  %extra = vector.from_elements %sc0, %sc1, %d_word, %zero_i32 : vector<4xi32>
+  template.return %ql_a, %ql_b, %qh, %extra : vector<4xi32>, vector<4xi32>, vector<4xi32>, vector<4xi32>
+}
+
+// The 32 values of the loads as 4 vectors of 8 f16: the lanes 16 part .. 16 part + 15 of the low quarter, then of the high quarter.
+// The scales d * scale are rounded to f16 and the values are computed in f16.
+template.decl @ggml.weight.kq_decode(%wtype: index, %step: index, %part: index, %r0: vector<4xi32>, %r1: vector<4xi32>, %r2: vector<4xi32>, %r3: vector<4xi32>) -> (vector<8xf16>, vector<8xf16>, vector<8xf16>, vector<8xf16>)
+
+// The scale and bias of the low and high quarter of the 16 lanes: d * scale and -32 d * scale.
+func.def inline @ggml_q6_k_kq_scales(%step: index, %part: index, %r3: vector<4xi32>) -> (f32, f32, f32, f32) {
+  %c2 = index.constant 2 : index
+  %c4 = index.constant 4 : index
+  %minus_32 = scalar.constant -32.0 : f32
+  %c = index.rem %step, %c2 : index
+  %c_base = index.mul %c, %c4 : index
+  %idx_low = index.add %c_base, %part : index
+  %idx_high = index.add %idx_low, %c2 : index
+  %sc0 = vector.extract %r3[0] : vector<4xi32> -> i32
+  %sc1 = vector.extract %r3[1] : vector<4xi32> -> i32
+  %d_word = vector.extract %r3[2] : vector<4xi32> -> i32
+  %d_bits = scalar.trunci %d_word : i32 to i16
+  %d = template.apply<@ggml.f16.bits_f32>(%d_bits) : (i16) -> (f32)
+  %sc_low = func.call @ggml_q6_k_scale(%sc0, %sc1, %idx_low) : (i32, i32, index) -> (f32)
+  %sc_high = func.call @ggml_q6_k_scale(%sc0, %sc1, %idx_high) : (i32, i32, index) -> (f32)
+  %scale_low = scalar.mulf %d, %sc_low : f32
+  %scale_high = scalar.mulf %d, %sc_high : f32
+  %bias_low = scalar.mulf %scale_low, %minus_32 : f32
+  %bias_high = scalar.mulf %scale_high, %minus_32 : f32
+  func.return %scale_low, %bias_low, %scale_high, %bias_high : f32, f32, f32, f32
+}
+
+// The code words of the low and high quarter: ql nibble of the first and second quarter, with the 2 bits of qh.
+func.def inline @ggml_q6_k_kq_codes(%step: index, %r0: vector<4xi32>, %r1: vector<4xi32>, %r2: vector<4xi32>) -> (vector<4xi32>, vector<4xi32>) {
+  %c2 = index.constant 2 : index
+  %c4 = index.constant 4 : index
+  %nibbles = vector.splati 252645135 : vector<4xi32>
+  %pairs = vector.splati 50529027 : vector<4xi32>
+  %four = vector.splati 4 : vector<4xi32>
+  %two = scalar.constant 2 : i32
+  %c = index.rem %step, %c2 : index
+  %shift_index = index.mul %c, %c4 : index
+  %shift_i32 = index.cast %shift_index : index to i32
+  %shift_high = scalar.ori %shift_i32, %two : i32
+  %ql_shift = vector.splat %shift_i32 : vector<4xi32>
+  %qh_shift_h = vector.splat %shift_high : vector<4xi32>
+  %ql_a_shifted = vector.shrui %r0, %ql_shift : vector<4xi32>
+  %ql_b_shifted = vector.shrui %r1, %ql_shift : vector<4xi32>
+  %low_part = vector.andi %ql_a_shifted, %nibbles : vector<4xi32>
+  %high_part = vector.andi %ql_b_shifted, %nibbles : vector<4xi32>
+  %qh_l_shifted = vector.shrui %r2, %ql_shift : vector<4xi32>
+  %qh_h_shifted = vector.shrui %r2, %qh_shift_h : vector<4xi32>
+  %qh_l_bits = vector.andi %qh_l_shifted, %pairs : vector<4xi32>
+  %qh_h_bits = vector.andi %qh_h_shifted, %pairs : vector<4xi32>
+  %qh_l_up = vector.shli %qh_l_bits, %four : vector<4xi32>
+  %qh_h_up = vector.shli %qh_h_bits, %four : vector<4xi32>
+  %low_codes = vector.ori %low_part, %qh_l_up : vector<4xi32>
+  %high_codes = vector.ori %high_part, %qh_h_up : vector<4xi32>
+  func.return %low_codes, %high_codes : vector<4xi32>, vector<4xi32>
+}
+
+// The f16 with the bytes code and 0x64 is 1024 + code. Thus the subtraction gives the code - 32 exactly.
+func.def inline @ggml_q6_k_codes16_f16(%words: vector<4xi32>) -> (vector<16xf16>) {
+  %bytes = vector.bitcast %words : vector<4xi32> to vector<16xi8>
+  %exponent = vector.splati 100 : vector<16xi8>
+  %pairs = vector.interleave<0> %bytes, %exponent : vector<16xi8>, vector<16xi8> -> vector<32xi8>
+  %shifted = vector.bitcast %pairs : vector<32xi8> to vector<16xf16>
+  %offset = vector.splatf 1056.0 : vector<16xf16>
+  %codes = vector.subf %shifted, %offset : vector<16xf16>
+  func.return %codes : vector<16xf16>
+}
+
+template.def<@ggml.weight.kq_decode> device @ggml_q6_k_kq_decode(%wtype: index, %step: index, %part: index, %r0: vector<4xi32>, %r1: vector<4xi32>, %r2: vector<4xi32>, %r3: vector<4xi32>) -> (vector<8xf16>, vector<8xf16>, vector<8xf16>, vector<8xf16>) where [eq(%wtype, 6)] {
+  %step_in = index.assume %step [range(%step, 0, 3)] : index
+  %part_in = index.assume %part [range(%part, 0, 1)] : index
+  %scale_low, %bias_low, %scale_high, %bias_high = func.call @ggml_q6_k_kq_scales(%step_in, %part_in, %r3) : (index, index, vector<4xi32>) -> (f32, f32, f32, f32)
+  %low_codes, %high_codes = func.call @ggml_q6_k_kq_codes(%step_in, %r0, %r1, %r2) : (index, vector<4xi32>, vector<4xi32>, vector<4xi32>) -> (vector<4xi32>, vector<4xi32>)
+  %low_f16c = func.call @ggml_q6_k_codes16_f16(%low_codes) : (vector<4xi32>) -> (vector<16xf16>)
+  %high_f16c = func.call @ggml_q6_k_codes16_f16(%high_codes) : (vector<4xi32>) -> (vector<16xf16>)
+  %sl32 = vector.splat %scale_low : vector<16xf32>
+  %sh32 = vector.splat %scale_high : vector<16xf32>
+  %sl = vector.fptrunc %sl32 : vector<16xf32> to vector<16xf16>
+  %sh = vector.fptrunc %sh32 : vector<16xf32> to vector<16xf16>
+  %low_f16 = vector.mulf %low_f16c, %sl : vector<16xf16>
+  %high_f16 = vector.mulf %high_f16c, %sh : vector<16xf16>
+  %v0 = vector.slice %low_f16[0] : vector<16xf16> -> vector<8xf16>
+  %v1 = vector.slice %low_f16[8] : vector<16xf16> -> vector<8xf16>
+  %v2 = vector.slice %high_f16[0] : vector<16xf16> -> vector<8xf16>
+  %v3 = vector.slice %high_f16[8] : vector<16xf16> -> vector<8xf16>
+  template.return %v0, %v1, %v2, %v3 : vector<8xf16>, vector<8xf16>, vector<8xf16>, vector<8xf16>
+}

@@ -125,6 +125,50 @@ func.def inline @ggml_f16_wmma8(%weight: buffer, %w_span: index, %row_base: inde
 
 template.decl @ggml.weight.wmma16(%wtype: index, %weight: buffer, %w_span: index, %row_base: index, %row_valid: i1, %k: index, %k_size: index, %part: index) -> (vector<8xf16>, vector<8xf16>)
 
+// BF16 weights rounded to f16: exact where the weight is a normal f16 value.
+func.def inline @ggml_bf16_wmma8(%weight: buffer, %w_span: index, %row_base: index, %row_valid: i1, %k: index, %k_size: index) -> (vector<8xf16>) {
+  %c7 = index.constant 7 : index
+  %c0_offset = index.constant 0 : offset
+  %zero8 = vector.splatf 0.0 : vector<8xf16>
+  %halves = buffer.view %weight[%c0_offset] : buffer -> view<[%w_span]xbf16>
+  %values = scf.if %row_valid -> (vector<8xf16>) {
+    %k_in = index.cmp ult, %k, %k_size : index
+    %k_values = scf.if %k_in -> (vector<8xf16>) {
+      %index0 = index.add %row_base, %k : index
+      %index = index.assume %index0 [range(%index0, 0, 2147483646)] : index
+      %last0 = index.add %index, %c7 : index
+      %last = index.assume %last0 [range(%last0, 0, 2147483646)] : index
+      %in_span = index.cmp ult, %last, %w_span : index
+      %loaded = scf.if %in_span -> (vector<8xf16>) {
+        %v = vector.load %halves[%index] : view<[%w_span]xbf16> -> vector<8xbf16>
+        %wide = vector.extf %v : vector<8xbf16> to vector<8xf32>
+        %h = vector.fptrunc %wide : vector<8xf32> to vector<8xf16>
+        scf.yield %h : vector<8xf16>
+      } else {
+        scf.yield %zero8 : vector<8xf16>
+      }
+      scf.yield %loaded : vector<8xf16>
+    } else {
+      scf.yield %zero8 : vector<8xf16>
+    }
+    scf.yield %k_values : vector<8xf16>
+  } else {
+    scf.yield %zero8 : vector<8xf16>
+  }
+  func.return %values : vector<8xf16>
+}
+
+template.def<@ggml.weight.wmma16> device @ggml_bf16_wmma16(%wtype: index, %weight: buffer, %w_span: index, %row_base: index, %row_valid: i1, %k: index, %k_size: index, %part: index) -> (vector<8xf16>, vector<8xf16>) where [eq(%wtype, 3)] {
+  %c8 = index.constant 8 : index
+  %c32 = index.constant 32 : index
+  %k_part = index.mul %part, %c8 : index
+  %k0 = index.add %k, %k_part : index
+  %k1 = index.add %k0, %c32 : index
+  %low = func.call @ggml_bf16_wmma8(%weight, %w_span, %row_base, %row_valid, %k0, %k_size) : (buffer, index, index, i1, index, index) -> (vector<8xf16>)
+  %high = func.call @ggml_bf16_wmma8(%weight, %w_span, %row_base, %row_valid, %k1, %k_size) : (buffer, index, index, i1, index, index) -> (vector<8xf16>)
+  template.return %low, %high : vector<8xf16>, vector<8xf16>
+}
+
 template.def<@ggml.weight.wmma16> device @ggml_f16_wmma16(%wtype: index, %weight: buffer, %w_span: index, %row_base: index, %row_valid: i1, %k: index, %k_size: index, %part: index) -> (vector<8xf16>, vector<8xf16>) where [eq(%wtype, 1)] {
   %c8 = index.constant 8 : index
   %c32 = index.constant 32 : index

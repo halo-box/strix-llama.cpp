@@ -48,6 +48,10 @@ static constexpr ggml_hrx_tune ggml_hrx_tune_rdna3_5 = [] {
     // Inkling 2 Mini prefill (NVFP4 / Q8_0, 128 experts, 8 used), device time of all MUL_MAT_ID for one ubatch: 512 tokens
     // 509 -> 269 ms, 2048 tokens 1663 -> 1000 ms, 4096 tokens 1563 -> 835 ms with the 128-route kernel. Not measured near 96.
     t.mul_mat_id_wmma128_load = 96;
+    // Qwen4-35B-A3B (Q4_K up/gate 2048 -> 512, Q6_K down 512 -> 2048, 256 experts, 8 used), gfx1151, test-backend-ops perf with 16 calls
+    // on different experts, us for the up/gate call: 24 tokens 8-bit GEMV 467, 128-route kernel 558; 32 tokens 615 and 668; 48 tokens 944
+    // and 783; 64 tokens 1242 and 940. Down: 32 tokens 1009 and 1123, 48 tokens 1768 and 1381. The crossover is at 36 tokens.
+    t.mul_mat_id_kq_wmma_load = 18;
     t.rms_norm_rows_max      = 2048;
     t.rms_norm_lanes_max     = 64;
     t.fa_target_workgroups   = 32;

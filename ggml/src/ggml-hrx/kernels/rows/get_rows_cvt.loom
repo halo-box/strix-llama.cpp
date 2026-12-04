@@ -1,5 +1,5 @@
 // get_rows to f32 dst. dst must be contiguous. A row id out of range leaves the dst values unchanged.
-// src_type is the ggml type: 0 f32, 1 f16, 8 q8_0, 30 bf16. Strides and spans are in elements, for q8_0 in 2-byte units.
+// src_type is the ggml type: 0 f32, 1 f16, 8 q8_0, 12 q4_k, 30 bf16. Strides and spans are in elements, for q8_0 and q4_k in 2-byte units.
 
 config.decl @ggml.get_rows.src_type : %value: index where [range(%value, 0, 30)]
 
@@ -78,18 +78,23 @@ func.def inline @ggml_hrx_get_rows_load1(%stype: index, %src: buffer, %span: ind
   func.return %v : f32
 }
 
-// For q8_0, base is the 2-byte unit of the block and i0 the column in the row.
+// For q8_0 and q4_k, base is the 2-byte unit of the row and i0 the column in the row.
 func.def inline @ggml_hrx_get_rows_load4(%stype: index, %src: buffer, %span: index, %base: index, %i0: index) -> (vector<4xf32>) {
   %c3 = index.constant 3 : index
   %c17 = index.constant 17 : index
   %c32 = index.constant 32 : index
+  %c72 = index.constant 72 : index
+  %c256 = index.constant 256 : index
   %t_f16 = index.constant 1 : index
   %t_q8_0 = index.constant 8 : index
+  %t_q4_k = index.constant 12 : index
   %wtype_q8_0 = index.constant 4 : index
+  %wtype_q4_k = index.constant 5 : index
   %zero = index.constant 0 : offset
   %zero4 = vector.splatf 0.0 : vector<4xf32>
   %is_f16 = index.cmp eq, %stype, %t_f16 : index
   %is_q8_0 = index.cmp eq, %stype, %t_q8_0 : index
+  %is_q4_k = index.cmp eq, %stype, %t_q4_k : index
   %v = scf.if %is_q8_0 -> (vector<4xf32>) {
     %col = index.assume %i0 [range(%i0, 0, 2147483644)] : index
     %block = index.div %col, %c32 : index
@@ -99,27 +104,38 @@ func.def inline @ggml_hrx_get_rows_load4(%stype: index, %src: buffer, %span: ind
     %q = template.apply<@ggml.weight.values4>(%wtype_q8_0, %src, %span, %block_base, %jb) : (index, buffer, index, index, index) -> (vector<4xf32>)
     scf.yield %q : vector<4xf32>
   } else {
-    %idx = index.add %base, %i0 : index
-    %off = index.assume %idx [range(%idx, 0, 2147483640)] : index
-    %last = index.add %off, %c3 : index
-    %ok = index.cmp ult, %last, %span : index
-    %h = scf.if %ok -> (vector<4xf32>) {
-      %x = scf.if %is_f16 -> (vector<4xf32>) {
-        %view = buffer.view %src[%zero] : buffer -> view<[%span]xf16>
-        %l = vector.load %view[%off] : view<[%span]xf16> -> vector<4xf16>
-        %w = vector.extf %l : vector<4xf16> to vector<4xf32>
-        scf.yield %w : vector<4xf32>
-      } else {
-        %view = buffer.view %src[%zero] : buffer -> view<[%span]xbf16>
-        %l = vector.load %view[%off] : view<[%span]xbf16> -> vector<4xbf16>
-        %w = vector.extf %l : vector<4xbf16> to vector<4xf32>
-        scf.yield %w : vector<4xf32>
-      }
-      scf.yield %x : vector<4xf32>
+    %k = scf.if %is_q4_k -> (vector<4xf32>) {
+      %col = index.assume %i0 [range(%i0, 0, 2147483644)] : index
+      %block = index.div %col, %c256 : index
+      %jb = index.rem %col, %c256 : index
+      %block_units = index.mul %block, %c72 : index
+      %block_base = index.add %base, %block_units : index
+      %q = template.apply<@ggml.weight.values4>(%wtype_q4_k, %src, %span, %block_base, %jb) : (index, buffer, index, index, index) -> (vector<4xf32>)
+      scf.yield %q : vector<4xf32>
     } else {
-      scf.yield %zero4 : vector<4xf32>
+      %idx = index.add %base, %i0 : index
+      %off = index.assume %idx [range(%idx, 0, 2147483640)] : index
+      %last = index.add %off, %c3 : index
+      %ok = index.cmp ult, %last, %span : index
+      %h = scf.if %ok -> (vector<4xf32>) {
+        %x = scf.if %is_f16 -> (vector<4xf32>) {
+          %view = buffer.view %src[%zero] : buffer -> view<[%span]xf16>
+          %l = vector.load %view[%off] : view<[%span]xf16> -> vector<4xf16>
+          %w = vector.extf %l : vector<4xf16> to vector<4xf32>
+          scf.yield %w : vector<4xf32>
+        } else {
+          %view = buffer.view %src[%zero] : buffer -> view<[%span]xbf16>
+          %l = vector.load %view[%off] : view<[%span]xbf16> -> vector<4xbf16>
+          %w = vector.extf %l : vector<4xbf16> to vector<4xf32>
+          scf.yield %w : vector<4xf32>
+        }
+        scf.yield %x : vector<4xf32>
+      } else {
+        scf.yield %zero4 : vector<4xf32>
+      }
+      scf.yield %h : vector<4xf32>
     }
-    scf.yield %h : vector<4xf32>
+    scf.yield %k : vector<4xf32>
   }
   func.return %v : vector<4xf32>
 }

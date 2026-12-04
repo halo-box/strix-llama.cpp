@@ -11,13 +11,17 @@ struct ggml_hrx_fusion {
 // Tried in order. Put a fusion that covers a longer chain before one that covers a part of it.
 static const ggml_hrx_fusion ggml_hrx_fusions[] = {
     { "rms_norm_mix",      ggml_hrx_fuse_rms_norm_mix },
+    { "dsv4_hc_post_norm", ggml_hrx_fuse_dsv4_hc_post_norm },
+    { "dsv4_hc_post_gate", ggml_hrx_fuse_dsv4_hc_post_gate },
     { "ssm_conv_tail",     ggml_hrx_fuse_ssm_conv_tail },
     { "ssm_conv_concat",   ggml_hrx_fuse_ssm_conv_concat },
+    { "gdn_cache",         ggml_hrx_fuse_gated_delta_net_cache },
     { "fa_bias_mm",        ggml_hrx_fuse_flash_attn_bias_mm },
     { "fa_bias_sub",       ggml_hrx_fuse_flash_attn_bias_sub },
     { "gated_update",      ggml_hrx_fuse_gated_update },
     { "mul_mat_vec_group", ggml_hrx_fuse_mul_mat_vec_group },
     { "moe_glu",           ggml_hrx_fuse_moe_glu },
+    { "moe_router",        ggml_hrx_fuse_moe_router },
 };
 
 static constexpr int     GGML_HRX_N_FUSIONS     = (int) (sizeof(ggml_hrx_fusions) / sizeof(ggml_hrx_fusions[0]));

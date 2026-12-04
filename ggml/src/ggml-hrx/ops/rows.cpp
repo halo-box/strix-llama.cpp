@@ -12,9 +12,9 @@ static int64_t ggml_hrx_rows_span(const ggml_tensor * t) {
     return (int64_t) (ggml_nbytes(t) / ggml_type_size(t->type));
 }
 
-// Strides and span of a get_rows src in the units of rows/get_rows_cvt.loom: elements, or 2-byte units for q8_0.
+// Strides and span of a get_rows src in the units of rows/get_rows_cvt.loom: elements, or 2-byte units for q8_0 and q4_k.
 static bool ggml_hrx_get_rows_src_strides(const ggml_tensor * src, int64_t s[GGML_MAX_DIMS], int64_t * span) {
-    if (src->type != GGML_TYPE_Q8_0) {
+    if (src->type != GGML_TYPE_Q8_0 && src->type != GGML_TYPE_Q4_K) {
         *span = ggml_hrx_rows_span(src);
         return ggml_hrx_elem_strides(src, s);
     }
@@ -37,7 +37,8 @@ bool ggml_hrx_supports_get_rows(const ggml_hrx_device_context * dev, const ggml_
     const ggml_tensor * ids = op->src[1];
     // i32 rows are copied as f32 bits.
     const bool i32 = src->type == GGML_TYPE_I32 && op->type == GGML_TYPE_I32;
-    if ((src->type != GGML_TYPE_F32 && src->type != GGML_TYPE_F16 && src->type != GGML_TYPE_BF16 && src->type != GGML_TYPE_Q8_0 && !i32) ||
+    if ((src->type != GGML_TYPE_F32 && src->type != GGML_TYPE_F16 && src->type != GGML_TYPE_BF16 && src->type != GGML_TYPE_Q8_0 &&
+         src->type != GGML_TYPE_Q4_K && !i32) ||
         ids->type != GGML_TYPE_I32 || (op->type != GGML_TYPE_F32 && !i32)) {
         return false;
     }
@@ -50,8 +51,9 @@ bool ggml_hrx_supports_get_rows(const ggml_hrx_device_context * dev, const ggml_
     if (!ggml_hrx_elem_strides(ids, is) || !ggml_hrx_rows_fits(ids) || !ggml_hrx_get_rows_src_strides(src, ss, &span)) {
         return false;
     }
-    // q8_0 has only the 4-wide kernel. It needs the blocks of a row next to each other.
-    if (src->type == GGML_TYPE_Q8_0 && (op->ne[0] % 4 != 0 || ss[0] != 17)) {
+    // q8_0 and q4_k have only the 4-wide kernel. It needs the blocks of a row next to each other.
+    const bool blocks = src->type == GGML_TYPE_Q8_0 || src->type == GGML_TYPE_Q4_K;
+    if (blocks && (op->ne[0] % 4 != 0 || ss[0] != (int64_t) (ggml_type_size(src->type) / 2))) {
         return false;
     }
     // All indices must be below 2^31 - 8.
@@ -74,7 +76,7 @@ bool ggml_hrx_op_get_rows(ggml_backend_hrx_context * ctx, const ggml_tensor * no
     ggml_hrx_elem_strides(ids, is);
 
     const ggml_type src_type = src->type == GGML_TYPE_I32 ? GGML_TYPE_F32 : src->type;
-    const bool      vec4     = node->ne[0] % 4 == 0 && (src_type == GGML_TYPE_Q8_0 || ss[0] == 1);
+    const bool      vec4     = node->ne[0] % 4 == 0 && (src_type == GGML_TYPE_Q8_0 || src_type == GGML_TYPE_Q4_K || ss[0] == 1);
     if (src_type != GGML_TYPE_F32 || !vec4) {
         ggml_hrx_kernel_desc desc;
         desc.file   = "rows/get_rows_cvt.loom";
@@ -82,7 +84,7 @@ bool ggml_hrx_op_get_rows(ggml_backend_hrx_context * ctx, const ggml_tensor * no
         desc.config.push_back(ggml_hrx_elementwise_wg_config(ctx->device));
         if (vec4) {
             desc.symbol = "ggml_get_rows_x4";
-            desc.libs   = { "motifs/common.loom", "motifs/float.loom", "motifs/q8_0.loom" };
+            desc.libs   = { "motifs/common.loom", "motifs/float.loom", "motifs/q8_0.loom", "motifs/q4_k.loom" };
             ggml_hrx_kernel * kernel = ggml_hrx_get_kernel(ctx->device, desc);
             return ggml_hrx_dispatch(ctx, kernel, { n },
                 {

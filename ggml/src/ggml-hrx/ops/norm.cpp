@@ -40,6 +40,7 @@ bool ggml_hrx_op_rms_norm(ggml_backend_hrx_context * ctx, const ggml_tensor * no
     memcpy(&eps_bits, node->op_params, sizeof(uint32_t));
 
     const ggml_hrx_tune * tune = ctx->device->tune;
+    const char *          l2   = node->op == GGML_OP_L2_NORM ? "1" : "0";
     const int64_t rows = ggml_nrows(node);
     const int64_t ne0  = src->ne[0];
     const std::vector<int64_t> scalars = {
@@ -55,7 +56,7 @@ bool ggml_hrx_op_rms_norm(ggml_backend_hrx_context * ctx, const ggml_tensor * no
         desc.file   = "norm/rms_norm_f32.loom";
         desc.symbol = "ggml_rms_norm_f32_wg";
         desc.libs   = { "motifs/reduce.loom" };
-        desc.config = { { "ggml.norm.wg_size", std::to_string(tune->norm_wg_size) } };
+        desc.config = { { "ggml.norm.wg_size", std::to_string(tune->norm_wg_size) }, { "ggml.rms_norm.l2", l2 } };
         ggml_hrx_kernel * kernel = ggml_hrx_get_kernel(ctx->device, desc);
         return ggml_hrx_dispatch(ctx, kernel, { rows }, scalars, { src, node });
     }
@@ -75,6 +76,7 @@ bool ggml_hrx_op_rms_norm(ggml_backend_hrx_context * ctx, const ggml_tensor * no
         { "ggml.norm.wg_size", std::to_string(tune->norm_wg_size) },
         { "ggml.rms_norm.lanes", std::to_string(lanes) },
         { "ggml.rms_norm.vecs", std::to_string(vecs) },
+        { "ggml.rms_norm.l2", l2 },
     };
     ggml_hrx_kernel * kernel = ggml_hrx_get_kernel(ctx->device, desc);
 

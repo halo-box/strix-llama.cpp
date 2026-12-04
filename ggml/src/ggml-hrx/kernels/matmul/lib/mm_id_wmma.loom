@@ -559,3 +559,33 @@ template.def<@ggml.mmid.wdecode> device @ggml_mmid_wdecode_q8_0(%wtype: index, %
   %v0, %v1, %v2, %v3 = template.apply<@ggml.q8_0.decode32_f16>(%d, %q0, %q1) : (i16, vector<8xi16>, vector<8xi16>) -> (vector<8xf16>, vector<8xf16>, vector<8xf16>, vector<8xf16>)
   template.return %v0, %v1, %v2, %v3 : vector<8xf16>, vector<8xf16>, vector<8xf16>, vector<8xf16>
 }
+
+// K-quants (Q4_K, Q6_K: motifs/q4_k_moe.loom, motifs/q6_k_moe.loom) load 64 K values as two parts of 16 + 16 values for each row
+// instead of 32 values (ggml.mmid.wload). The type that a template does not take gets the zero fallbacks, so that the branch of the
+// other kind is dead code.
+
+// Raw words of the 64 values at k (a multiple of 64) for the part p (0 or 1) of a row.
+template.decl @ggml.mmid.kload(%wtype: index, %weight: buffer, %w_span: index, %row_base: index, %k: index, %part: index) -> (vector<16xi32>)
+
+// The 32 values of the part p at the K positions 16 p to 16 p + 15 (two vectors) and 32 + 16 p to 32 + 16 p + 15 (two vectors).
+template.decl @ggml.mmid.kdecode(%wtype: index, %raw: vector<16xi32>, %k: index, %part: index) -> (vector<8xf16>, vector<8xf16>, vector<8xf16>, vector<8xf16>)
+
+template.def<@ggml.mmid.kload> device priority(-1) @ggml_mmid_kload_none(%wtype: index, %weight: buffer, %w_span: index, %row_base: index, %k: index, %part: index) -> (vector<16xi32>) {
+  %zero = vector.splati 0 : vector<16xi32>
+  template.return %zero : vector<16xi32>
+}
+
+template.def<@ggml.mmid.kdecode> device priority(-1) @ggml_mmid_kdecode_none(%wtype: index, %raw: vector<16xi32>, %k: index, %part: index) -> (vector<8xf16>, vector<8xf16>, vector<8xf16>, vector<8xf16>) {
+  %zero = vector.splatf 0.0 : vector<8xf16>
+  template.return %zero, %zero, %zero, %zero : vector<8xf16>, vector<8xf16>, vector<8xf16>, vector<8xf16>
+}
+
+template.def<@ggml.mmid.wload> device priority(-1) @ggml_mmid_wload_none(%wtype: index, %weight: buffer, %w_span: index, %row_base: index, %k: index) -> (vector<9xi32>) {
+  %zero = vector.splati 0 : vector<9xi32>
+  template.return %zero : vector<9xi32>
+}
+
+template.def<@ggml.mmid.wdecode> device priority(-1) @ggml_mmid_wdecode_none(%wtype: index, %raw: vector<9xi32>, %k: index) -> (vector<8xf16>, vector<8xf16>, vector<8xf16>, vector<8xf16>) {
+  %zero = vector.splatf 0.0 : vector<8xf16>
+  template.return %zero, %zero, %zero, %zero : vector<8xf16>, vector<8xf16>, vector<8xf16>, vector<8xf16>
+}
