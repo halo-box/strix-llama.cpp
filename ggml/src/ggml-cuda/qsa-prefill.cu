@@ -1,6 +1,7 @@
 #include "qsa-prefill.cuh"
 #if defined(GGML_USE_HIP)
 #include "common.cuh"
+#include "convert.cuh"
 #include "qsa-prefill.cuh"
 #include <cstdio>
 #include <cstdlib>
@@ -552,6 +553,23 @@ bool ggml_cuda_flash_attn_ext_qsa_prefill_supported_dev(int device, const ggml_t
     float bias, softcap; memcpy(&bias, (const char *) dst->op_params+4, 4); memcpy(&softcap, (const char *) dst->op_params+8, 4);
     // the mask is optional: a maskless op relies on the index rows naming only visible cells (-1 elsewhere)
     if (m && (m->type!=GGML_TYPE_F16 || m->nb[0]!=2 || m->ne[0]<k->ne[1] || m->ne[1]<q->ne[1] || m->ne[2]!=1 || m->ne[3]!=1)) return false;
+    auto kv_type_ok = [](const ggml_tensor * t) {
+        return t->type == GGML_TYPE_F16 || (t->type == GGML_TYPE_Q8_0 && t->nb[0] == ggml_type_size(t->type) &&
+            t->nb[1] % t->nb[0] == 0 && t->nb[2] % t->nb[0] == 0 && t->nb[3] % t->nb[0] == 0);
+    };
+    if (k->type != GGML_TYPE_F16 || v->type != GGML_TYPE_F16) {
+        if (!kv_type_ok(k) || !kv_type_ok(v)) return false;
+        ggml_tensor kf = *k, vf = *v;
+        kf.type = vf.type = GGML_TYPE_F16;
+        kf.nb[0] = vf.nb[0] = sizeof(half);
+        kf.nb[1] = vf.nb[1] = k->ne[0] * sizeof(half);
+        kf.nb[2] = vf.nb[2] = k->ne[1] * kf.nb[1];
+        kf.nb[3] = vf.nb[3] = k->ne[2] * kf.nb[2];
+        kf.data = vf.data = nullptr;
+        ggml_tensor d = *dst;
+        d.src[1] = &kf; d.src[2] = &vf;
+        return ggml_cuda_flash_attn_ext_qsa_prefill_supported_dev(device, &d);
+    }
     return bias==0 && softcap==0 && q->type==GGML_TYPE_F32 && k->type==GGML_TYPE_F16 && v->type==GGML_TYPE_F16 &&
         dst->type==GGML_TYPE_F32 && ids->type==GGML_TYPE_I32 &&
         q->ne[0]==256 && k->ne[0]==256 && v->ne[0]==256 && q->ne[1]>=128 && q->ne[1]<=INT_MAX &&
@@ -578,7 +596,7 @@ static __global__ void qsa_pack_v(const char * src, uint16_t * dst, size_t nb1, 
 }
 
 // out32 / dst16 (either may be null) receive the attention output, or sigmoid(gate) * output when gate is set
-static void qsa_prefill_impl1(ggml_backend_cuda_context & ctx, ggml_tensor * dst, const ggml_tensor * gate, float * out32,
+static void qsa_prefill_impl1_f16(ggml_backend_cuda_context & ctx, ggml_tensor * dst, const ggml_tensor * gate, float * out32,
         uint16_t * dst16, const bool dst16_f16) {
     const auto * q=dst->src[0], * k=dst->src[1], * v=dst->src[2], * m=dst->src[3], * ids=dst->src[6];
     float scale; memcpy(&scale, dst->op_params, 4);
@@ -630,6 +648,37 @@ static void qsa_prefill_impl1(ggml_backend_cuda_context & ctx, ggml_tensor * dst
         if (qsa_direct) { run(qsa3_attn_kernel<8, true, 8>); } else { run(qsa3_attn_kernel<8, true, 8, false>); }
     }
     CUDA_CHECK(cudaGetLastError());
+}
+
+// a quantized K/V cache is converted to contiguous f16 [d, n_kv, kv_heads] first, then attended as f16
+static void qsa_prefill_impl1(ggml_backend_cuda_context & ctx, ggml_tensor * dst, const ggml_tensor * gate, float * out32,
+        uint16_t * dst16, const bool dst16_f16) {
+    const ggml_tensor * k = dst->src[1], * v = dst->src[2];
+    if (k->type == GGML_TYPE_F16 && v->type == GGML_TYPE_F16) {
+        qsa_prefill_impl1_f16(ctx, dst, gate, out32, dst16, dst16_f16);
+        return;
+    }
+    GGML_ASSERT(k->ne[3] == 1 && v->ne[3] == 1);
+    ggml_cuda_pool_alloc<half> kh(ctx.pool()), vh(ctx.pool());
+    ggml_tensor kf = *k, vf = *v;
+    auto to_f16 = [&](const ggml_tensor * src, ggml_tensor & t, ggml_cuda_pool_alloc<half> & buf) {
+        if (src->type == GGML_TYPE_F16) return;
+        const size_t ts = ggml_type_size(src->type);
+        buf.alloc(ggml_nelements(src));
+        ggml_get_to_fp16_nc_cuda(src->type)(src->data, buf.get(), src->ne[0], src->ne[1], src->ne[2], src->ne[3],
+                src->nb[1] / ts, src->nb[2] / ts, src->nb[3] / ts, ctx.stream());
+        t.type  = GGML_TYPE_F16;
+        t.data  = buf.get();
+        t.nb[0] = sizeof(half);
+        t.nb[1] = src->ne[0] * t.nb[0];
+        t.nb[2] = src->ne[1] * t.nb[1];
+        t.nb[3] = src->ne[2] * t.nb[2];
+    };
+    to_f16(k, kf, kh);
+    to_f16(v, vf, vh);
+    ggml_tensor d = *dst;
+    d.src[1] = &kf; d.src[2] = &vf;
+    qsa_prefill_impl1_f16(ctx, &d, gate, out32, dst16, dst16_f16);
 }
 
 // split streams: one qsa_prefill_impl1 per stream on shallow tensor copies whose data point at the stream's slice
