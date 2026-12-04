@@ -1530,6 +1530,8 @@ struct ggml_backend_cuda_context {
     int      ovl_side      = 1;       // stream index of the open side stream
     uint32_t ovl_slot_mask = 0;       // MMB slots of the main workspace read by side-stream ops of the open region
     cudaEvent_t ovl_ev[2]  = { nullptr, nullptr };
+    cudaEvent_t pf_ev[2]   = { nullptr, nullptr };
+    bool weight_prefetch = false;
 
     ggml_cuda_mmb_context * mmb = nullptr;
     bool mmb_opt_in = false; // set by ggml_backend_cuda_set_mmb_enabled, before the first graph
