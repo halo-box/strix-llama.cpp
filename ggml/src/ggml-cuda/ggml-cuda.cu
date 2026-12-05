@@ -955,6 +955,13 @@ ggml_backend_cuda_context::~ggml_backend_cuda_context() {
             ev = nullptr;
         }
     }
+    for (auto & ev : pf_ev) {
+        if (ev != nullptr) {
+            ggml_cuda_set_device(device);
+            CUDA_CHECK(cudaEventDestroy(ev));
+            ev = nullptr;
+        }
+    }
 
     if (mmb) {
         // Queued work and captured graphs can still reference the MMB buffers.
@@ -975,6 +982,10 @@ ggml_backend_cuda_context::~ggml_backend_cuda_context() {
 
     if (copy_event != nullptr) {
         CUDA_CHECK(cudaEventDestroy(copy_event));
+    }
+    if (pf_sink != nullptr) {
+        ggml_cuda_set_device(device);
+        CUDA_CHECK(cudaFree(pf_sink));
     }
     for (int i = 0; i < GGML_CUDA_MAX_DEVICES; ++i) {
         for (int j = 0; j < GGML_CUDA_MAX_STREAMS; ++j) {
@@ -7787,6 +7798,93 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
 //   2: FFN shared expert (gate/up GEMMs, SwiGLU, down GEMM, shared gate) || router, top-k and routed GLU/down
 //   4: attention K/V GEMMs, K norm/RoPE and KV-cache stores || Q norm/RoPE
 
+#define GGML_CUDA_PREFETCH_BIG      ((size_t) 4 << 20)
+#define GGML_CUDA_PREFETCH_MAX_SEGS 16
+#define GGML_CUDA_PREFETCH_BLOCKS   16
+
+struct ggml_cuda_prefetch_args {
+    const float4 * p[GGML_CUDA_PREFETCH_MAX_SEGS];
+    uint32_t       n[GGML_CUDA_PREFETCH_MAX_SEGS];
+    int            nseg;
+};
+
+static __global__ void ggml_cuda_prefetch_kernel(const ggml_cuda_prefetch_args args, float * sink) {
+    float acc = 0.0f;
+    for (int s = 0; s < args.nseg; ++s) {
+        const float4 * p = args.p[s];
+        for (uint32_t i = blockIdx.x*blockDim.x + threadIdx.x; i < args.n[s]; i += gridDim.x*blockDim.x) {
+            const float4 v = p[i];
+            acc += (v.x + v.y) + (v.z + v.w);
+        }
+    }
+    if (acc == 1.2345e30f) {
+        *sink = acc;
+    }
+}
+
+static size_t ggml_cuda_prefetch_weight_bytes(const ggml_tensor * node) {
+    if ((node->op != GGML_OP_MUL_MAT && node->op != GGML_OP_MUL_MAT_ID) || node->src[0] == nullptr) {
+        return 0;
+    }
+    const ggml_tensor * w = node->src[0];
+    if (w->buffer == nullptr || ggml_backend_buffer_get_usage(w->buffer) != GGML_BACKEND_BUFFER_USAGE_WEIGHTS) {
+        return 0;
+    }
+    return ggml_nbytes(w);
+}
+
+static bool ggml_cuda_prefetch_readable(const ggml_tensor * w, ggml_backend_buffer_type_t buft) {
+    return w->data != nullptr && w->buffer->buft == buft && ggml_is_contiguous(w) && (uintptr_t) w->data % sizeof(float4) == 0;
+}
+
+struct ggml_cuda_prefetch_plan {
+    std::vector<int> start;
+    std::vector<int> end;
+    std::vector<ggml_cuda_prefetch_args> args;
+};
+
+static ggml_cuda_prefetch_plan ggml_cuda_prefetch_build(const ggml_cgraph * cgraph, const int device) {
+    ggml_cuda_prefetch_plan plan;
+    for (int i = 0; i < cgraph->n_nodes; ++i) {
+        const ggml_tensor * n = cgraph->nodes[i];
+        if ((n->op == GGML_OP_MUL_MAT    && ggml_nrows(n->src[1]) > 4) ||
+            (n->op == GGML_OP_MUL_MAT_ID && n->src[2]->ne[1] > 4)) {
+            return plan;
+        }
+    }
+    ggml_backend_buffer_type_t buft = ggml_backend_cuda_buffer_type(device);
+    std::vector<int> big;
+    for (int i = 0; i < cgraph->n_nodes; ++i) {
+        const ggml_tensor * n = cgraph->nodes[i];
+        if (n->op == GGML_OP_MUL_MAT_ID || ggml_cuda_prefetch_weight_bytes(n) >= GGML_CUDA_PREFETCH_BIG) {
+            big.push_back(i);
+        }
+    }
+    for (size_t b = 0; b < big.size(); ++b) {
+        const int s = big[b] + 1;
+        const int e = b + 1 < big.size() ? big[b + 1] : cgraph->n_nodes;
+        ggml_cuda_prefetch_args a{};
+        std::unordered_set<const void *> seen;
+        for (int i = s; i < e && a.nseg < GGML_CUDA_PREFETCH_MAX_SEGS; ++i) {
+            const size_t bytes = ggml_cuda_prefetch_weight_bytes(cgraph->nodes[i]);
+            const ggml_tensor * w = cgraph->nodes[i]->src[0];
+            if (bytes < sizeof(float4) || bytes >= GGML_CUDA_PREFETCH_BIG || !ggml_cuda_prefetch_readable(w, buft) ||
+                    !seen.insert(w->data).second) {
+                continue;
+            }
+            a.p[a.nseg] = (const float4 *) w->data;
+            a.n[a.nseg] = (uint32_t) (bytes / sizeof(float4));
+            a.nseg++;
+        }
+        if (a.nseg > 0) {
+            plan.start.push_back(s);
+            plan.end.push_back(e);
+            plan.args.push_back(a);
+        }
+    }
+    return plan;
+}
+
 static void ggml_cuda_ovl_fork(ggml_backend_cuda_context & ctx, const int side) {
     if (ctx.ovl_ev[0] == nullptr) {
         ggml_cuda_set_device(ctx.device);
@@ -8163,6 +8261,33 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                 }
             };
 
+            const bool pf_on = cuda_ctx->weight_prefetch && ovl.empty() && !should_launch_concurrent_events && !is_concurrent_event_active &&
+                GGML_CUDA_CC_IS_RDNA3_5(ggml_cuda_info().devices[cuda_ctx->device].cc);
+            const ggml_cuda_prefetch_plan pf = pf_on ? ggml_cuda_prefetch_build(cgraph, cuda_ctx->device) : ggml_cuda_prefetch_plan{};
+            size_t pf_r = 0;
+            bool pf_open = false;
+            const auto pf_join = [&]() {
+                if (!pf_open) {
+                    return;
+                }
+                CUDA_CHECK(cudaEventRecord(cuda_ctx->pf_ev[1], cuda_ctx->stream(cuda_ctx->device, GGML_CUDA_PREFETCH_STREAM)));
+                CUDA_CHECK(cudaStreamWaitEvent(cuda_ctx->stream(cuda_ctx->device, 0), cuda_ctx->pf_ev[1], 0));
+                pf_open = false;
+            };
+            const auto pf_step = [&](const int i) {
+                for (; pf_r < pf.start.size() && pf.start[pf_r] <= i; ++pf_r) {
+                    if (i >= pf.end[pf_r]) {
+                        continue;
+                    }
+                    cudaStream_t side = cuda_ctx->stream(cuda_ctx->device, GGML_CUDA_PREFETCH_STREAM);
+                    CUDA_CHECK(cudaEventRecord(cuda_ctx->pf_ev[0], cuda_ctx->stream(cuda_ctx->device, 0)));
+                    CUDA_CHECK(cudaStreamWaitEvent(side, cuda_ctx->pf_ev[0], 0));
+                    ggml_cuda_prefetch_kernel<<<GGML_CUDA_PREFETCH_BLOCKS, 256, 0, side>>>(pf.args[pf_r], cuda_ctx->pf_sink);
+                    CUDA_CHECK(cudaGetLastError());
+                    pf_open = true;
+                }
+            };
+
             for (int i = 0; i < cgraph->n_nodes; i++) {
                 ggml_tensor * node = cgraph->nodes[i];
 #ifdef USE_CUDA_GRAPH
@@ -8170,11 +8295,15 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                 // a concurrent region must join before its capture can end, an intra-graph overlap region too
                 if (use_cuda_graph && chunk_size > 0 && i >= chunk_end && !is_concurrent_event_active &&
                         ovl_phase == 0 && !cuda_ctx->ovl_open) {
+                    pf_join();
                     ggml_cuda_graph_launch_chunk(cuda_ctx, graph, n_chunks++);
                     CUDA_CHECK(cudaStreamBeginCapture(cuda_ctx->stream(), cudaStreamCaptureModeRelaxed));
                     chunk_end = i + chunk_size;
                 }
 #endif // USE_CUDA_GRAPH
+                if (!pf.start.empty()) {
+                    pf_step(i);
+                }
                 if (!ovl.empty()) {
                     ovl_step(i);
                 }
@@ -8273,6 +8402,7 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                 ggml_cuda_ovl_join(*cuda_ctx);
                 cuda_ctx->curr_stream_no = 0;
             }
+            pf_join();
             if (ggml_cuda_op_prof_enabled() && !use_cuda_graph) { ggml_cuda_op_prof_flush(cgraph); }
         }
 
@@ -10601,8 +10731,23 @@ static void ggml_backend_cuda_set_mmb_small_batch(ggml_backend_t backend, bool e
     ((ggml_backend_cuda_context *) backend->context)->mmb_small_batch = enable;
 }
 
+static void ggml_backend_cuda_set_weight_prefetch(ggml_backend_t backend, bool enable) {
+    GGML_ASSERT(ggml_backend_is_cuda(backend));
+    ggml_backend_cuda_context * ctx = (ggml_backend_cuda_context *) backend->context;
+    if (enable && ctx->pf_sink == nullptr) {
+        ggml_cuda_set_device(ctx->device);
+        CUDA_CHECK(cudaEventCreateWithFlags(&ctx->pf_ev[0], cudaEventDisableTiming));
+        CUDA_CHECK(cudaEventCreateWithFlags(&ctx->pf_ev[1], cudaEventDisableTiming));
+        CUDA_CHECK(cudaMalloc((void **) &ctx->pf_sink, sizeof(float)));
+    }
+    ctx->weight_prefetch = enable;
+}
+
 static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, const char * name) {
     GGML_UNUSED(reg);
+    if (strcmp(name, "ggml_backend_cuda_set_weight_prefetch") == 0) {
+        return (void *)ggml_backend_cuda_set_weight_prefetch;
+    }
     if (strcmp(name, "ggml_backend_cuda_set_mmb_enabled") == 0) {
         return (void *)ggml_backend_cuda_set_mmb_enabled;
     }

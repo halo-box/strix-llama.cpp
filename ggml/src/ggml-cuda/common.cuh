@@ -1501,6 +1501,7 @@ struct ggml_cuda_mmb_context;
 // stream and joins before `end` (the first node that may read S). Every tensor touched in the region is kept allocated
 // through `end` (add_alloc_dep), so no buffer is reused while both streams run.
 #define GGML_CUDA_SIDE_STREAM 1
+#define GGML_CUDA_PREFETCH_STREAM (GGML_CUDA_SIDE_STREAM + 2)
 struct ggml_cuda_ovl_region {
     const ggml_tensor * s_first = nullptr;   // first S node (side stream)
     const ggml_tensor * m_first = nullptr;   // first M node (main stream); S occupies [s_first, m_first)
@@ -1530,6 +1531,9 @@ struct ggml_backend_cuda_context {
     int      ovl_side      = 1;       // stream index of the open side stream
     uint32_t ovl_slot_mask = 0;       // MMB slots of the main workspace read by side-stream ops of the open region
     cudaEvent_t ovl_ev[2]  = { nullptr, nullptr };
+    cudaEvent_t pf_ev[2]   = { nullptr, nullptr };
+    float *     pf_sink    = nullptr;
+    bool weight_prefetch = false;
 
     ggml_cuda_mmb_context * mmb = nullptr;
     bool mmb_opt_in = false; // set by ggml_backend_cuda_set_mmb_enabled, before the first graph

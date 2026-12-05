@@ -18200,6 +18200,11 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
 
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q4_0, GGML_TYPE_F32, 2880, 32, 2880, {1, 1}, {1, 1}));
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 2880, 32, 2880, {1, 1}, {1, 1}));
+    for (int64_t m : {4096, 8192, 8200}) {
+        for (int64_t k : {256, 512}) {
+            test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, m, 1, k, {1, 1}, {1, 1}));
+        }
+    }
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_MXFP4, GGML_TYPE_F32, 2880, 32, 2880, {1, 1}, {1, 1}));
 
     test_cases.emplace_back(new test_attention_gate());
@@ -18231,6 +18236,12 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     for (ggml_type type_a : {GGML_TYPE_Q8_0, GGML_TYPE_Q4_0, GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K, GGML_TYPE_IQ4_XS, GGML_TYPE_IQ4_NL}) {
         for (int64_t n : {5, 7, 8}) {
             test_cases.emplace_back(new test_mul_mat_exact_batch(type_a, 8192, n, 5120));
+        }
+    }
+
+    for (auto [m, k] : std::vector<std::pair<int64_t, int64_t>>{{260, 8192}, {8192, 256}, {2048, 4096}}) {
+        for (int64_t n : {2, 3, 4}) {
+            test_cases.emplace_back(new test_mul_mat_exact_batch(GGML_TYPE_Q8_0, m, n, k));
         }
     }
 
