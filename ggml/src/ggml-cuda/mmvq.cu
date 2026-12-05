@@ -1950,6 +1950,9 @@ static __global__ void mul_mat_vec_q_fq(
 #define MMVQ_FQ_ROWS_NWARPS      8
 #define MMVQ_FQ_ROWS_BLOCKS_PER_SM 4
 
+static_assert(MMVQ_FQ_PF * (VDR_Q8_0_Q8_1_MMVQ * 32 / QI8_0) * QK8_0 >= MMVQ_FQ_ROWS_MAX_K,
+    "mul_mat_vec_q8_0_fq_rows loads a whole row in one chunk");
+
 template <int nwarps>
 __launch_bounds__(nwarps * ggml_cuda_get_physical_warp_size(), 1)
 static __global__ void mul_mat_vec_q8_0_fq_rows(
@@ -2001,8 +2004,6 @@ static __global__ void mul_mat_vec_q8_0_fq_rows(
             amax = fmaxf(amax, ggml_cuda_shfl_xor(amax, 1, warp_size));
             amax = fmaxf(amax, ggml_cuda_shfl_xor(amax, 2, warp_size));
 
-            const float sum = mmvq_fq_block_sum(v, warp_size);
-
             const float d = amax / 127.0f;
             int q[8];
 #pragma unroll
@@ -2014,7 +2015,7 @@ static __global__ void mul_mat_vec_q8_0_fq_rows(
             qs[2*sub + 0] = q[0] | (q[1] << 8) | (q[2] << 16) | (q[3] << 24);
             qs[2*sub + 1] = q[4] | (q[5] << 8) | (q[6] << 16) | (q[7] << 24);
             if (sub == 0) {
-                y_q8[ib].ds = make_half2(d, sum);
+                y_q8[ib].ds = make_half2(d, 0.0f);
             }
         }
     }
@@ -2049,7 +2050,7 @@ static void mul_mat_vec_q_fq_launch(
 
     if constexpr (type == GGML_TYPE_Q8_0) {
         const bool plain = fusion.gate == nullptr && fusion.x_bias == nullptr && fusion.gate_bias == nullptr && !fusion.x_pk;
-        if (plain && ids == nullptr && nchannels_dst == 1 && nsamples_dst == 1 && y_op != 3 && warp_size == 32 &&
+        if (plain && ids == nullptr && nchannels_dst == 1 && nsamples_dst == 1 && y_op >= 0 && y_op <= 2 && warp_size == 32 &&
                 GGML_CUDA_CC_IS_RDNA3_5(ggml_cuda_info().devices[device].cc) &&
                 ncols_x <= MMVQ_FQ_ROWS_MAX_K && nrows_x >= MMVQ_FQ_ROWS_MIN_ROWS) {
             const int nsm     = ggml_cuda_info().devices[device].nsm;
