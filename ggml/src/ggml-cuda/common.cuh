@@ -1535,6 +1535,11 @@ struct ggml_backend_cuda_context {
     float *     pf_sink    = nullptr;
     bool weight_prefetch = false;
 
+    // arrival counters of the fused router + top-k kernel, one per launch of a graph, allocated on first use
+    static constexpr int topk_counter_n = 512;
+    unsigned int * topk_counter      = nullptr;
+    int            topk_counter_next = 0;
+
     ggml_cuda_mmb_context * mmb = nullptr;
     bool mmb_opt_in = false; // set by ggml_backend_cuda_set_mmb_enabled, before the first graph
     bool mmb_small_batch = false; // set by ggml_backend_cuda_set_mmb_small_batch, before the first graph
