@@ -19834,6 +19834,17 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     // two layers that share the classes of the mask and the indices
     test_cases.emplace_back(new test_flash_attn_ext_indexed_bias(128, 24, 8, 1536, 512, 1025, 1024, true, true, 700, 2));
     test_cases.emplace_back(new test_flash_attn_ext_indexed_bias(128, 24, 8, 5120, 300, 1025, 0, true, true, 0, 2));
+    // more keys than the short-KV limit of the HRX tile kernel (6144): the prefetch workgroup where it fits the VGPRs (18 waves for 3 heads of a KV head)
+    // a causal mask with the bias table as a SUB and as a MUL_MAT; 64 queries, the fewest that the tile kernel takes, cost an 8th of 512 on the CPU
+    for (bool mm : { false, true }) {
+        test_cases.emplace_back(new test_flash_attn_ext_indexed_bias(128, 24, 8, 8192, 64, 1025, 0, true, mm));
+    }
+    // 7 heads with the table as a SUB of a MUL_MAT, which HRX fuses: the 21-wave prefetch kernel with bias_mm=1, 6 waves on each SIMD
+    test_cases.emplace_back(new test_flash_attn_ext_indexed_bias(128, 56, 8, 8192, 64, 1025, 0, true, true));
+    // a mask without a bias, with 3, 5 and 7 heads for each KV head: 18, 20 and 21 waves (6 heads take 18 waves, as 3 do)
+    test_cases.emplace_back(new test_flash_attn_ext(128, 128, 8, {3, 1}, 8192, 64, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
+    test_cases.emplace_back(new test_flash_attn_ext(128, 128, 8, {5, 1}, 8192, 64, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
+    test_cases.emplace_back(new test_flash_attn_ext(128, 128, 8, {7, 1}, 8192, 64, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
 
     test_cases.emplace_back(new test_flash_attn_ext(128, 128, 8, {4, 1}, 1024, 1, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0));
     test_cases.emplace_back(new test_flash_attn_ext(256, 256, 8, {4, 1}, 1024, 1, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0));
