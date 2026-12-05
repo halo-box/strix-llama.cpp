@@ -2,7 +2,7 @@
 set -euo pipefail
 
 if (( $# != 2 )); then
-    echo "Usage: $0 HRX_V0.2.0_SOURCE BUILD_DIRECTORY" >&2
+    echo "Usage: $0 HRX_V0.3.0_SOURCE BUILD_DIRECTORY" >&2
     exit 2
 fi
 src=$(cd "$(dirname "$0")/../.." && pwd)

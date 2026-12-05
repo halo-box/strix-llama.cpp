@@ -158,7 +158,7 @@ static void ggml_hrx_npu_release_buffers(ggml_hrx_npu * npu) {
         return;
     }
     npu->value = done;
-    GGML_HRX_CHECK(hrx_semaphore_wait(npu->sem, done, UINT64_MAX));
+    GGML_HRX_CHECK(hrx_semaphore_wait(npu->sem, done, UINT64_MAX, HRX_WAIT_FLAG_NONE));
     for (auto & kv : npu->weights) {
         ggml_backend_buffer_free(kv.second.buf);
     }
@@ -202,7 +202,7 @@ void ggml_hrx_npu_forget(ggml_hrx_npu * npu, hrx_buffer_t buffer) {
     }
     // NPU GEMMs in flight can still read these panels.
     if (!dead.empty()) {
-        GGML_HRX_CHECK(hrx_semaphore_wait(npu->sem, value, UINT64_MAX));
+        GGML_HRX_CHECK(hrx_semaphore_wait(npu->sem, value, UINT64_MAX, HRX_WAIT_FLAG_NONE));
     }
     for (ggml_backend_buffer_t b : dead) {
         ggml_backend_buffer_free(b);
@@ -222,7 +222,7 @@ static ggml_backend_buffer_t ggml_hrx_npu_alloc(ggml_hrx_npu * npu, size_t size)
         return nullptr;
     }
     npu->value = value;
-    if (!GGML_HRX_CHECK(hrx_semaphore_wait(npu->sem, value, UINT64_MAX))) {
+    if (!GGML_HRX_CHECK(hrx_semaphore_wait(npu->sem, value, UINT64_MAX, HRX_WAIT_FLAG_NONE))) {
         hrx_buffer_release(buffer);
         return nullptr;
     }
@@ -252,7 +252,7 @@ static const ggml_hrx_npu_weight * ggml_hrx_npu_weight_get(ggml_hrx_npu * npu, h
         return &it->second;
     }
     const int64_t K = w->ne[0], N = w->ne[1];
-    if (!GGML_HRX_CHECK(hrx_stream_synchronize(stream))) {
+    if (!GGML_HRX_CHECK(hrx_stream_synchronize(stream, HRX_WAIT_FLAG_NONE))) {
         return nullptr;
     }
     std::vector<uint8_t> q8(ggml_nbytes(w));
@@ -290,8 +290,8 @@ static const ggml_hrx_npu_weight * ggml_hrx_npu_weight_get(ggml_hrx_npu * npu, h
         return nullptr;
     }
     hrx_buffer_t hb = npu->allocations.back();
-    if (!GGML_HRX_CHECK(hrx_synchronous_h2d(npu->queue, panel.data(), hb, 0, panel_bytes)) ||
-        !GGML_HRX_CHECK(hrx_synchronous_h2d(npu->queue, scales.data(), hb, GGML_PAD(panel_bytes, 256), (size_t) N * sizeof(float)))) {
+    if (!GGML_HRX_CHECK(hrx_synchronous_h2d_linear(npu->queue, panel.data(), hb, 0, panel_bytes)) ||
+        !GGML_HRX_CHECK(hrx_synchronous_h2d_linear(npu->queue, scales.data(), hb, GGML_PAD(panel_bytes, 256), (size_t) N * sizeof(float)))) {
         ggml_backend_buffer_free(buf);
         return nullptr;
     }
