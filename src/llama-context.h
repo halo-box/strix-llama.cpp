@@ -477,6 +477,23 @@ private:
 
     llm_graph_result * gf_res_prev_active = nullptr;
 
+    // MTP draft context (LLAMA_MTP_GRAPH_SLOT=0 turns it off; port of 910bbc31f): small batches without outputs (the K/V-only
+    // catch-up over the verified rows) get their own scheduler and graph result. One scheduler holds one allocated graph, so
+    // the catch-up and the one-token draft step used to evict each other and both were rebuilt every round.
+    struct graph_alt_state {
+        int      mode = -1;                // -1 not read yet, 0 off, 1 on
+        bool     in   = false;             // the alt scheduler is the one in `sched`
+        uint32_t max_tokens = 64;          // larger batches (prompt catch-up) stay on the context's own scheduler
+        ggml_backend_sched_ptr sched;      // the scheduler that is not in `sched`
+        llm_graph_result_ptr   res;        // the alt slot's graph result
+        llm_graph_result *     active = nullptr; // the active result of the scheduler that is not in `sched`
+    };
+    graph_alt_state galt;
+
+    bool graph_alt_want(const llama_ubatch & ubatch);
+    void graph_alt_select(bool on);
+    void graph_alt_reset(bool drop_sched);
+
     // host buffer for the model output (logits and embeddings)
     ggml_backend_buffer_ptr buf_output;
 
