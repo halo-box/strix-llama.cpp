@@ -7761,7 +7761,9 @@ struct test_gated_delta_net : public test_case {
 
     double max_nmse_err(ggml_backend_t backend) override {
         ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(backend));
-        if (strcmp(ggml_backend_reg_name(reg), "Vulkan") == 0 && head_size == 128 && n_seq_tokens >= 64 && !kda && K == 1) {
+        // Vulkan and HRX run the chunked (WY) form here, with f16 matrix-op operands.
+        const char * name = ggml_backend_reg_name(reg);
+        if ((strcmp(name, "Vulkan") == 0 || strcmp(name, "HRX") == 0) && head_size == 128 && n_seq_tokens >= 64 && !kda && K == 1) {
             return std::max(test_case::max_nmse_err(backend), 5e-7);
         }
         return test_case::max_nmse_err(backend);
