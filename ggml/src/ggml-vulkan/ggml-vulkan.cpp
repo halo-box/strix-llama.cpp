@@ -10836,7 +10836,9 @@ static bool ggml_vk_mmid_down_stream_ok(ggml_backend_vk_context * ctx, const ggm
                   scale->ne[2] != T || get_misalign_bytes(ctx, scale) % 4 != 0)) {
         return false;
     }
-    return get_misalign_bytes(ctx, w) % 16 == 0 && get_misalign_bytes(ctx, x) % 16 == 0 && get_misalign_bytes(ctx, out) % 8 == 0;
+    return get_misalign_bytes(ctx, w) % 16 == 0 && get_misalign_bytes(ctx, x) % 16 == 0 &&
+           // count_experts zeroes the output rows of skipped slots (negative ids) through a binding without an offset
+           get_misalign_bytes(ctx, out) == 0;
 }
 
 static void ggml_vk_mmid_down_stream(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_tensor * mmid, const ggml_tensor * scale, const ggml_tensor * out) {
@@ -10877,9 +10879,11 @@ static void ggml_vk_mmid_down_stream(ggml_backend_vk_context * ctx, vk_context& 
                                                   (uint32_t) (ids->nb[1] / ggml_type_size(ids->type)),
                                                   (uint32_t) (get_misalign_bytes(ctx, ids) / ggml_type_size(ids->type)),
                                                   n_as, 0, 0, mmid_down_stream_bn, (uint32_t) row_ids_offset,
-                                                  0, 0, 0 };
+                                                  // it also zeroes the output rows of skipped slots (negative ids), which the stream
+                                                  // launch never writes: row size and strides in 4-byte words
+                                                  (uint32_t) (M * ggml_type_size(out->type) / 4), (uint32_t) (out->nb[1] / 4), (uint32_t) (out->nb[2] / 4) };
         init_pushconst_fastdiv(pc);
-        ggml_vk_dispatch_pipeline(ctx, subctx, count_experts, { ggml_vk_tensor_subbuffer(ctx, ids, true), expert_buf, expert_buf }, pc, { 1, 1, 1 });
+        ggml_vk_dispatch_pipeline(ctx, subctx, count_experts, { ggml_vk_tensor_subbuffer(ctx, ids, true), expert_buf, ggml_vk_tensor_subbuffer(ctx, out, true) }, pc, { 1, 1, 1 });
     }
     ggml_vk_sync_buffers(ctx, subctx);
 

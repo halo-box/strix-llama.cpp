@@ -16939,6 +16939,8 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
             test_cases.emplace_back(new test_mul_mat_id_cpy16(GGML_TYPE_Q5_1, tb, 4, 2, true, 512, n, 640));
         }
     }
+    // skipped slots (ids -1) on the q5_1 stream: the stream launch leaves their rows to count_experts, which zeroes them
+    test_cases.emplace_back(new test_mul_mat_id_cpy16(GGML_TYPE_Q5_1, GGML_TYPE_F16, 8, 4, true, 512, 129, 640, true));
     // skipped slots (ids -1) on the GEMM: count_experts zeroes their rows in the f16 cast destination's geometry (q8_0, and q5_1
     // with m % 256 != 0, which the stream refuses)
     test_cases.emplace_back(new test_mul_mat_id_cpy16(GGML_TYPE_Q8_0, GGML_TYPE_F32, 8, 4, true,  512, 129, 640, true));
