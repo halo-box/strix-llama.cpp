@@ -358,6 +358,7 @@ struct vk_op_mmid_down_push_constants {
     uint32_t row_ids_offset;
     uint32_t s_offset;
     uint32_t scaled;
+    uint32_t zero;       // always 0 (the k-quant variants' opaque zero)
 };
 
 struct vk_op_glu_push_constants {

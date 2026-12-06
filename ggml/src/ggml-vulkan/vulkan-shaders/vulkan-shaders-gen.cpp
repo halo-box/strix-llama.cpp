@@ -1001,6 +1001,11 @@ void process_shaders() {
     // streaming q5_1 MUL_MAT_ID(+MUL)+CPY(f16) down, register-direct weights (RDNA3 fragment layout, wave32)
     string_to_spv("mul_mm_id_down_q5_1_f16", "mul_mm_id_down.comp", {});
     string_to_spv("mul_mm_id_down_q5_1_f32", "mul_mm_id_down.comp", {{"B_F32", "1"}});
+    for (const std::string tn : {"q4_k", "q5_k", "q6_k"}) {
+        const std::string def = tn == "q4_k" ? "A_Q4_K" : tn == "q5_k" ? "A_Q5_K" : "A_Q6_K";
+        string_to_spv("mul_mm_id_down_" + tn + "_f16", "mul_mm_id_down.comp", {{def, "1"}});
+        string_to_spv("mul_mm_id_down_" + tn + "_f32", "mul_mm_id_down.comp", {{def, "1"}, {"B_F32", "1"}});
+    }
     // RDNA3 fragment layout probe (ggml_vk_check_coopmat_rdna3_layout): gates the manual-fragment "_mf" MUL_MAT_ID pipelines
     string_to_spv("coopmat_layout_check", "coopmat_layout_check.comp", {});
     string_to_spv("lightning_indexer_decode_cm_f16", "lightning_indexer_decode_cm.comp", {});

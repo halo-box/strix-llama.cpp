@@ -9826,21 +9826,25 @@ struct test_mul_mat_id_cpy16 : public test_case {
     const int n_used;
     const bool with_mul;
     const int64_t m, n, k;   // n = tokens
+    const bool cast;         // false: the f32 chain (no CPY), MUL_MAT_ID_MUL / MUL_MAT_ID
     const bool skip;         // set some ids to -1 (skipped slots: zero rows)
 
     std::string op_desc(ggml_tensor * t) override {
         GGML_UNUSED(t);
+        if (!cast) {
+            return with_mul ? "MUL_MAT_ID_MUL_F32" : "MUL_MAT_ID_F32";
+        }
         return with_mul ? "MUL_MAT_ID_MUL_CPY16" : "MUL_MAT_ID_CPY16";
     }
     std::string vars() override {
-        return VARS_TO_STR8(type_a, type_b, n_mats, n_used, with_mul, m, n, k) + (skip ? ",skip=1" : "");
+        return VARS_TO_STR8(type_a, type_b, n_mats, n_used, with_mul, m, n, k) + (cast ? "" : ",cast=0") + (skip ? ",skip=1" : "");
     }
     double max_nmse_err() override { return 5e-4; }
     bool run_whole_graph() override { return true; }
 
     test_mul_mat_id_cpy16(ggml_type type_a = GGML_TYPE_Q8_0, ggml_type type_b = GGML_TYPE_F32, int n_mats = 8, int n_used = 4,
-            bool with_mul = true, int64_t m = 256, int64_t n = 64, int64_t k = 640, bool skip = false)
-        : type_a(type_a), type_b(type_b), n_mats(n_mats), n_used(n_used), with_mul(with_mul), m(m), n(n), k(k), skip(skip) {}
+            bool with_mul = true, int64_t m = 256, int64_t n = 64, int64_t k = 640, bool cast = true, bool skip = false)
+        : type_a(type_a), type_b(type_b), n_mats(n_mats), n_used(n_used), with_mul(with_mul), m(m), n(n), k(k), cast(cast), skip(skip) {}
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
         ggml_tensor * as = ggml_new_tensor_3d(ctx, type_a, k, m, n_mats);
@@ -9861,6 +9865,9 @@ struct test_mul_mat_id_cpy16 : public test_case {
             out = ggml_mul(ctx, out, w);
             ggml_set_name(out, "weighted");
         }
+        if (!cast) {
+            return out;
+        }
         out = ggml_cast(ctx, out, GGML_TYPE_F16);
         ggml_set_name(out, "out");
         return out;
@@ -9872,17 +9879,21 @@ struct test_mul_mat_id_cpy16 : public test_case {
 
     bool checks_engagement() override { return true; }
     bool verify_engagement(ggml_backend_t backend, std::string & msg) override {
-        const char * name = with_mul ? "MUL_MAT_ID_MUL_CPY16" : "MUL_MAT_ID_CPY16";
+        const char * name = !cast ? (with_mul ? "MUL_MAT_ID_MUL" : "MUL_MAT_ID") : with_mul ? "MUL_MAT_ID_MUL_CPY16" : "MUL_MAT_ID_CPY16";
         if (engagement_required(backend, "GGML_VK_TEST_REQUIRE_DOWN_STREAM", name)) {
-            // GGML_VK_TEST_REQUIRE_DOWN_STREAM=1: the streaming launch must run for q5_1 with m % 256 == 0 and k % 64 == 0, and not otherwise
-            const bool expect = type_a == GGML_TYPE_Q5_1 && m % 256 == 0 && k % 64 == 0 && n > 8;
+            // GGML_VK_TEST_REQUIRE_DOWN_STREAM=1: the streaming launch must run for the CPY(f16) chain of q5_1 (k % 64 == 0),
+            // q4_K / q5_K (k % 256 == 0) and q6_K (k % 512 == 0) with m % 256 == 0 and more than 8 tokens, and not otherwise (the f32
+            // chain never streams)
+            const bool streamed = type_a == GGML_TYPE_Q5_1 || type_a == GGML_TYPE_Q4_K || type_a == GGML_TYPE_Q5_K || type_a == GGML_TYPE_Q6_K;
+            const int64_t k_align = type_a == GGML_TYPE_Q5_1 ? 64 : type_a == GGML_TYPE_Q6_K ? 512 : 256;
+            const bool expect = cast && streamed && m % 256 == 0 && k % k_align == 0 && n > 8;
             const int64_t nd = dispatch_census_count(backend, "path:MUL_MAT_ID_DOWN_STREAM");
             if (expect != (nd > 0)) {
                 msg = "MUL_MAT_ID_DOWN_STREAM dispatches: " + std::to_string(nd) + (expect ? " (expected > 0)" : " (expected 0)");
                 return false;
             }
         }
-        if (!engagement_required(backend, "GGML_VK_TEST_REQUIRE_MMID_F16OUT", name)) {
+        if (!cast || !engagement_required(backend, "GGML_VK_TEST_REQUIRE_MMID_F16OUT", name)) {
             return true;   // not asked, not the Vulkan backend, or the device cannot fuse
         }
         const int64_t n = dispatch_census_count(backend, name);
@@ -16975,16 +16986,43 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
             test_cases.emplace_back(new test_mul_mat_id_cpy16(GGML_TYPE_Q5_1, tb, 4, 2, true, 512, n, 640));
         }
     }
-    // skipped slots (ids -1) on the q5_1 stream: the stream launch leaves their rows to count_experts, which zeroes them
-    test_cases.emplace_back(new test_mul_mat_id_cpy16(GGML_TYPE_Q5_1, GGML_TYPE_F16, 8, 4, true, 512, 129, 640, true));
+    // k-quant streaming down: the same tile edges, more than one tile per expert, the unweighted chain, and shapes it refuses
+    // (q6_K k % 512 != 0, q4_K / q5_K k % 256 != 0, m % 256 != 0)
+    for (ggml_type t : {GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K}) {
+        for (ggml_type tb : {GGML_TYPE_F32, GGML_TYPE_F16}) {
+            for (int64_t n : {9, 63, 64, 65, 129}) {
+                test_cases.emplace_back(new test_mul_mat_id_cpy16(t, tb, 16, 4, true, 512, n, 1024));
+            }
+            test_cases.emplace_back(new test_mul_mat_id_cpy16(t, tb, 16, 4, false, 768, 70, 512));
+            for (int64_t n : {129, 255, 300}) {
+                test_cases.emplace_back(new test_mul_mat_id_cpy16(t, tb, 4, 2, true, 512, n, 512));
+            }
+            test_cases.emplace_back(new test_mul_mat_id_cpy16(t, tb, 16, 4, true, 512, 70, 768));
+            test_cases.emplace_back(new test_mul_mat_id_cpy16(t, tb, 16, 4, true, 384, 70, 512));
+        }
+    }
+    // skipped slots (ids -1): the stream launch leaves their rows to count_experts, which zeroes them, q5_1 too; the f32 chain
+    // (on the GEMM) as well
+    for (bool c : {true, false}) {
+        for (ggml_type t : {GGML_TYPE_Q4_K, GGML_TYPE_Q6_K}) {
+            test_cases.emplace_back(new test_mul_mat_id_cpy16(t, GGML_TYPE_F32, 8, 4, true,  512, 129, 512, c, true));
+            test_cases.emplace_back(new test_mul_mat_id_cpy16(t, GGML_TYPE_F16, 8, 4, false, 512,  33, 512, c, true));
+        }
+    }
+    test_cases.emplace_back(new test_mul_mat_id_cpy16(GGML_TYPE_Q5_1, GGML_TYPE_F16, 8, 4, true, 512, 129, 640, true, true));
     // skipped slots (ids -1) on the GEMM: count_experts zeroes their rows in the f16 cast destination's geometry (q8_0, and q5_1
     // with m % 256 != 0, which the stream refuses)
-    test_cases.emplace_back(new test_mul_mat_id_cpy16(GGML_TYPE_Q8_0, GGML_TYPE_F32, 8, 4, true,  512, 129, 640, true));
-    test_cases.emplace_back(new test_mul_mat_id_cpy16(GGML_TYPE_Q8_0, GGML_TYPE_F16, 8, 4, false, 512,  33, 640, true));
-    test_cases.emplace_back(new test_mul_mat_id_cpy16(GGML_TYPE_Q5_1, GGML_TYPE_F32, 8, 4, true,  384, 129, 640, true));
+    test_cases.emplace_back(new test_mul_mat_id_cpy16(GGML_TYPE_Q8_0, GGML_TYPE_F32, 8, 4, true,  512, 129, 640, true, true));
+    test_cases.emplace_back(new test_mul_mat_id_cpy16(GGML_TYPE_Q8_0, GGML_TYPE_F16, 8, 4, false, 512,  33, 640, true, true));
+    test_cases.emplace_back(new test_mul_mat_id_cpy16(GGML_TYPE_Q5_1, GGML_TYPE_F32, 8, 4, true,  384, 129, 640, true, true));
+    // the f32 chain stays on the GEMM
+    test_cases.emplace_back(new test_mul_mat_id_cpy16(GGML_TYPE_Q5_1, GGML_TYPE_F32, 16, 4, true, 512, 70, 640, false));
     if (env_opt_in("GGML_VK_TEST_REQUIRE_DOWN_STREAM")) {
         // the Flash-Next down (512 experts, 10 used, ub2048)
         test_cases.emplace_back(new test_mul_mat_id_cpy16(GGML_TYPE_Q5_1, GGML_TYPE_F16, 512, 10, true, 2560, 2048, 640));
+        // the Qwen4-35B-A3B down (256 experts, 8 used, ub2048)
+        test_cases.emplace_back(new test_mul_mat_id_cpy16(GGML_TYPE_Q6_K, GGML_TYPE_F16, 256, 8, true, 2048, 2048, 512));
+        test_cases.emplace_back(new test_mul_mat_id_cpy16(GGML_TYPE_Q5_K, GGML_TYPE_F16, 256, 8, true, 2048, 2048, 512));
     }
     // the REAP-320 shapes (about 1 min of host quantization and CPU reference each): with the engagement opt-in only
     if (env_opt_in("GGML_VK_TEST_REQUIRE_MMID_F16OUT")) {
@@ -21155,6 +21193,11 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
 // Test cases for performance evaluation: should be representative of real-world use cases
 static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
     std::vector<std::unique_ptr<test_case>> test_cases;
+
+    // the Qwen4-35B-A3B routed down projection at ub2048 (256 experts, top 8, f16 B, router weights, f16 store), its two types
+    for (ggml_type t : {GGML_TYPE_Q6_K, GGML_TYPE_Q5_K}) {
+        test_cases.emplace_back(new test_mul_mat_id_cpy16(t, GGML_TYPE_F16, 256, 8, true, 2048, 2048, 512));
+    }
 
     // Inkling 2 attention at depth 32k with a 2048-token ubatch: global (causal) and local (window 1024) layers, prefill and decode
     test_cases.emplace_back(new test_flash_attn_ext_indexed_bias(128, 24, 8, 34816, 2048, 1025, 0));

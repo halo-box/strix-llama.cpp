@@ -5055,6 +5055,16 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
                     mul_mm_id_down_q5_1_f16_data, "main", 5, sizeof(vk_op_mmid_down_push_constants), {256, 1, 1}, {}, 1, true, true, 32);
                 ggml_vk_create_pipeline(device, device->pipeline_mmid_down_q51[1], "mul_mm_id_down_q5_1_f32", mul_mm_id_down_q5_1_f32_len,
                     mul_mm_id_down_q5_1_f32_data, "main", 5, sizeof(vk_op_mmid_down_push_constants), {256, 1, 1}, {}, 1, true, true, 32);
+                // the same for q4_K / q5_K / q6_K experts
+#define CREATE_MMID_DOWN_KQ(ti, tn) \
+                ggml_vk_create_pipeline(device, device->pipeline_mmid_down_kq[ti][0], "mul_mm_id_down_" #tn "_f16", mul_mm_id_down_ ## tn ## _f16_len, \
+                    mul_mm_id_down_ ## tn ## _f16_data, "main", 5, sizeof(vk_op_mmid_down_push_constants), {256, 1, 1}, {}, 1, true, true, 32); \
+                ggml_vk_create_pipeline(device, device->pipeline_mmid_down_kq[ti][1], "mul_mm_id_down_" #tn "_f32", mul_mm_id_down_ ## tn ## _f32_len, \
+                    mul_mm_id_down_ ## tn ## _f32_data, "main", 5, sizeof(vk_op_mmid_down_push_constants), {256, 1, 1}, {}, 1, true, true, 32);
+                CREATE_MMID_DOWN_KQ(0, q4_k)
+                CREATE_MMID_DOWN_KQ(1, q5_k)
+                CREATE_MMID_DOWN_KQ(2, q6_k)
+#undef CREATE_MMID_DOWN_KQ
             }
             ggml_vk_create_pipeline(device, device->pipeline_flash_attn_top_k_cm_f16,
                 "flash_attn_top_k_cm_f16", flash_attn_top_k_cm_f16_len, flash_attn_top_k_cm_f16_data, "main", 6,
@@ -10803,19 +10813,34 @@ bool ggml_vk_use_mul_mat_vec_id(const struct ggml_cgraph * cgraph, int node_idx)
 }
 
 // MUL_MAT_ID(+MUL)+CPY(f16) of q5_1 experts as one mul_mm_id_down.comp launch over the count_experts tile list (64-row tiles),
-// the weights streamed into registers.
+// the weights streamed into registers. It also streams q4_K / q5_K / q6_K experts (Qwen4-35B-A3B down: 256 experts, top 8,
+// ~64 rows per expert) with an f16 B: those types otherwise run the int8 MMQ tile (B quantized to q8_1), so the results are not
+// byte-identical to that tile (they are to the f16-B pf tile's). The f32 chain (MUL_MAT_ID (+ MUL) without the CPY) is not streamed.
 static constexpr uint32_t mmid_down_stream_bn = 64;   // the shader's token tile (BN)
+
+// pipeline_mmid_down_kq's first index for w's type, -1 for q5_1 and the rest
+static int ggml_vk_mmid_down_kq_idx(ggml_type t) {
+    switch (t) {
+        case GGML_TYPE_Q4_K: return 0;
+        case GGML_TYPE_Q5_K: return 1;
+        case GGML_TYPE_Q6_K: return 2;
+        default:             return -1;
+    }
+}
 
 static bool ggml_vk_mmid_down_stream_ok(ggml_backend_vk_context * ctx, const ggml_tensor * mmid, const ggml_tensor * scale, const ggml_tensor * out) {
     const ggml_tensor * w   = mmid->src[0];
     const ggml_tensor * x   = mmid->src[1];
     const ggml_tensor * ids = mmid->src[2];
+    const int kq = ggml_vk_mmid_down_kq_idx(w->type);
     if (!ctx->device->coopmat_rdna3_layout || !ctx->device->pipeline_mmid_down_q51[0] ||
-        w->type != GGML_TYPE_Q5_1) {
+        (w->type != GGML_TYPE_Q5_1 && (kq < 0 || !ctx->device->pipeline_mmid_down_kq[kq][0]))) {
         return false;
     }
     const int64_t K = w->ne[0], M = w->ne[1], n_used = ids->ne[0], T = ids->ne[1];
-    if (K % 64 != 0 || M % 256 != 0 || !ggml_vk_dim01_contiguous(w) || w->nb[2] != (size_t) M * w->nb[1] ||
+    // q6_K rows are read as uint words from a uint-aligned start: two 210-byte superblocks per step
+    const int64_t k_align = w->type == GGML_TYPE_Q5_1 ? 64 : w->type == GGML_TYPE_Q6_K ? 512 : 256;
+    if (K % k_align != 0 || M % 256 != 0 || !ggml_vk_dim01_contiguous(w) || w->nb[2] != (size_t) M * w->nb[1] ||
         ggml_nbytes(w) > ctx->device->properties.limits.maxStorageBufferRange) {
         return false;
     }
@@ -10850,7 +10875,8 @@ static void ggml_vk_mmid_down_stream(ggml_backend_vk_context * ctx, vk_context& 
     const uint64_t row_ids_offset = 1 + 2 * max_tiles;
     const size_t expert_data_size = sizeof(uint32_t) * (row_ids_offset + max_tiles * mmid_down_stream_bn);
 
-    vk_pipeline pipeline = ctx->device->pipeline_mmid_down_q51[x->type == GGML_TYPE_F32 ? 1 : 0];
+    const int kq = ggml_vk_mmid_down_kq_idx(w->type);
+    vk_pipeline pipeline = (kq < 0 ? ctx->device->pipeline_mmid_down_q51 : ctx->device->pipeline_mmid_down_kq[kq])[x->type == GGML_TYPE_F32 ? 1 : 0];
     vk_pipeline count_experts = ctx->device->pipeline_count_experts;
     if (ctx->prealloc_size_split_k < expert_data_size) {
         ctx->prealloc_size_split_k = expert_data_size;
@@ -10862,10 +10888,13 @@ static void ggml_vk_mmid_down_stream(ggml_backend_vk_context * ctx, vk_context& 
     static bool logged = false;
     if (!logged) {
         logged = true;
-        GGML_LOG_INFO("ggml_vulkan: MUL_MAT_ID down streaming engaged (q5_1, M=%u K=%u experts=%u used=%u, %s B%s)\n", M, K, n_as, n_used,
-                      ggml_type_name(x->type), scale ? ", router weights" : "");
+        GGML_LOG_INFO("ggml_vulkan: MUL_MAT_ID down streaming engaged (%s, M=%u K=%u experts=%u used=%u, %s B%s)\n", ggml_type_name(w->type),
+                      M, K, n_as, n_used, ggml_type_name(x->type), scale ? ", router weights" : "");
     }
     ggml_vk_path_census_add("MUL_MAT_ID_DOWN_STREAM");
+    if (kq >= 0) {
+        ggml_vk_path_census_add(kq == 0 ? "MUL_MAT_ID_DOWN_STREAM/q4_K" : kq == 1 ? "MUL_MAT_ID_DOWN_STREAM/q5_K" : "MUL_MAT_ID_DOWN_STREAM/q6_K");
+    }
 
     if (ctx->prealloc_split_k_need_sync) {
         ggml_vk_sync_buffers(ctx, subctx);
@@ -10888,12 +10917,14 @@ static void ggml_vk_mmid_down_stream(ggml_backend_vk_context * ctx, vk_context& 
     const uint32_t xs = x->type == GGML_TYPE_F32 ? 4 : 8;   // B elements per uvec4
     const vk_op_mmid_down_push_constants pc = {
         M, K,
-        get_misalign_bytes(ctx, w) / 16, (uint32_t) (w->nb[2] / 16),
+        // q6_K: A in uint words
+        get_misalign_bytes(ctx, w) / (kq == 2 ? 4 : 16), (uint32_t) (w->nb[2] / (kq == 2 ? 4 : 16)),
         get_misalign_bytes(ctx, x) / 16, (uint32_t) (x->nb[1] / ggml_type_size(x->type) / xs), (uint32_t) (x->nb[2] / ggml_type_size(x->type) / xs),
         (uint32_t) x->ne[1],
         get_misalign_bytes(ctx, out) / 8,
         n_used, (uint32_t) row_ids_offset,
         scale ? (uint32_t) (get_misalign_bytes(ctx, scale) / 4) : 0u, scale ? 1u : 0u,
+        0u,
     };
     const uint32_t tiles_y = (uint32_t) std::min<uint64_t>(max_tiles, ctx->device->properties.limits.maxComputeWorkGroupCount[1]);
     // without router weights the scale binding is not read: bind the output there
