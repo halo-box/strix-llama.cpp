@@ -9825,20 +9825,21 @@ struct test_mul_mat_id_cpy16 : public test_case {
     const int n_used;
     const bool with_mul;
     const int64_t m, n, k;   // n = tokens
+    const bool skip;         // set some ids to -1 (skipped slots: zero rows)
 
     std::string op_desc(ggml_tensor * t) override {
         GGML_UNUSED(t);
         return with_mul ? "MUL_MAT_ID_MUL_CPY16" : "MUL_MAT_ID_CPY16";
     }
     std::string vars() override {
-        return VARS_TO_STR8(type_a, type_b, n_mats, n_used, with_mul, m, n, k);
+        return VARS_TO_STR8(type_a, type_b, n_mats, n_used, with_mul, m, n, k) + (skip ? ",skip=1" : "");
     }
     double max_nmse_err() override { return 5e-4; }
     bool run_whole_graph() override { return true; }
 
     test_mul_mat_id_cpy16(ggml_type type_a = GGML_TYPE_Q8_0, ggml_type type_b = GGML_TYPE_F32, int n_mats = 8, int n_used = 4,
-            bool with_mul = true, int64_t m = 256, int64_t n = 64, int64_t k = 640)
-        : type_a(type_a), type_b(type_b), n_mats(n_mats), n_used(n_used), with_mul(with_mul), m(m), n(n), k(k) {}
+            bool with_mul = true, int64_t m = 256, int64_t n = 64, int64_t k = 640, bool skip = false)
+        : type_a(type_a), type_b(type_b), n_mats(n_mats), n_used(n_used), with_mul(with_mul), m(m), n(n), k(k), skip(skip) {}
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
         ggml_tensor * as = ggml_new_tensor_3d(ctx, type_a, k, m, n_mats);
@@ -9865,7 +9866,7 @@ struct test_mul_mat_id_cpy16 : public test_case {
     }
 
     void initialize_tensors(ggml_context * ctx) override {
-        init_mul_mat_id_tensors(ctx, n_mats);
+        init_mul_mat_id_tensors(ctx, n_mats, skip);
     }
 
     bool checks_engagement() override { return true; }
@@ -16938,6 +16939,11 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
             test_cases.emplace_back(new test_mul_mat_id_cpy16(GGML_TYPE_Q5_1, tb, 4, 2, true, 512, n, 640));
         }
     }
+    // skipped slots (ids -1) on the GEMM: count_experts zeroes their rows in the f16 cast destination's geometry (q8_0, and q5_1
+    // with m % 256 != 0, which the stream refuses)
+    test_cases.emplace_back(new test_mul_mat_id_cpy16(GGML_TYPE_Q8_0, GGML_TYPE_F32, 8, 4, true,  512, 129, 640, true));
+    test_cases.emplace_back(new test_mul_mat_id_cpy16(GGML_TYPE_Q8_0, GGML_TYPE_F16, 8, 4, false, 512,  33, 640, true));
+    test_cases.emplace_back(new test_mul_mat_id_cpy16(GGML_TYPE_Q5_1, GGML_TYPE_F32, 8, 4, true,  384, 129, 640, true));
     if (env_opt_in("GGML_VK_TEST_REQUIRE_DOWN_STREAM")) {
         // the Flash-Next down (512 experts, 10 used, ub2048)
         test_cases.emplace_back(new test_mul_mat_id_cpy16(GGML_TYPE_Q5_1, GGML_TYPE_F16, 512, 10, true, 2560, 2048, 640));
