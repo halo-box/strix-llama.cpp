@@ -47,7 +47,8 @@ static bool ggml_hrx_fa_wide_rows(const ggml_tensor * op) {
 }
 
 static bool ggml_hrx_fa_selected(const ggml_tensor * op) {
-    return ggml_get_op_params_i32(op, GGML_FLASH_ATTN_EXT_HRX_QSA_PARAM) == GGML_FLASH_ATTN_EXT_HRX_QSA_MARKER;
+    const int32_t mode = ggml_get_op_params_i32(op, GGML_FLASH_ATTN_EXT_HRX_QSA_PARAM);
+    return mode == GGML_FLASH_ATTN_EXT_HRX_QSA_MARKER || mode == GGML_FLASH_ATTN_EXT_HRX_QSA_BITMAP_MARKER;
 }
 
 static bool ggml_hrx_fa_cache_v(const ggml_tensor * v, const ggml_tensor * packed, int64_t n_kv) {
@@ -113,7 +114,9 @@ bool ggml_hrx_supports_flash_attn_ext(const ggml_hrx_device_context * dev, const
             n_kv < 2048 || n_kv > 65536 || n_kv % 256 != 0 || !ggml_hrx_flash_attn_ext_use_wmma(dev, k, v) ||
             mask->ne[0] != n_kv || mask->ne[1] != q->ne[1] || mask->ne[2] != 1 || mask->ne[3] != 1 ||
             !ggml_is_contiguous(mask) || ids->type != GGML_TYPE_I32 || ids->ne[0] < 1 || ids->ne[0] > 4096 ||
-            ids->ne[1] != q->ne[1] || ids->ne[2] != 1 || ids->ne[3] != 1 || !ggml_is_contiguous(ids)) {
+            ids->ne[1] != q->ne[1] || ids->ne[2] != 1 || ids->ne[3] != 1 || !ggml_is_contiguous(ids) ||
+            (ggml_get_op_params_i32(op, GGML_FLASH_ATTN_EXT_HRX_QSA_PARAM) == GGML_FLASH_ATTN_EXT_HRX_QSA_BITMAP_MARKER &&
+             ids->ne[0] != n_kv/32)) {
             return false;
         }
     }
@@ -661,7 +664,9 @@ static bool ggml_hrx_flash_attn_ext_run(ggml_backend_hrx_context * ctx, const gg
         if (base_mask) {
             const size_t tile_bytes = (size_t) sparse_span * sizeof(int32_t);
             const size_t rows_offset = (tile_bytes + 255) / 256 * 256;
-            const size_t row_bytes = (size_t) row_span * sizeof(int32_t);
+            const bool bitmap_input = ggml_get_op_params_i32(node, GGML_FLASH_ATTN_EXT_HRX_QSA_PARAM) ==
+                                      GGML_FLASH_ATTN_EXT_HRX_QSA_BITMAP_MARKER;
+            const size_t row_bytes = bitmap_input ? 0 : (size_t) row_span * sizeof(int32_t);
             const size_t v_offset = (rows_offset + row_bytes + 255) / 256 * 256;
             const ggml_tensor * work = ggml_hrx_scratch(ctx, repack_v ? v_offset + v_bytes : rows_offset + row_bytes);
             if (work == nullptr) {
@@ -672,17 +677,31 @@ static bool ggml_hrx_flash_attn_ext_run(ggml_backend_hrx_context * ctx, const gg
             rows = *work;
             rows.data = (char *) work->data + rows_offset;
             rows.ne[0] = rows.nb[1] = rows.nb[2] = rows.nb[3] = row_bytes;
+            if (bitmap_input) {
+                rows = *node->src[6];
+            }
             bitmap = &tiles;
             ggml_hrx_kernel_desc bdesc;
             bdesc.file = "flash_attn/flash_attn_ext_qsa_selected_bitmaps.loom";
             bdesc.symbol = "ggml_qsa_selected_bitmaps";
-            std::vector<const ggml_tensor *> writes_maps = { &tiles, &rows };
+            std::vector<const ggml_tensor *> writes_maps = { &tiles };
+            if (!bitmap_input) {
+                writes_maps.push_back(&rows);
+            }
             const auto * old_writes = ctx->dispatch_writes;
             ctx->dispatch_writes = &writes_maps;
             const ggml_tensor * ids = node->src[6];
-            const bool ok = ggml_hrx_dispatch(ctx, ggml_hrx_get_kernel(ctx->device, bdesc), { n_x },
+            bool ok;
+            if (bitmap_input) {
+                bdesc.file = "flash_attn/flash_attn_ext_qsa_bitmap_tiles.loom";
+                bdesc.symbol = "ggml_qsa_bitmap_tiles";
+                ok = ggml_hrx_dispatch(ctx, ggml_hrx_get_kernel(ctx->device, bdesc), { n_x },
+                    { n_q, n_kv, row_words, sparse_words, row_span, sparse_span }, { ids, &tiles });
+            } else {
+                ok = ggml_hrx_dispatch(ctx, ggml_hrx_get_kernel(ctx->device, bdesc), { n_x },
                     { n_q, n_kv, ids->ne[0], row_words, sparse_words, row_span, sparse_span },
                     { mask, ids, &rows, &tiles });
+            }
             ctx->dispatch_writes = old_writes;
             if (!ok) {
                 return false;

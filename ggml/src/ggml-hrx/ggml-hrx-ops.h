@@ -53,6 +53,10 @@ bool ggml_hrx_op_sum_rows(ggml_backend_hrx_context * ctx, const ggml_tensor * no
 
 bool ggml_hrx_supports_argsort(const ggml_hrx_device_context * dev, const ggml_tensor * op);
 bool ggml_hrx_op_argsort(ggml_backend_hrx_context * ctx, const ggml_tensor * node);
+bool ggml_hrx_supports_qsa_rank_bitmap(const ggml_hrx_device_context * dev, const ggml_tensor * op);
+bool ggml_hrx_op_qsa_rank_bitmap(ggml_backend_hrx_context * ctx, const ggml_tensor * node);
+ggml_tensor * ggml_hrx_qsa_rank_bitmap(ggml_context * ctx, ggml_tensor * score, ggml_tensor * map, ggml_tensor * mask, bool visible);
+
 bool ggml_hrx_supports_top_k(const ggml_hrx_device_context * dev, const ggml_tensor * op);
 bool ggml_hrx_op_top_k(ggml_backend_hrx_context * ctx, const ggml_tensor * node);
 

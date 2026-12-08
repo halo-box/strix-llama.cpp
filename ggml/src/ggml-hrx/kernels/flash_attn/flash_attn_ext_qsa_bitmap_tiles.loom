@@ -1,0 +1,78 @@
+target.decl @ggml_wave32
+
+kernel.def target(@ggml_wave32) export("ggml_qsa_bitmap_tiles") @ggml_qsa_bitmap_tiles(%pairs: index) {
+  %one = index.constant 1 : index
+  %threads = index.constant 128 : index
+  kernel.launch.config workgroups(%pairs, %one, %one) workgroup_size(%threads, %one, %one) : index
+} launch(%n_q_in: index, %n_kv_in: index, %row_words_in: index, %tile_words_in: index, %row_span_in: index, %tile_span_in: index, %row_map: buffer, %tile_map: buffer) {
+  %n_q = index.assume %n_q_in [range(%n_q_in, 1, 32768)] : index
+  %n_kv = index.assume %n_kv_in [range(%n_kv_in, 2048, 65536), multiple_of(%n_kv_in, 256)] : index
+  %row_words = index.assume %row_words_in [range(%row_words_in, 64, 2048)] : index
+  %tile_words = index.assume %tile_words_in [range(%tile_words_in, 4, 128)] : index
+  %rs = index.assume %row_span_in [range(%row_span_in, 1, 67108864)] : index
+  %ts = index.assume %tile_span_in [range(%tile_span_in, 1, 2097152)] : index
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c2 = index.constant 2 : index
+  %c16 = index.constant 16 : index
+  %c32 = index.constant 32 : index
+  %c128 = index.constant 128 : index
+  %zerob = index.constant 0 : offset
+  %zi = scalar.constant 0 : i32
+  %one_i = scalar.constant 1 : i32
+  %low = scalar.constant 65535 : i32
+  %high = scalar.constant 16 : i32
+  %t0 = kernel.workitem.id<x> : index
+  %t = index.assume %t0 [range(%t0, 0, 127)] : index
+  %pair = kernel.workgroup.id<x> : index
+  %q0 = index.mul %pair, %c2 : index
+  %q1 = index.add %q0, %c1 : index
+  %has_second = index.cmp ult, %q1, %n_q : index
+  %rows = buffer.view %row_map[%zerob] : buffer -> view<[%rs]xi32>
+  %rb0 = index.mul %q0, %row_words : index
+  %rb1 = index.add %rb0, %row_words : index
+
+  %subblocks = index.div %n_kv, %c16 : index
+  %padded_subblocks = index.mul %tile_words, %c32 : index
+  %last_word = index.sub %row_words, %c1 : index
+  %tiles = buffer.view %tile_map[%zerob] : buffer -> view<[%ts]xi32>
+  %tb = index.mul %pair, %tile_words : index
+  scf.for %sb = [%t to %padded_subblocks step %c128] {
+    %within = index.cmp ult, %sb, %subblocks : index
+    %word0 = index.div %sb, %c2 : index
+    %word1_safe = scf.select %within, %word0, %last_word : index
+    %word = index.assume %word1_safe [range(%word1_safe, 0, 2047)] : index
+    %ro0 = index.add %rb0, %word : index
+    %r0i = index.assume %ro0 [range(%ro0, 0, 50331647), lt(%ro0, %rs)] : index
+    %r0 = view.load %rows[%r0i] : view<[%rs]xi32> -> i32
+    %r1 = scf.if %has_second -> (i32) {
+      %ro1 = index.add %rb1, %word : index
+      %r1i = index.assume %ro1 [range(%ro1, 0, 50331647), lt(%ro1, %rs)] : index
+      %x = view.load %rows[%r1i] : view<[%rs]xi32> -> i32
+      scf.yield %x : i32
+    } else {
+      scf.yield %zi : i32
+    }
+    %joined = scalar.ori %r0, %r1 : i32
+    %parity = index.rem %sb, %c2 : index
+    %upper = index.cmp ne, %parity, %c0 : index
+    %hi = scalar.shrui %joined, %high : i32
+    %lo = scalar.andi %joined, %low : i32
+    %bits = scf.select %upper, %hi, %lo : i32
+    %live = scalar.cmpi ne, %bits, %zi : i32
+    %lane = index.rem %sb, %c32 : index
+    %lane_i = index.cast %lane : index to i32
+    %single = scalar.shli %one_i, %lane_i : i32
+    %bit = scf.select %live, %single, %zi : i32
+    %v = scf.select %within, %bit, %zi : i32
+    %class = kernel.subgroup.reduce<ori> %v : i32
+    %first = index.cmp eq, %lane, %c0 : index
+    scf.if %first {
+      %word_tile = index.div %sb, %c32 : index
+      %tw0 = index.add %tb, %word_tile : index
+      %tw = index.assume %tw0 [range(%tw0, 0, 2097151), lt(%tw0, %ts)] : index
+      view.store %class, %tiles[%tw] : i32, view<[%ts]xi32>
+    }
+  }
+  kernel.return
+}

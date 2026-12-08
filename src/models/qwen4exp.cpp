@@ -30,6 +30,7 @@
 static bool    qwen4exp_last_attn_trim();
 static int64_t qwen4exp_query_strip(int64_t n_tokens, int64_t n_stream);
 static int64_t qwen4exp_score_strip(int64_t n_tokens, int64_t n_stream, int64_t n_blocks, int64_t n_idx_h);
+static constexpr int qsa_graph_bitmap_slot = GGML_MAX_OP_PARAMS/sizeof(int32_t) - 3;
 
 // the PLE row gather of a batch, defined below set_input
 static void qwen4exp_ple_gather_sync(const llama_model_qwen4exp & pmodel, const int32_t * idx, size_t n_rows, float * dst);
@@ -1837,6 +1838,37 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_top_k(
             n_stream == 1 && n_tps >= 127 && cparams.flash_attn && cparams.offload_kqv &&
             reg && std::strcmp(ggml_backend_reg_name(reg), "HRX") == 0;
 
+    using rank_bitmap_fn = ggml_tensor * (*)(ggml_context *, ggml_tensor *, ggml_tensor *, ggml_tensor *, bool);
+    rank_bitmap_fn rank_bitmap = nullptr;
+    const char * exact_mode = std::getenv("GGML_HRX_QSA_EXACT_BITMAP");
+    const char * selected_mode = std::getenv("GGML_HRX_QSA_SELECTED_SCHEDULE");
+    const auto * attn = mctx_hyb->get_attn();
+    if (exact_mode && std::strcmp(exact_mode, "1") == 0 && selected_mode && std::strcmp(selected_mode, "1") == 0 &&
+        !tail_idxs && keep_index_on_hrx && blk_bias && r == 4 && hparams.indexer_top_k == 2048 &&
+        n_kv >= 8192 && n_kv <= 49152 && n_kv % 256 == 0 && n_blocks <= 16384 &&
+        strip >= 128 && strip <= 512 && (n_tps % strip == 0 || n_tps % strip >= 128) && q_first == 0 &&
+        cparams.causal_attn && !hparams.attn_soft_cap && hparams.f_max_alibi_bias == 0.0f &&
+        n_tps >= 128 && n_tps <= 32768 && kq_mask->type == GGML_TYPE_F16 && ggml_is_contiguous(kq_mask) &&
+        attn && attn->get_n_kv() == n_kv && attn->type_k() == GGML_TYPE_F16 && attn->type_v() == GGML_TYPE_F16 &&
+        hparams.n_embd_head_k() == 256 && hparams.n_embd_head_v() == 256 && hparams.n_head(il) == 8*hparams.n_head_kv(il)) {
+        rank_bitmap = reinterpret_cast<rank_bitmap_fn>(ggml_backend_reg_get_proc_address(reg, "ggml_backend_hrx_qsa_rank_bitmap"));
+        if (rank_bitmap) {
+            auto * probe_q = ggml_new_tensor_3d(ctx0, GGML_TYPE_F32, 256, n_tps, hparams.n_head(il));
+            auto * probe_k = ggml_permute(ctx0, attn->get_k(ctx0, il), 0, 2, 1, 3);
+            auto * v_raw = attn->get_v(ctx0, il);
+            auto * probe_v = ggml_permute(ctx0, v_raw, 0, 2, 1, 3);
+            if (v_raw->nb[1] > v_raw->nb[2]) {
+                probe_v = ggml_transpose(ctx0, probe_v);
+            }
+            auto * probe = ggml_flash_attn_ext(ctx0, probe_q, probe_k, probe_v, kq_mask, 1.0f, 0.0f, 0.0f);
+            probe->src[6] = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, n_kv/32, n_tps);
+            probe->op_params[GGML_FLASH_ATTN_EXT_HRX_QSA_PARAM] = GGML_FLASH_ATTN_EXT_HRX_QSA_BITMAP_MARKER;
+            if (!ggml_backend_dev_supports_op(dev, probe)) {
+                rank_bitmap = nullptr;
+            }
+        }
+    }
+
     std::vector<ggml_tensor *> selected;
     for (int64_t first = q_first; first < n_tps; first += strip) {
         const int64_t n_query = std::min(strip, n_tps - first);
@@ -1920,7 +1952,15 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_top_k(
             continue;
         }
 
-        // every token of a block gets the block score; the budget is whole blocks, so top-k cuts on a block boundary
+        if (rank_bitmap) {
+            auto * bitmap = rank_bitmap(ctx0, score, inp->cell_blk, query_mask, true);
+            GGML_ASSERT(ggml_backend_dev_supports_op(dev, bitmap));
+            cb(bitmap, "indexer_bitmap", il);
+            qwen4exp_append_strip(ctx0, gf, selected, bitmap);
+            continue;
+        }
+
+        // Every cell of a block starts with the same score before applying the cell mask.
         ggml_tensor * expanded = ggml_get_rows(ctx0,
                 ggml_cont(ctx0, ggml_permute(ctx0, score, 1, 0, 2, 3)), inp->cell_blk);
         expanded = ggml_cont(ctx0, ggml_permute(ctx0, expanded, 1, 0, 2, 3));
@@ -1950,6 +1990,10 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_top_k(
         qwen4exp_append_strip(ctx0, gf, selected, top_k);
     }
     ggml_tensor * top_k = qwen4exp_finish_strips(ctx0, gf, selected);
+    // Mark the representation on the graph value, not by guessing from its width.
+    if (rank_bitmap) {
+        top_k->op_params[qsa_graph_bitmap_slot] = GGML_FLASH_ATTN_EXT_HRX_QSA_BITMAP_MARKER;
+    }
 
     return top_k;
 }
@@ -2027,6 +2071,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
         return cur;
     }
 
+    const bool bitmap_ids = top_k->op_params[qsa_graph_bitmap_slot] == GGML_FLASH_ATTN_EXT_HRX_QSA_BITMAP_MARKER;
     const char * selected_mode = std::getenv("GGML_HRX_QSA_SELECTED_SCHEDULE");
     if (selected_mode && std::strcmp(selected_mode, "1") == 0 && cparams.flash_attn && cparams.offload_kqv &&
         q_cur->ne[3] == 1 && q_cur->ne[2] >= 127 && q_cur->ne[2] <= 32768 && !hparams.attn_soft_cap &&
@@ -2048,9 +2093,14 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
                 v = ggml_transpose(ctx0, v);
             }
             ggml_tensor * fa = ggml_flash_attn_ext(ctx0, q, k, v, kq_mask, kq_scale, 0.0f, 0.0f);
-            ggml_flash_attn_ext_add_top_k(fa, top_k, 0);
+            if (bitmap_ids) {
+                fa->src[6] = top_k;
+            } else {
+                ggml_flash_attn_ext_add_top_k(fa, top_k, 0);
+            }
             ggml_prec_set_acc(fa, GGML_PREC_F32);
-            fa->op_params[GGML_FLASH_ATTN_EXT_HRX_QSA_PARAM] = GGML_FLASH_ATTN_EXT_HRX_QSA_MARKER;
+            fa->op_params[GGML_FLASH_ATTN_EXT_HRX_QSA_PARAM] =
+                bitmap_ids ? GGML_FLASH_ATTN_EXT_HRX_QSA_BITMAP_MARKER : GGML_FLASH_ATTN_EXT_HRX_QSA_MARKER;
             fa->src[7] = packed_v;
             if (supports(dev, fa)) {
                 for (int i = 0; i < ggml_backend_sched_get_n_backends(sched); ++i) {
@@ -2071,6 +2121,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
         }
     }
 
+    GGML_ASSERT(!bitmap_ids);
     const auto mask_device = model.dev_layer(il);
     if (cparams.flash_attn && cparams.offload_kqv && kq_mask->type == GGML_TYPE_F16 &&
         top_k->ne[2] == 1 && kq_mask->ne[2] == 1 && kq_mask->ne[3] == 1 &&
