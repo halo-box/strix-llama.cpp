@@ -584,6 +584,93 @@ kernel.def target(@ggml_wave32) export("ggml_mmid_cpu_exact_sparse") @ggml_mmid_
   kernel.return
 }
 
+kernel.def target(@ggml_wave32) export("ggml_mmid_q5_wide_swiglu_sparse") @ggml_mmid_q5_wide_swiglu_sparse(%m: index, %records: index) {
+  %c1 = index.constant 1 : index
+  %c31 = index.constant 31 : index
+  %c32 = index.constant 32 : index
+  %c256 = index.constant 256 : index
+  %r = index.add %m, %c31 : index
+  %gx = index.div %r, %c32 : index
+  kernel.launch.config workgroups(%gx, %records, %c1) workgroup_size(%c256, %c1, %c1) : index
+} launch(%m_in: index, %n_k_in: index, %n_as_in: index, %n_ids_in: index, %ne11_in: index, %records_in: index, %n_routes_in: index, %w_s1_in: index, %w_s2_in: index, %d_s1_in: index, %d_s2_in: index, %hist_words_in: index, %q_words_in: index, %tiled_min_in: index, %i_s0_in: index, %i_s1_in: index, %i_span_in: index, %weight: buffer, %up_weight: buffer, %ids: buffer, %scratch: buffer, %dst: buffer) {
+  %m = index.assume %m_in [range(%m_in, 1, 2147483647)] : index
+  %n_k = index.assume %n_k_in [range(%n_k_in, 1, 32)] : index
+  %n_as = index.assume %n_as_in [range(%n_as_in, 1, 1023)] : index
+  %n_ids = index.assume %n_ids_in [range(%n_ids_in, 1, 65535)] : index
+  %ne11 = index.assume %ne11_in [range(%ne11_in, 1, 2147483647)] : index
+  %records = index.assume %records_in [range(%records_in, 1, 65535)] : index
+  %n_routes = index.assume %n_routes_in [range(%n_routes_in, 1, 524288)] : index
+  %w_s1 = index.assume %w_s1_in [range(%w_s1_in, 0, 2147483647)] : index
+  %w_s2 = index.assume %w_s2_in [range(%w_s2_in, 0, 2147483647)] : index
+  %i_s0 = index.assume %i_s0_in [range(%i_s0_in, 0, 2147483647)] : index
+  %i_s1 = index.assume %i_s1_in [range(%i_s1_in, 0, 2147483647)] : index
+  %i_span = index.assume %i_span_in [range(%i_span_in, 1, 2147483647)] : index
+  %d_s1 = index.assume %d_s1_in [range(%d_s1_in, 0, 2147483647)] : index
+  %d_s2 = index.assume %d_s2_in [range(%d_s2_in, 0, 2147483647)] : index
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c2 = index.constant 2 : index
+  %c8 = index.constant 8 : index
+  %c16 = index.constant 16 : index
+  %c32 = index.constant 32 : index
+  %b0 = index.constant 0 : offset
+  %b4 = index.constant 4 : offset
+  %table_off = index.constant 16 : offset
+  %hist_words = index.assume %hist_words_in [range(%hist_words_in, 1, 1048576)] : index
+  %h_off = index.scale %hist_words, %b4 : index, offset -> offset
+  %q_words = index.assume %q_words_in [range(%q_words_in, 1, 1048576)] : index
+  %q_off = index.scale %q_words, %b4 : index, offset -> offset
+  %tiled_min = index.cast %tiled_min_in : index to i32
+  %head = buffer.view %scratch[%b0] : buffer -> view<1xi32>
+  %wide_flag = config.get @ggml.mul_mat_id.q5_route32 : index
+  %wide = index.cmp ne, %wide_flag, %c0 : index
+  %tile = scf.select %wide, %c32, %c16 : index
+  %table_width = index.add %tile, %c2 : index
+  %table = buffer.view %scratch[%table_off] : buffer -> view<[%records]x[%table_width]xi32>
+  %hist = buffer.view %scratch[%h_off] : buffer -> view<[%n_as]xi32>
+  %total32 = view.load %head[%c0] : view<1xi32> -> i32
+  %total = index.cast %total32 : i32 to index
+  %rec0 = kernel.workgroup.id<y> : index
+  %rec = index.assume %rec0 [lt(%rec0, %records)] : index
+  %record_live = index.cmp ult, %rec, %total : index
+  scf.if %record_live {
+    %expert32 = view.load %table[%rec, %c0] : view<[%records]x[%table_width]xi32> -> i32
+    %expert = index.cast %expert32 : i32 to index
+    %valid = index.cmp ult, %expert, %n_as : index
+    %sparse = scf.if %valid -> (i1) {
+      %e = index.assume %expert [lt(%expert, %n_as)] : index
+      %count = view.load %hist[%e] : view<[%n_as]xi32> -> i32
+      %light = scalar.cmpi slt, %count, %tiled_min : i32
+      scf.yield %light : i1
+    } else {
+      %skip_ids = scalar.constant 1 : i1
+      scf.yield %skip_ids : i1
+    }
+    scf.if %sparse {
+      %live32 = view.load %table[%rec, %c1] : view<[%records]x[%table_width]xi32> -> i32
+      %live0 = index.cast %live32 : i32 to index
+      %live = index.min %live0, %tile : index
+      %gx = kernel.workgroup.id<x> : index
+      %t0 = kernel.workitem.id<x> : index
+      %t = index.assume %t0 [range(%t0, 0, 255)] : index
+      %rr = index.div %t, %c8 : index
+      %r_base = index.mul %gx, %c32 : index
+      %row = index.add %r_base, %rr : index
+      %lane = index.rem %t, %c8 : index
+      scf.for %i = [%c0 to %live step %c1] {
+        %at = index.add %i, %c2 : index
+        %raw = view.load %table[%rec, %at] : view<[%records]x[%table_width]xi32> -> i32
+        %route = index.cast %raw : i32 to index
+        %route_valid = index.cmp ult, %route, %n_routes : index
+        scf.if %route_valid {
+          func.call @ggml_q5_exact_glu_row(%m, %n_k, %n_as, %n_ids, %ne11, %w_s1, %w_s2, %i_s0, %i_s1, %i_span, %d_s1, %d_s2, %h_off, %q_off, %tiled_min, %route, %row, %lane, %weight, %up_weight, %ids, %scratch, %dst) : (index, index, index, index, index, index, index, index, index, index, index, index, offset, offset, i32, index, index, index, buffer, buffer, buffer, buffer, buffer)
+        }
+      }
+    }
+  }
+  kernel.return
+}
+
 kernel.def target(@ggml_wave32) export("ggml_q5_exact_pair_routes") @ggml_q5_exact_pair_routes() {
   %one = index.constant 1 : index
   %wg = index.constant 32 : index
