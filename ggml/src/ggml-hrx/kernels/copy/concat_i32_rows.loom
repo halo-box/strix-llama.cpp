@@ -1,0 +1,40 @@
+config.decl @ggml.elementwise.wg_size : %value: index where [range(%value, 64, 1024), multiple_of(%value, 64)]
+target.decl @ggml_wave64
+
+kernel.def target(@ggml_wave64) export("ggml_concat_i32_rows") @ggml_concat_i32_rows(%count: index) {
+  %one = index.constant 1 : index
+  %wg = config.get @ggml.elementwise.wg_size : index
+  %round = index.sub %wg, %one : index
+  %rounded = index.add %count, %round : index
+  %groups = index.div %rounded, %wg : index
+  kernel.launch.config workgroups(%groups, %one, %one) workgroup_size(%wg, %one, %one) : index
+} launch(%n_in: index, %na_in: index, %nb_in: index, %a: buffer, %b: buffer, %out: buffer) {
+  %n = index.assume %n_in [range(%n_in, 2, 2147482623)] : index
+  %na = index.assume %na_in [range(%na_in, 1, 2147482622)] : index
+  %nb = index.assume %nb_in [range(%nb_in, 1, 2147482622)] : index
+  %wg = config.get @ggml.elementwise.wg_size : index
+  %group = kernel.workgroup.id<x> : index
+  %lane = kernel.workitem.id<x> : index
+  %base = index.mul %group, %wg : index
+  %i = index.add %base, %lane : index
+  %in_bounds = index.cmp ult, %i, %n : index
+  %zero = index.constant 0 : offset
+  scf.if %in_bounds {
+    %from_a = index.cmp ult, %i, %na : index
+    %dst = buffer.view %out[%zero] : buffer -> view<[%n]xi32>
+    scf.if %from_a {
+      %a_view = buffer.view %a[%zero] : buffer -> view<[%na]xi32>
+      %x = view.load %a_view[%i] : view<[%na]xi32> -> i32
+      view.store %x, %dst[%i] : i32, view<[%n]xi32>
+    } else {
+      %j = index.sub %i, %na : index
+      %from_b = index.cmp ult, %j, %nb : index
+      scf.if %from_b {
+        %b_view = buffer.view %b[%zero] : buffer -> view<[%nb]xi32>
+        %x = view.load %b_view[%j] : view<[%nb]xi32> -> i32
+        view.store %x, %dst[%i] : i32, view<[%n]xi32>
+      }
+    }
+  }
+  kernel.return
+}

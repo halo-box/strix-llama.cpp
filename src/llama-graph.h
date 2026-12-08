@@ -1401,7 +1401,8 @@ struct llm_graph_context {
                 int64_t   n_kv_raw = 0,
                    bool   causal_prefix = false,
             ggml_tensor * bias_table = nullptr,
-            ggml_tensor * bias_indices = nullptr) const;
+            ggml_tensor * bias_indices = nullptr,
+            ggml_tensor * packed_v = nullptr) const;
 
     llm_graph_input_attn_no_cache * build_attn_inp_no_cache() const;
 

@@ -1,5 +1,9 @@
 target.decl @ggml_wave64
 
+config.decl @ggml.flash_attn.qsa_narrow_packed_v : %value: index where [range(%value, 0, 1)]
+
+config.decl @ggml.flash_attn.qsa_narrow_fixed : %value: index where [range(%value, 0, 1)]
+
 config.decl @ggml.flash_attn.wide_rows : %value: index where [range(%value, 0, 1)]
 
 // 1 means that the node has an indexed bias (motifs/fa_bias.loom). Thus the kernels without it do not load the bias.
@@ -67,6 +71,31 @@ func.def inline @ggml_hrx_fa_mask4(%m_view: view<[%m_span]xf16>, %m_span: index,
   %mk3 = func.call @ggml_hrx_fa_mask1(%m_view, %m_span, %mask_on, %v3, %mb, %tok3) : (view<[%m_span]xf16>, index, i1, i1, index, index) -> (f32)
   %mv = vector.from_elements %mk0, %mk1, %mk2, %mk3 : vector<4xf32>
   func.return %mv : vector<4xf32>
+}
+
+func.def inline @ggml_hrx_fa_narrow_mask4(%mask: buffer, %span: index, %rv: i1, %mb: index, %win: index, %kv0: index, %tq: index, %fixed: i1) -> (vector<4xf32>) {
+  %c4 = index.constant 4 : index
+  %half = index.constant 2 : offset
+  %zero = index.constant 0 : index
+  %tok = index.add %win, %tq : index
+  %raw = index.add %mb, %tok : index
+  %last = index.sub %span, %c4 : index
+  %ilimit = index.min %raw, %last : index
+  %i0 = scf.select %fixed, %raw, %ilimit : index
+  %i = index.assume %i0 [range(%i0, 0, 2147483643), multiple_of(%i0, 4), le(%i0, %last)] : index
+  %off = index.scale %i, %half : index, offset -> offset
+  %aligned = buffer.assume.alignment %mask {minimum_alignment = 8} : buffer
+  %tile = buffer.view %aligned[%off] : buffer -> view<4xf16>
+  %h = vector.load %tile[%zero] : view<4xf16> -> vector<4xf16>
+  %f = vector.extf %h : vector<4xf16> to vector<4xf32>
+  %win_ok = index.cmp eq, %win, %kv0 : index
+  %ok_bound = scalar.andi %rv, %win_ok : i1
+  %ok_true = scalar.constant true : i1
+  %ok = scf.select %fixed, %ok_true, %ok_bound : i1
+  %keep = vector.splat %ok : vector<4xi1>
+  %no = vector.splatf -1e+30 : vector<4xf32>
+  %out = vector.select %keep, %f, %no : vector<4xf32>
+  func.return %out : vector<4xf32>
 }
 
 // mask4 with the indexed bias added to the valid tokens. ib and tb are the bias rows of the lane's query and head.
@@ -177,13 +206,28 @@ kernel.def target(@ggml_wave64) export("ggml_flash_attn_ext_f32_f16_wmma") @ggml
   kernel.launch.config workgroups(%wg_x, %wg_y, %n_z) workgroup_size(%wg_size, %one, %one) : index
 } launch(%n_q_in: index, %n_head_in: index, %d_k_in: index, %d_v_in: index, %n_kv_in: index, %hg_in: index, %ratio_in: index, %r3_in: index, %q_s1_in: index, %q_s2_in: index, %q_s3_in: index, %q_span_in: index, %k_s1_in: index, %k_s2_in: index, %k_s3_in: index, %v_s1_in: index, %v_s2_in: index, %v_s3_in: index, %has_mask: index, %m_ne2_in: index, %m_ne3_in: index, %m_s1_in: index, %m_s2_in: index, %m_s3_in: index, %m_span_in: index, %dst_span_in: index, %scale_bits: index, %n_split_in: index, %chunk_in: index, %part_span_in: index, %has_sinks: index, %s_span_in: index, %n_bins_in: index, %i_s1_in: index, %t_span_in: index, %i_span_in: index, %bs_s1_in: index, %bs_s2_in: index, %bs_span_in: index, %q: buffer, %k: buffer, %v: buffer, %mask: buffer, %sinks: buffer, %dst: buffer, %part: buffer, %bias_t: buffer, %bias_i: buffer, %bias_s: buffer) {
   // The caller checks these ranges and the K/V alignment.
-  %n_q = index.assume %n_q_in [range(%n_q_in, 1, 2147483647)] : index
-  %n_head = index.assume %n_head_in [range(%n_head_in, 1, 2147483647)] : index
-  %d_k = index.assume %d_k_in [range(%d_k_in, 16, 256), multiple_of(%d_k_in, 16)] : index
-  %d_v = index.assume %d_v_in [range(%d_v_in, 16, 256), multiple_of(%d_v_in, 16)] : index
+  %fixed0 = index.constant 0 : index
+  %fixed_cfg = config.get @ggml.flash_attn.qsa_narrow_fixed : index
+  %fixed = index.cmp ne, %fixed_cfg, %fixed0 : index
+  %fixed_n_q = index.constant 2 : index
+  %actual_n_q = scf.select %fixed, %fixed_n_q, %n_q_in : index
+  %n_q = index.assume %actual_n_q [range(%actual_n_q, 1, 2147483647)] : index
+  %fixed_n_head = index.constant 16 : index
+  %actual_n_head = scf.select %fixed, %fixed_n_head, %n_head_in : index
+  %n_head = index.assume %actual_n_head [range(%actual_n_head, 1, 2147483647)] : index
+  %fixed_d_k = index.constant 256 : index
+  %actual_d_k = scf.select %fixed, %fixed_d_k, %d_k_in : index
+  %d_k = index.assume %actual_d_k [range(%actual_d_k, 16, 256), multiple_of(%actual_d_k, 16)] : index
+  %fixed_d_v = index.constant 256 : index
+  %actual_d_v = scf.select %fixed, %fixed_d_v, %d_v_in : index
+  %d_v = index.assume %actual_d_v [range(%actual_d_v, 16, 256), multiple_of(%actual_d_v, 16)] : index
   %n_kv = index.assume %n_kv_in [range(%n_kv_in, 16, 2147483647)] : index
-  %hg = index.assume %hg_in [range(%hg_in, 1, 16)] : index
-  %ratio = index.assume %ratio_in [range(%ratio_in, 1, 2147483647)] : index
+  %fixed_hg = index.constant 8 : index
+  %actual_hg = scf.select %fixed, %fixed_hg, %hg_in : index
+  %hg = index.assume %actual_hg [range(%actual_hg, 1, 16)] : index
+  %fixed_ratio = index.constant 8 : index
+  %actual_ratio = scf.select %fixed, %fixed_ratio, %ratio_in : index
+  %ratio = index.assume %actual_ratio [range(%actual_ratio, 1, 2147483647)] : index
   %r3 = index.assume %r3_in [range(%r3_in, 1, 2147483647)] : index
   %q_s1 = index.assume %q_s1_in [range(%q_s1_in, 0, 2147483647)] : index
   %q_s2 = index.assume %q_s2_in [range(%q_s2_in, 0, 2147483647)] : index
@@ -195,8 +239,12 @@ kernel.def target(@ggml_wave64) export("ggml_flash_attn_ext_f32_f16_wmma") @ggml
   %v_s1 = index.assume %v_s1_in [range(%v_s1_in, 0, 16777216), multiple_of(%v_s1_in, 8)] : index
   %v_s2 = index.assume %v_s2_in [range(%v_s2_in, 0, 2147483647), multiple_of(%v_s2_in, 8)] : index
   %v_s3 = index.assume %v_s3_in [range(%v_s3_in, 0, 2147483647), multiple_of(%v_s3_in, 8)] : index
-  %m_ne2 = index.assume %m_ne2_in [range(%m_ne2_in, 1, 2147483647)] : index
-  %m_ne3 = index.assume %m_ne3_in [range(%m_ne3_in, 1, 2147483647)] : index
+  %fixed_m_ne2 = index.constant 1 : index
+  %actual_m_ne2 = scf.select %fixed, %fixed_m_ne2, %m_ne2_in : index
+  %m_ne2 = index.assume %actual_m_ne2 [range(%actual_m_ne2, 1, 2147483647)] : index
+  %fixed_m_ne3 = index.constant 1 : index
+  %actual_m_ne3 = scf.select %fixed, %fixed_m_ne3, %m_ne3_in : index
+  %m_ne3 = index.assume %actual_m_ne3 [range(%actual_m_ne3, 1, 2147483647)] : index
   %m_s1 = index.assume %m_s1_in [range(%m_s1_in, 0, 2147483647)] : index
   %m_s2 = index.assume %m_s2_in [range(%m_s2_in, 0, 2147483647)] : index
   %m_s3 = index.assume %m_s3_in [range(%m_s3_in, 0, 2147483647)] : index
@@ -317,12 +365,15 @@ kernel.def target(@ggml_wave64) export("ggml_flash_attn_ext_f32_f16_wmma") @ggml
   %ml_view = buffer.view %lds[%ml_off] : buffer -> view<16x32xf32>
 
   %h0 = index.mul %group, %hg : index
-  %p0 = index.mul %tile, %c16 : index
+  %actual_p0 = index.mul %tile, %c16 : index
+  %p0 = scf.select %fixed, %fixed0, %actual_p0 : index
   %ik2 = index.div %h0, %ratio : index
   %ik3 = index.div %iq3, %r3 : index
   %im3 = index.rem %iq3, %m_ne3 : index
-  %q_o3 = index.mul %iq3, %q_s3 : index
-  %m_o3 = index.mul %im3, %m_s3 : index
+  %actual_q_o3 = index.mul %iq3, %q_s3 : index
+  %q_o3 = scf.select %fixed, %fixed0, %actual_q_o3 : index
+  %actual_m_o3 = index.mul %im3, %m_s3 : index
+  %m_o3 = scf.select %fixed, %fixed0, %actual_m_o3 : index
 
   %st_in = index.cmp ult, %t, %c256 : index
   scf.if %st_in {
@@ -371,7 +422,9 @@ kernel.def target(@ggml_wave64) export("ggml_flash_attn_ext_f32_f16_wmma") @ggml
   %row_tok = index.div %row_p, %hg : index
   %row_hl = index.rem %row_p, %hg : index
   %row_head = index.add %h0, %row_hl : index
-  %rv = index.cmp ult, %row_tok, %n_q : index
+  %rv_base = index.cmp ult, %row_tok, %n_q : index
+  %on_fixed = scalar.constant true : i1
+  %rv = scf.select %fixed, %on_fixed, %rv_base : i1
   %row_im2 = index.rem %row_head, %m_ne2 : index
   %mb_t = index.mul %row_tok, %m_s1 : index
   %mb_h = index.mul %row_im2, %m_s2 : index
@@ -427,13 +480,19 @@ kernel.def target(@ggml_wave64) export("ggml_flash_attn_ext_f32_f16_wmma") @ggml
   }
 
   %k_o2 = index.mul %ik2, %k_s2 : index
-  %k_o3 = index.mul %ik3, %k_s3 : index
+  %actual_k_o3 = index.mul %ik3, %k_s3 : index
+  %k_o3 = scf.select %fixed, %fixed0, %actual_k_o3 : index
   %k_head = index.add %k_o2, %k_o3 : index
   %v_o2 = index.mul %ik2, %v_s2 : index
-  %v_o3 = index.mul %ik3, %v_s3 : index
+  %actual_v_o3 = index.mul %ik3, %v_s3 : index
+  %v_o3 = scf.select %fixed, %fixed0, %actual_v_o3 : index
   %v_head = index.add %v_o2, %v_o3 : index
   %k_layout = encoding.layout.strided [%k_s1, 1] : encoding<layout>
-  %v_layout = encoding.layout.strided [%v_s1, 1] : encoding<layout>
+  %v_pack = config.get @ggml.flash_attn.qsa_narrow_packed_v : index
+  %v_packed = index.cmp ne, %v_pack, %c0 : index
+  %v_row_pitch = scf.select %v_packed, %c1, %v_s1 : index
+  %v_ch_pitch = scf.select %v_packed, %c16, %c1 : index
+  %v_layout = encoding.layout.strided [%v_row_pitch, %v_ch_pitch] : encoding<layout>
   %dk_last = index.sub %d_k, %c15 : index
   %dk_top = index.sub %d_k, %c16 : index
   %c48 = index.constant 48 : index
@@ -450,7 +509,13 @@ kernel.def target(@ggml_wave64) export("ggml_flash_attn_ext_f32_f16_wmma") @ggml
     %mvb = func.call @ggml_hrx_fa_mask4_bias(%m_view, %m_span, %mask_on, %rv, %mb, %win_first, %kv0_first, %tq, %t_view, %t_span, %i_view, %i_span, %n_bins, %ib, %tb, %s_row) : (view<[%m_span]xf16>, index, i1, i1, index, index, index, index, view<[%t_span]xf32>, index, view<[%i_span]xi32>, index, index, index, index, f32) -> (vector<4xf32>)
     scf.yield %mvb : vector<4xf32>
   } else {
-    %mvp = func.call @ggml_hrx_fa_mask4(%m_view, %m_span, %mask_on, %rv, %mb, %win_first, %kv0_first, %tq) : (view<[%m_span]xf16>, index, i1, i1, index, index, index, index) -> (vector<4xf32>)
+    %mvp = scf.if %fixed -> (vector<4xf32>) {
+      %hmask = func.call @ggml_hrx_fa_narrow_mask4(%mask_noalias, %m_span, %rv, %mb, %win_first, %kv0_first, %tq, %fixed) : (buffer, index, i1, index, index, index, index, i1) -> (vector<4xf32>)
+      scf.yield %hmask : vector<4xf32>
+    } else {
+      %generic = func.call @ggml_hrx_fa_mask4(%m_view, %m_span, %mask_on, %rv, %mb, %win_first, %kv0_first, %tq) : (view<[%m_span]xf16>, index, i1, i1, index, index, index, index) -> (vector<4xf32>)
+      scf.yield %generic : vector<4xf32>
+    }
     scf.yield %mvp : vector<4xf32>
   }
   %mv_last, %m_w, %l_w, %a0_f, %a1_f, %a2_f, %a3_f, %a4_f, %a5_f, %a6_f, %a7_f, %a8_f, %a9_f, %a10_f, %a11_f, %a12_f, %a13_f, %a14_f, %a15_f = scf.for %sb = [%sb_begin to %sb_end step %waves](%mv = %mv_first : vector<4xf32>, %m_run = %neg_large : f32, %l_run = %zero_f32 : f32, %a0 = %zero4 : vector<4xf32>, %a1 = %zero4 : vector<4xf32>, %a2 = %zero4 : vector<4xf32>, %a3 = %zero4 : vector<4xf32>, %a4 = %zero4 : vector<4xf32>, %a5 = %zero4 : vector<4xf32>, %a6 = %zero4 : vector<4xf32>, %a7 = %zero4 : vector<4xf32>, %a8 = %zero4 : vector<4xf32>, %a9 = %zero4 : vector<4xf32>, %a10 = %zero4 : vector<4xf32>, %a11 = %zero4 : vector<4xf32>, %a12 = %zero4 : vector<4xf32>, %a13 = %zero4 : vector<4xf32>, %a14 = %zero4 : vector<4xf32>, %a15 = %zero4 : vector<4xf32>) -> (vector<4xf32>, f32, f32, vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>) {
@@ -462,13 +527,34 @@ kernel.def target(@ggml_wave64) export("ggml_flash_attn_ext_f32_f16_wmma") @ggml
       %mvb = func.call @ggml_hrx_fa_mask4_bias(%m_view, %m_span, %mask_on, %rv, %mb, %win_n, %kv0_n, %tq, %t_view, %t_span, %i_view, %i_span, %n_bins, %ib, %tb, %s_row) : (view<[%m_span]xf16>, index, i1, i1, index, index, index, index, view<[%t_span]xf32>, index, view<[%i_span]xi32>, index, index, index, index, f32) -> (vector<4xf32>)
       scf.yield %mvb : vector<4xf32>
     } else {
-      %mvp = func.call @ggml_hrx_fa_mask4(%m_view, %m_span, %mask_on, %rv, %mb, %win_n, %kv0_n, %tq) : (view<[%m_span]xf16>, index, i1, i1, index, index, index, index) -> (vector<4xf32>)
+      %mvp = scf.if %fixed -> (vector<4xf32>) {
+        %hmask = func.call @ggml_hrx_fa_narrow_mask4(%mask_noalias, %m_span, %rv, %mb, %win_n, %kv0_n, %tq, %fixed) : (buffer, index, i1, index, index, index, index, i1) -> (vector<4xf32>)
+        scf.yield %hmask : vector<4xf32>
+      } else {
+        %generic = func.call @ggml_hrx_fa_mask4(%m_view, %m_span, %mask_on, %rv, %mb, %win_n, %kv0_n, %tq) : (view<[%m_span]xf16>, index, i1, i1, index, index, index, index) -> (vector<4xf32>)
+        scf.yield %generic : vector<4xf32>
+      }
       scf.yield %mvp : vector<4xf32>
     }
     // Skip the sub-block when all its mask values are -inf.
-    %lane_max = vector.reduce<maxnumf> %mv, %neg_large : vector<4xf32>, f32
-    %wave_max = kernel.subgroup.reduce<maxnumf> %lane_max : f32
-    %active = scalar.cmpf ogt, %wave_max, %neg_large : f32
+    %pred = scf.if %fixed -> (vector<4xi1>) {
+      %is_live = vector.cmpf ogt, %mv, %neg4 : vector<4xf32> -> vector<4xi1>
+      scf.yield %is_live : vector<4xi1>
+    } else {
+      %no_pred = vector.splati 0 : vector<4xi1>
+      scf.yield %no_pred : vector<4xi1>
+    }
+    %active = scf.if %fixed -> (i1) {
+      %no_mask = scalar.constant false : i1
+      %mask_on_lane = vector.reduce<ori> %pred, %no_mask : vector<4xi1>, i1
+      %any = kernel.subgroup.vote.any %mask_on_lane : i1
+      scf.yield %any : i1
+    } else {
+      %lane_max = vector.reduce<maxnumf> %mv, %neg_large : vector<4xf32>, f32
+      %wave_max = kernel.subgroup.reduce<maxnumf> %lane_max : f32
+      %active_old = scalar.cmpf ogt, %wave_max, %neg_large : f32
+      scf.yield %active_old : i1
+    }
     %m_o, %l_o, %o0, %o1, %o2, %o3, %o4, %o5, %o6, %o7, %o8, %o9, %o10, %o11, %o12, %o13, %o14, %o15 = scf.if %active -> (f32, f32, vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>) {
       %k1 = index.mul %win0, %k_s1 : index
       %k2 = index.add %k_head, %k1 : index
@@ -499,7 +585,12 @@ kernel.def target(@ggml_wave64) export("ggml_flash_attn_ext_f32_f16_wmma") @ggml
 
       %sv = vector.load %s_view[%row, %tq] : view<16x20xf32> -> vector<4xf32>
       %smask = vector.addf %sv, %mv : vector<4xf32>
-      %valid = vector.cmpf ogt, %mv, %neg4 : vector<4xf32> -> vector<4xi1>
+      %valid = scf.if %fixed -> (vector<4xi1>) {
+        scf.yield %pred : vector<4xi1>
+      } else {
+        %generic_pred = vector.cmpf ogt, %mv, %neg4 : vector<4xf32> -> vector<4xi1>
+        scf.yield %generic_pred : vector<4xi1>
+      }
       %sm = vector.select %valid, %smask, %neg4 : vector<4xf32>
       %lmax = vector.reduce<maxnumf> %sm, %neg_large : vector<4xf32>, f32
       %rmax = kernel.subgroup.reduce<maxnumf> %lmax {cluster_size = 4} : f32

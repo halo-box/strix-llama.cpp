@@ -1,6 +1,8 @@
 #include "ggml-hrx-ops.h"
 
 #include <climits>
+#include <cstdlib>
+#include <cstring>
 #include <string>
 
 // Values of a row that the kernel keeps in workgroup memory: 32 KB of keys and indices.
@@ -31,6 +33,15 @@ static bool ggml_hrx_top_k_dispatch(ggml_backend_hrx_context * ctx, bool in_pair
     ggml_hrx_kernel_desc desc;
     desc.file   = "sort/top_k_f32.loom";
     desc.symbol = "ggml_top_k_f32";
+    static const char * weight4 = std::getenv("GGML_HRX_QSA_TOP_K_WEIGHT4");
+    if (weight4 && std::strcmp(weight4, "1") == 0 && std::strcmp(ctx->device->arch->name, "gfx1151") == 0 &&
+        !in_pairs && !out_pairs && !lds && wg == 1024 && chunks == 1 && chunk == ne0 && k == 2051 &&
+        ne0 >= 8192 && ne0 <= 65536 && ne0 % 256 == 0 && rows >= 128 && rows <= 512 &&
+        ggml_is_matrix(src) && ggml_is_matrix(dst) && ggml_is_contiguous(src) && ggml_is_contiguous(dst) &&
+        src_span == rows * ne0 && dst_span == rows * k && !ggml_hrx_overlap(src, dst)) {
+        desc.file   = "sort/top_k_f32_weight4.loom";
+        desc.symbol = "ggml_top_k_f32_weight4";
+    }
     desc.config = {
         { "ggml.top_k.in_pairs", in_pairs ? "1" : "0" },
         { "ggml.top_k.out_pairs", out_pairs ? "1" : "0" },

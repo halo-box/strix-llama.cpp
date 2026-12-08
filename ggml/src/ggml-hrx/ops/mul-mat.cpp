@@ -274,7 +274,7 @@ static int64_t ggml_hrx_mul_mat_split_chunk(const ggml_hrx_device_context * dev,
     return ((k + n_split - 1) / n_split + 31) / 32 * 32;
 }
 
-static bool ggml_hrx_mul_mat_q8_staged(ggml_backend_hrx_context * ctx, const ggml_tensor * node, bool bf16, bool k32 = false) {
+static bool ggml_hrx_mul_mat_q8_staged(ggml_backend_hrx_context * ctx, const ggml_tensor * node, bool bf16, bool k32 = false, bool ragged = false) {
     const ggml_tensor * w = node->src[0];
     const ggml_tensor * x = node->src[1];
     const int64_t k = w->ne[0];
@@ -303,8 +303,8 @@ static bool ggml_hrx_mul_mat_q8_staged(ggml_backend_hrx_context * ctx, const ggm
         return ggml_hrx_dispatch(ctx, ggml_hrx_get_kernel(ctx->device, desc), { rows, tokens }, { k, rows, tokens, ggml_nelements(node) }, { w, stage, node });
     }
 
-    desc.file = "matmul/mul_mat_wmma_q8_0.loom";
-    desc.symbol = "ggml_mul_mat_wmma_q8_0_t256";
+    desc.file = ragged ? "matmul/mul_mat_wmma_q8_0_ragged.loom" : "matmul/mul_mat_wmma_q8_0.loom";
+    desc.symbol = ragged ? "ggml_mul_mat_wmma_q8_0_t256_ragged" : "ggml_mul_mat_wmma_q8_0_t256";
     return ggml_hrx_dispatch(ctx, ggml_hrx_get_kernel(ctx->device, desc), { rows, tokens, 1 },
         { k, rows, tokens, 1, 1, 1, (int64_t) (w->nb[1] / 2), 0, 0, (int64_t) (ggml_nbytes(w) / 2),
           1, k, 0, 0, vecs * 4, rows, 0, 0, ggml_nelements(node) }, { w, stage, node });
@@ -468,8 +468,14 @@ bool ggml_hrx_op_mul_mat(ggml_backend_hrx_context * ctx, const ggml_tensor * nod
         if (mode != nullptr && std::strcmp(mode, "bf16-k32") == 0) {
             return ggml_hrx_mul_mat_q8_staged(ctx, node, true, true);
         }
-        if (mode != nullptr && std::strcmp(mode, "f16") == 0 && x->ne[1] >= 2048 && x->ne[1] % 256 == 0 && w->ne[1] >= 2048) {
-            return ggml_hrx_mul_mat_q8_staged(ctx, node, false);
+        if (mode != nullptr && std::strcmp(mode, "f16") == 0 && x->ne[1] >= 2048 && w->ne[1] >= 2048) {
+            if (x->ne[1] % 256 == 0) {
+                return ggml_hrx_mul_mat_q8_staged(ctx, node, false);
+            }
+            const char * ragged = std::getenv("GGML_HRX_Q8_PREFILL_RAGGED_STAGE");
+            if (ragged && std::strcmp(ragged, "1") == 0) {
+                return ggml_hrx_mul_mat_q8_staged(ctx, node, false, false, true);
+            }
         }
     }
 
@@ -532,6 +538,23 @@ bool ggml_hrx_op_mul_mat(ggml_backend_hrx_context * ctx, const ggml_tensor * nod
         desc.config.push_back({ "ggml.mul_mat.vec_xs_workgroups", std::to_string(mv.xs_wg_per_cu * ctx->device->n_cu) });
         desc.config.push_back({ "ggml.mul_mat.vec_xs_depth", std::to_string(mv.xs_depth) });
         desc.config.push_back({ "ggml.mul_mat.vec_k_tail", k_tail ? "1" : "0" });
+        static const char * fixed_xs = std::getenv("GGML_HRX_Q8_XS_FIXED");
+        if (fixed_xs && (std::strcmp(fixed_xs, "1") == 0 || std::strcmp(fixed_xs, "2") == 0) &&
+            std::strcmp(ctx->device->arch->name, "gfx1151") == 0 && w->type == GGML_TYPE_Q8_0 &&
+            w->ne[0] == 4096 && w->ne[1] == 2048 && w->ne[2] == 1 && w->ne[3] == 1 &&
+            x->ne[0] == 4096 && x->ne[1] >= 1 && x->ne[1] <= 4 && x->ne[2] == 1 && x->ne[3] == 1 &&
+            node->ne[0] == 2048 && node->ne[1] == x->ne[1] && node->ne[2] == 1 && node->ne[3] == 1 &&
+            ggml_is_contiguous(w) && ggml_is_contiguous(x) && ggml_is_contiguous(node)) {
+            const int64_t target = mv.xs_wg_per_cu * ctx->device->n_cu;
+            const int64_t passes = *fixed_xs == '2' ? 8 : std::clamp<int64_t>((2048 + target - 1) / target, 4, 32);
+            desc.file = "matmul/mul_mat_vec_q8_k4096.loom";
+            desc.symbol = "ggml_mul_mat_vec_q8_k4096";
+            desc.config = {
+                { "ggml.mul_mat.vec_cols", std::to_string(x->ne[1]) },
+                { "ggml.mul_mat.vec_xs_depth", std::to_string(mv.xs_depth) },
+                { "ggml.mul_mat.vec_fixed_passes", std::to_string(passes) },
+            };
+        }
     }
     ggml_hrx_kernel * kernel = ggml_hrx_get_kernel(ctx->device, desc);
 
@@ -1050,9 +1073,18 @@ int ggml_hrx_fuse_qsa_v_append(ggml_backend_hrx_context * ctx, const ggml_cgraph
         return -1;
     }
     const ggml_tensor * store = g->nodes[j];
-    if (store->op != GGML_OP_SET_ROWS || ggml_get_op_params_i32(store, GGML_SET_ROWS_HRX_Q8_CACHE_PARAM) != 1 ||
+    const int marker = ggml_get_op_params_i32(store, GGML_SET_ROWS_HRX_Q8_CACHE_PARAM);
+    const bool packed = marker == GGML_SET_ROWS_HRX_FUSED_V_MARKER;
+    const char * mode = std::getenv("GGML_HRX_QSA_V_PROJECT_PACKED");
+    const bool wave = packed && mode && std::strcmp(mode, "2") == 0;
+    if (store->op != GGML_OP_SET_ROWS || (marker != 1 && (!packed || !mode || (!wave && std::strcmp(mode, "1") != 0))) ||
         store->type != GGML_TYPE_F16 || store->ne[0] != 512 || store->ne[2] != 1 || store->ne[3] != 1 ||
         !ggml_is_contiguous(store) || ggml_nbytes(store) / sizeof(ggml_fp16_t) >= INT_MAX) {
+        return -1;
+    }
+    const int64_t pack_rows = packed ? std::min<int64_t>(65536, store->ne[1] / 2) : 0;
+    const int64_t canonical_rows = store->ne[1] - pack_rows;
+    if (packed && (pack_rows < 2048 || pack_rows % 256 || canonical_rows > 131072 || canonical_rows % 256)) {
         return -1;
     }
     const ggml_tensor * src = store->src[0];
@@ -1077,8 +1109,10 @@ int ggml_hrx_fuse_qsa_v_append(ggml_backend_hrx_context * ctx, const ggml_cgraph
     }
 
     ggml_hrx_kernel_desc desc;
-    desc.file   = "matmul/mul_mat_wmma_qsa_v_append.loom";
-    desc.symbol = "ggml_mul_mat_wmma_qsa_v_append";
+    desc.file   = wave ? "matmul/mul_mat_wmma_qsa_v_append_packed_wave.loom" :
+                  packed ? "matmul/mul_mat_wmma_qsa_v_append_packed.loom" : "matmul/mul_mat_wmma_qsa_v_append.loom";
+    desc.symbol = wave ? "ggml_mul_mat_wmma_qsa_v_append_packed_wave" :
+                  packed ? "ggml_mul_mat_wmma_qsa_v_append_packed" : "ggml_mul_mat_wmma_qsa_v_append";
     desc.libs   = ggml_hrx_mul_mat_libs;
     desc.libs.push_back("matmul/lib/mm_wmma.loom");
     desc.libs.push_back("motifs/wmma.loom");
@@ -1089,11 +1123,13 @@ int ggml_hrx_fuse_qsa_v_append(ggml_backend_hrx_context * ctx, const ggml_cgraph
     const std::vector<const ggml_tensor *> writes = { store };
     const auto * old_writes = ctx->dispatch_writes;
     ctx->dispatch_writes = &writes;
-    const bool ok = ggml_hrx_dispatch(ctx, kernel, { 512, x->ne[1], 1 },
-        { 2048, 512, x->ne[1], 1, 1, 1, (int64_t) (w->nb[1] / 2), 0, 0,
-          (int64_t) (ggml_nbytes(w) / 2), 1, xs[1], 0, 0, (int64_t) ggml_nelements(x),
-          512, 0, 0, (int64_t) (ggml_nbytes(store) / 2), store->ne[1] },
-        { w, x, store, ids });
+    std::vector<int64_t> args = { 2048, 512, x->ne[1], 1, 1, 1, (int64_t) (w->nb[1] / 2), 0, 0,
+        (int64_t) (ggml_nbytes(w) / 2), 1, xs[1], 0, 0, (int64_t) ggml_nelements(x),
+        512, 0, 0, (int64_t) (ggml_nbytes(store) / 2), canonical_rows };
+    if (packed) {
+        args.push_back(pack_rows);
+    }
+    const bool ok = ggml_hrx_dispatch(ctx, kernel, { 512, x->ne[1], 1 }, args, { w, x, store, ids });
     ctx->dispatch_writes = old_writes;
     return ok ? j : -1;
 }

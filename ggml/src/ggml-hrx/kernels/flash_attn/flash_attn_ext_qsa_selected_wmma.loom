@@ -1,5 +1,7 @@
 target.decl @ggml_wave64
 
+config.decl @ggml.flash_attn.qsa_k256 : %value: index where [range(%value, 0, 1)]
+
 config.decl @ggml.flash_attn.qsa_pair_pv_enable : %value: index where [range(%value, 0, 1)]
 
 config.decl @ggml.flash_attn.qsa_pack_v : %value: index where [range(%value, 0, 1)]
@@ -266,7 +268,12 @@ kernel.def target(@ggml_wave64) export("ggml_flash_attn_ext_qsa_selected_wmma") 
   // The caller checks these ranges and the K/V alignment.
   %n_q = index.assume %n_q_in [range(%n_q_in, 1, 2147483647)] : index
   %n_head = index.assume %n_head_in [range(%n_head_in, 1, 2147483647)] : index
-  %d_k = index.assume %d_k_in [range(%d_k_in, 16, 256), multiple_of(%d_k_in, 16)] : index
+  %k256_c0 = index.constant 0 : index
+  %k256_c256 = index.constant 256 : index
+  %k256_cfg = config.get @ggml.flash_attn.qsa_k256 : index
+  %k256_fixed = index.cmp ne, %k256_cfg, %k256_c0 : index
+  %d_k_pick = scf.select %k256_fixed, %k256_c256, %d_k_in : index
+  %d_k = index.assume %d_k_pick [range(%d_k_pick, 16, 256), multiple_of(%d_k_pick, 16)] : index
   %d_v = index.assume %d_v_in [range(%d_v_in, 16, 256), multiple_of(%d_v_in, 16)] : index
   %n_kv = index.assume %n_kv_in [range(%n_kv_in, 2048, 65536), multiple_of(%n_kv_in, 16)] : index
   %hg = index.assume %hg_in [range(%hg_in, 1, 16)] : index

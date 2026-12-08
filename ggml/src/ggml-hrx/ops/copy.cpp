@@ -1,6 +1,8 @@
 #include "ggml-hrx-ops.h"
 
 #include <climits>
+#include <cstdlib>
+#include <cstring>
 #include <string>
 
 // Must match the dst type codes in copy/cpy_f32.loom.
@@ -161,8 +163,21 @@ static bool ggml_hrx_concat_srcs(const ggml_tensor * op, ggml_hrx_concat_src * a
     return ggml_hrx_concat_src_init(op->src[0], a_lo, as) && ggml_hrx_concat_src_init(op->src[1], b_lo, bs);
 }
 
+static bool ggml_hrx_supports_concat_i32(const ggml_hrx_device_context * dev, const ggml_tensor * op) {
+    static const char * enabled = std::getenv("GGML_HRX_QSA_INDEX_JOIN");
+    const ggml_tensor * a = op->src[0];
+    const ggml_tensor * b = op->src[1];
+    return enabled && std::strcmp(enabled, "1") == 0 && std::strcmp(dev->arch->name, "gfx1151") == 0 &&
+           a && b && op->type == GGML_TYPE_I32 && a->type == GGML_TYPE_I32 && b->type == GGML_TYPE_I32 &&
+           ggml_get_op_params_i32(op, 0) == 1 && op->ne[2] == 1 && op->ne[3] == 1 &&
+           !ggml_is_empty(a) && !ggml_is_empty(b) && ggml_is_contiguous(a) && ggml_is_contiguous(b) &&
+           ggml_is_contiguous(op) && ggml_nelements(op) <= INT_MAX - 1024;
+}
+
 bool ggml_hrx_supports_concat(const ggml_hrx_device_context * dev, const ggml_tensor * op) {
-    GGML_UNUSED(dev);
+    if (op->type == GGML_TYPE_I32) {
+        return ggml_hrx_supports_concat_i32(dev, op);
+    }
     if (op->src[0] == nullptr || op->src[1] == nullptr || op->type != GGML_TYPE_F32 || !ggml_is_contiguous(op) ||
         !ggml_hrx_fits_i32(op)) {
         return false;
@@ -183,6 +198,21 @@ bool ggml_hrx_concat_is_transposed(const ggml_tensor * op) {
 }
 
 bool ggml_hrx_op_concat(ggml_backend_hrx_context * ctx, const ggml_tensor * node) {
+    if (node->type == GGML_TYPE_I32) {
+        if (!ggml_hrx_supports_concat_i32(ctx->device, node)) {
+            return false;
+        }
+        const int64_t n = ggml_nelements(node);
+        const int64_t na = ggml_nelements(node->src[0]);
+        const int64_t nb = ggml_nelements(node->src[1]);
+        ggml_hrx_kernel_desc desc;
+        desc.file   = "copy/concat_i32_rows.loom";
+        desc.symbol = "ggml_concat_i32_rows";
+        desc.config.push_back(ggml_hrx_elementwise_wg_config(ctx->device));
+        return ggml_hrx_dispatch(ctx, ggml_hrx_get_kernel(ctx->device, desc), { n }, { n, na, nb },
+                                 { node->src[0], node->src[1], node });
+    }
+
     ggml_hrx_concat_src as;
     ggml_hrx_concat_src bs;
     ggml_hrx_concat_srcs(node, &as, &bs);

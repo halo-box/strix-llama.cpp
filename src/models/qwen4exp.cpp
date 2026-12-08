@@ -322,6 +322,11 @@ void llama_model_qwen4exp::load_arch_tensors(llama_model_loader & ml) {
                 dp.direct_io = true;
             }
             if (const char * e = getenv("LLAMA_PLE_DIRECT")) { dp.direct_io = atoi(e) != 0; }
+            if (const char * e = getenv("LLAMA_HRX_PLE_FILE_MAP")) {
+                auto dev = dev_output();
+                dp.buffered_map = atoi(e) != 0 && dev && strncmp(ggml_backend_dev_name(dev), "HRX", 3) == 0 &&
+                        ple_w->tensor->type == GGML_TYPE_IQ4_NL;
+            }
 
             ple_disk = std::make_shared<llama_ple_disk>(ml.fnames.at(ple_w->idx), ple_w->offs,
                                                         ple_w->tensor->type, ple_w->tensor->ne[0], ple_rows, dp);
@@ -571,7 +576,15 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params)
 
     // gfx1151 HIP, 2026-10-22: cache-only matched upstream logits and state at b/ub4096 with one sequence.
     // Metadata growth is covered on CPU and ROCm (test-qwen4exp-mtp-cache-only). Widen the configured batch/sequence limits only after the same 60127-token HIP logits/state comparison passes.
-    const bool cache_only = cparams.n_seq_max == 1 && cparams.n_ubatch >= 4096 && cparams.n_ubatch >= cparams.n_batch && n_outputs == 0 && !cparams.embeddings &&
+    static const bool wide_cache_opt = [] {
+        const char * mode = std::getenv("LLAMA_HRX_MTP_WIDE_CACHE_ONLY");
+        return mode != nullptr && std::strcmp(mode, "1") == 0;
+    }();
+    const auto draft_dev = wide_cache_opt ? model.dev_layer(il) : nullptr;
+    const bool wide_cache_only = draft_dev && std::strncmp(ggml_backend_dev_name(draft_dev), "HRX", 3) == 0 &&
+            cparams.n_ubatch <= 8192 && cparams.n_batch <= 32768;
+    const bool cache_only = cparams.n_seq_max == 1 && cparams.n_ubatch >= 4096 &&
+            (cparams.n_ubatch >= cparams.n_batch || wide_cache_only) && n_outputs == 0 && !cparams.embeddings &&
             (!cparams.embeddings_nextn || cparams.embeddings_nextn_masked) &&
             cparams.pooling_type == LLAMA_POOLING_TYPE_NONE && cparams.nextn_layer_offset == 0;
 
@@ -1511,6 +1524,8 @@ public:
     ggml_tensor * tail_idxs = nullptr;   // I32 [ratio-1, n_tokens/n_stream, n_stream]
     bool compact  = false;               // I32 limits instead of the F32 per-block bias
     bool maskless = false;               // attention drops the mask: the selected rows carry the visibility
+    std::vector<ggml_tensor *> bias_strips;
+    std::vector<ggml_tensor *> mask_strips;
     int64_t score_strip = 0;
     std::vector<int64_t> score_key_limits;   // per strip, empty = no bound
 
@@ -1801,6 +1816,13 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_top_k(
         ggml_build_forward_expand(gf, bias_all);
     }
 
+    static const char * qsa_index_join = std::getenv("GGML_HRX_QSA_INDEX_JOIN");
+    const auto dev = model.dev_layer(il);
+    const auto reg = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
+    const bool keep_index_on_hrx = qsa_index_join && std::strcmp(qsa_index_join, "1") == 0 &&
+            n_stream == 1 && n_tps >= 127 && cparams.flash_attn && cparams.offload_kqv &&
+            reg && std::strcmp(ggml_backend_reg_name(reg), "HRX") == 0;
+
     std::vector<ggml_tensor *> selected;
     for (int64_t first = q_first; first < n_tps; first += strip) {
         const int64_t n_query = std::min(strip, n_tps - first);
@@ -1813,10 +1835,31 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_top_k(
             cb(score_keys, "indexer_k_bounded", il);
         }
         const bool whole = first == 0 && n_query == n_tps;   // one strip: the original tensors, no views
-        ggml_tensor * bias = inp->compact ? nullptr : whole ? bias_all : ggml_view_3d(ctx0, bias_all, bias_all->ne[0], n_query, n_stream,
-                bias_all->nb[1], bias_all->nb[2], first*bias_all->nb[1]);
-        ggml_tensor * query_mask = kq_mask == nullptr ? nullptr : whole ? kq_mask : ggml_view_4d(ctx0, kq_mask,
-                n_kv, n_query, 1, n_stream, kq_mask->nb[1], kq_mask->nb[2], kq_mask->nb[3], first*kq_mask->nb[1]);
+        // Share host input views across layers so the scheduler uploads each strip once.
+        const auto strip_view = [&](ggml_tensor * src, std::vector<ggml_tensor *> & shared, const auto & make) -> ggml_tensor * {
+            if (src == nullptr || whole) {
+                return src;
+            }
+            if (!keep_index_on_hrx) {
+                return make();
+            }
+            if (shared.empty()) {
+                shared.resize((n_tps + strip - 1)/strip);
+            }
+            ggml_tensor * & view = shared[first/strip];
+            if (view == nullptr || view->src[0] != src) {
+                view = make();
+            }
+            return view;
+        };
+        ggml_tensor * bias = strip_view(inp->compact ? nullptr : bias_all, inp->bias_strips, [&] {
+            return ggml_view_3d(ctx0, bias_all, bias_all->ne[0], n_query, n_stream,
+                    bias_all->nb[1], bias_all->nb[2], first*bias_all->nb[1]);
+        });
+        ggml_tensor * query_mask = strip_view(kq_mask, inp->mask_strips, [&] {
+            return ggml_view_4d(ctx0, kq_mask, n_kv, n_query, 1, n_stream,
+                    kq_mask->nb[1], kq_mask->nb[2], kq_mask->nb[3], first*kq_mask->nb[1]);
+        });
 
         // rectify each head dot product before the sum, as in the DeepSeek lightning indexer
         // mul_mat matches ne[2], so the queries of stream s only meet the blocks of stream s
@@ -1874,8 +1917,9 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_top_k(
         const int64_t width = std::min<int64_t>(n_kv, (int64_t) hparams.indexer_top_k + r - 1);
 
         ggml_tensor * top_k = ggml_top_k(ctx0, expanded, width);
-        if (!cparams.flash_attn || !cparams.offload_kqv ||
-            !qwen4exp_hrx_qsa_device_mask(model.dev_layer(il), n_kv, n_query, n_stream)) {
+        // TOP_K already owns contiguous I32 rows. Keep this copy out of the CPU split.
+        if (!(keep_index_on_hrx && ggml_is_contiguous(top_k)) &&
+            (!cparams.flash_attn || !cparams.offload_kqv || !qwen4exp_hrx_qsa_device_mask(dev, n_kv, n_query, n_stream))) {
             top_k = ggml_cont(ctx0, top_k);
         }
 
@@ -1927,7 +1971,9 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
         ubatch.n_seqs == 1 && v_cur->ne[2] >= 128 && !inp->self_v_rot[il];
     ggml_tensor * v_store = mctx_cur->cpy_v(ctx0, v_cur, v_idxs, il);
     if (append && v_store->type == GGML_TYPE_F16) {
-        v_store->op_params[GGML_SET_ROWS_HRX_Q8_CACHE_PARAM] = 1;
+        if (v_store->op_params[GGML_SET_ROWS_HRX_Q8_CACHE_PARAM] != GGML_SET_ROWS_HRX_FUSED_V_MARKER) {
+            v_store->op_params[GGML_SET_ROWS_HRX_Q8_CACHE_PARAM] = 1;
+        }
         ggml_build_forward_expand(gf, v_store);
     }
 
@@ -1940,6 +1986,8 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
     ggml_build_forward_expand(gf, k_store);
     ggml_build_forward_expand(gf, v_store);
 
+    ggml_tensor * packed_v = mctx_cur->get_v_packed(ctx0, il, v_store);
+    ggml_tensor * packed_decode_v = q_cur->ne[2] == 2 ? packed_v : nullptr;
     ggml_tensor * kq_mask = inp->get_kq_mask();
 
     // complete-block selection lists only the cells a query may see (-1 elsewhere), so the selected-key kernels
@@ -1982,6 +2030,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
             ggml_flash_attn_ext_add_top_k(fa, top_k, 0);
             ggml_prec_set_acc(fa, GGML_PREC_F32);
             fa->op_params[GGML_FLASH_ATTN_EXT_HRX_QSA_PARAM] = GGML_FLASH_ATTN_EXT_HRX_QSA_MARKER;
+            fa->src[7] = packed_v;
             if (supports(dev, fa)) {
                 for (int i = 0; i < ggml_backend_sched_get_n_backends(sched); ++i) {
                     auto backend = ggml_backend_sched_get_backend(sched, i);
@@ -2030,7 +2079,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
                 }
                 cb(mask, "qsa_device_mask", il);
                 ggml_tensor * cur = build_attn_mha(q_cur, mctx_cur->get_k(ctx0, il), mctx_cur->get_v(ctx0, il),
-                        nullptr, mask, nullptr, nullptr, nullptr, 0, kq_scale, il, top_k, 0);
+                        nullptr, mask, nullptr, nullptr, nullptr, 0, kq_scale, il, top_k, 0, false, nullptr, nullptr, packed_decode_v);
                 cb(cur, "kqv_out", il);
                 if (inp->self_v_rot[il]) {
                     cur = llama_mul_mat_hadamard(ctx0, cur, inp->self_v_rot[il]);
@@ -2073,7 +2122,8 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
     // TODO: enable sparse attention when we are ready
     // ref: https://github.com/ggml-org/llama.cpp/pull/27970
     //ggml_tensor * cur = build_attn_mha(q, k, v, nullptr, kq_mask_top_k, nullptr, nullptr, nullptr, top_k->ne[0], kq_scale, il);
-    ggml_tensor * cur = build_attn_mha(q, k, v, nullptr, kq_mask_top_k, nullptr, nullptr, nullptr, 0, kq_scale, il, top_k, 0);
+    ggml_tensor * cur = build_attn_mha(q, k, v, nullptr, kq_mask_top_k, nullptr, nullptr, nullptr, 0, kq_scale, il, top_k, 0,
+            false, nullptr, nullptr, packed_decode_v);
     cb(cur, "kqv_out", il);
 
     // the rotation is its own inverse, so undo it on the value side of the output

@@ -50,6 +50,12 @@ static bool ggml_hrx_fa_selected(const ggml_tensor * op) {
     return ggml_get_op_params_i32(op, GGML_FLASH_ATTN_EXT_HRX_QSA_PARAM) == GGML_FLASH_ATTN_EXT_HRX_QSA_MARKER;
 }
 
+static bool ggml_hrx_fa_cache_v(const ggml_tensor * v, const ggml_tensor * packed, int64_t n_kv) {
+    return packed && packed->type == GGML_TYPE_F16 && ggml_is_contiguous(packed) &&
+           packed->ne[0] == 16 && packed->ne[1] == 256 && packed->ne[2] <= 4096 && packed->ne[3] == v->ne[2] &&
+           packed->ne[2] * 16 >= n_kv && v->ne[0] == 256 && v->ne[2] == 2 && v->ne[3] == 1;
+}
+
 bool ggml_hrx_supports_flash_attn_ext(const ggml_hrx_device_context * dev, const ggml_tensor * op) {
     const ggml_tensor * q    = op->src[0];
     const ggml_tensor * k    = op->src[1];
@@ -67,7 +73,7 @@ bool ggml_hrx_supports_flash_attn_ext(const ggml_hrx_device_context * dev, const
         return false;
     }
     // A selected-key list (src[6]) is only a hint when there is a mask. Without a mask it holds the visibility.
-    if ((op->src[6] != nullptr && mask == nullptr) || op->src[7] != nullptr) {
+    if (op->src[6] != nullptr && mask == nullptr) {
         return false;
     }
     if (op->type != GGML_TYPE_F32 || q->type != GGML_TYPE_F32 || k->type != GGML_TYPE_F16 || v->type != GGML_TYPE_F16) {
@@ -84,6 +90,9 @@ bool ggml_hrx_supports_flash_attn_ext(const ggml_hrx_device_context * dev, const
     const int64_t d_k  = k->ne[0];
     const int64_t d_v  = v->ne[0];
     const int64_t n_kv = k->ne[1];
+    if (op->src[7] && (std::strcmp(dev->arch->name, "gfx1151") != 0 || !ggml_hrx_fa_cache_v(v, op->src[7], n_kv))) {
+        return false;
+    }
 
     // The scalar kernel holds at most 256 channels per head.
     if (d_k < 1 || d_k > 256 || d_v < 1 || d_v > 256 || q->ne[0] != d_k || v->ne[1] != n_kv) {
@@ -641,17 +650,20 @@ static bool ggml_hrx_flash_attn_ext_run(ggml_backend_hrx_context * ctx, const gg
         const ggml_tensor * bitmap = nullptr;
         ggml_tensor tiles = {}, rows = {}, packed_v = {};
         const char * pack_v_env = std::getenv("GGML_HRX_QSA_PACK_V");
-        const bool pack_v = base_mask && pack_v_env && std::strcmp(pack_v_env, "1") == 0 &&
+        const ggml_tensor * cache_v = ggml_hrx_fa_cache_v(v, node->src[7], n_kv) &&
+                                      ggml_hrx_offset(node->src[7]) % 16 == 0 ? node->src[7] : nullptr;
+        const bool repack_v = base_mask && !cache_v && pack_v_env && std::strcmp(pack_v_env, "1") == 0 &&
                             v->ne[2] == k->ne[2] && v->ne[2] <= 16 && v->ne[3] == 1 &&
                             vs[1] > 0 && vs[1] <= 16777216 && vs[2] >= 0 && vs[2] <= 16777216 &&
                             (n_kv - 1) * vs[1] + (v->ne[2] - 1) * vs[2] + 255 <= INT_MAX;
-        const size_t v_bytes = pack_v ? (size_t) n_kv * 256 * v->ne[2] * sizeof(ggml_fp16_t) : 0;
+        const bool pack_v = repack_v || (base_mask && cache_v);
+        const size_t v_bytes = repack_v ? (size_t) n_kv * 256 * v->ne[2] * sizeof(ggml_fp16_t) : 0;
         if (base_mask) {
             const size_t tile_bytes = (size_t) sparse_span * sizeof(int32_t);
             const size_t rows_offset = (tile_bytes + 255) / 256 * 256;
             const size_t row_bytes = (size_t) row_span * sizeof(int32_t);
             const size_t v_offset = (rows_offset + row_bytes + 255) / 256 * 256;
-            const ggml_tensor * work = ggml_hrx_scratch(ctx, pack_v ? v_offset + v_bytes : rows_offset + row_bytes);
+            const ggml_tensor * work = ggml_hrx_scratch(ctx, repack_v ? v_offset + v_bytes : rows_offset + row_bytes);
             if (work == nullptr) {
                 return false;
             }
@@ -675,7 +687,7 @@ static bool ggml_hrx_flash_attn_ext_run(ggml_backend_hrx_context * ctx, const gg
             if (!ok) {
                 return false;
             }
-            if (pack_v) {
+            if (repack_v) {
                 packed_v = *work;
                 packed_v.data = (char *) work->data + v_offset;
                 packed_v.ne[0] = packed_v.nb[1] = packed_v.nb[2] = packed_v.nb[3] = v_bytes;
@@ -713,6 +725,22 @@ static bool ggml_hrx_flash_attn_ext_run(ggml_backend_hrx_context * ctx, const gg
             desc.file = "flash_attn/flash_attn_ext_qsa_sparse_wmma.loom";
             desc.symbol = "ggml_flash_attn_ext_qsa_sparse_wmma";
         }
+        // gfx1151: the fixed two-query path saved 9.4% of attention dispatch time in the 32K verifier trace.
+        const char * narrow_mask = std::getenv("GGML_HRX_QSA_NARROW_MASK");
+        const bool narrow_fixed = narrow_mask && std::strcmp(narrow_mask, "1") == 0 &&
+                                  !sparse && node->src[6] && !sinks && !s_copy && !sub &&
+                                  !wide && !bias.on && std::strcmp(ctx->device->arch->name, "gfx1151") == 0 &&
+                                  n_split > 1 && waves == 4 && hg == 8 && ratio == 8 && n_seq == 1 &&
+                                  k->ne[0] == 256 && v->ne[0] == 256 && n_q == 2 && n_head == 16 && n_x == 1 &&
+                                  n_kv >= 2048 && n_kv <= 65536 && n_kv % 16 == 0 &&
+                                  mask && m_ne2 == 1 && m_ne3 == 1 && mask->ne[0] == n_kv && mask->ne[1] == n_q &&
+                                  ggml_is_contiguous(mask) && ggml_hrx_offset(mask) % 8 == 0;
+
+        const bool narrow_packed_v = narrow_fixed && cache_v;
+        const bool read_packed_v = pack_v || narrow_packed_v;
+        const ggml_tensor * value_source = read_packed_v ? (cache_v ? cache_v : &packed_v) : v;
+        const int64_t packed_stride = cache_v ? cache_v->ne[2] * 16 * 256 : n_kv * 256;
+
         auto get_kernel = [&](int64_t count) {
             desc.config = { { "ggml.flash_attn.waves", std::to_string(count) }, { "ggml.flash_attn.bias", bias.on ? "1" : "0" },
                             { "ggml.flash_attn.wide_rows", wide ? "1" : "0" }, { "ggml.flash_attn.group_major", group_major ? "1" : "0" }, { "ggml.flash_attn.bias_sub", bias.sub_on ? "1" : "0" } };
@@ -721,6 +749,16 @@ static bool ggml_hrx_flash_attn_ext_run(ggml_backend_hrx_context * ctx, const gg
                 const bool pair_pv = hg == 8 && v->ne[0] == 256 && mode && std::strcmp(mode, "1") == 0;
                 desc.config.push_back({ "ggml.flash_attn.qsa_pair_pv_enable", pair_pv ? "1" : "0" });
                 desc.config.push_back({ "ggml.flash_attn.qsa_pack_v", pack_v ? "1" : "0" });
+                // gfx1151: fixing K=256 removes width checks from selected QSA with packed V.
+                const char * k256_env = std::getenv("GGML_HRX_QSA_K256");
+                const bool k256 = k256_env && std::strcmp(k256_env, "1") == 0 &&
+                                  std::strcmp(ctx->device->arch->name, "gfx1151") == 0 &&
+                                  hg == 8 && k->ne[0] == 256 && v->ne[0] == 256 && pack_v && !bias.on;
+                desc.config.push_back({ "ggml.flash_attn.qsa_k256", k256 ? "1" : "0" });
+            }
+            if (!sparse) {
+                desc.config.push_back({ "ggml.flash_attn.qsa_narrow_fixed", narrow_fixed ? "1" : "0" });
+                desc.config.push_back({ "ggml.flash_attn.qsa_narrow_packed_v", narrow_packed_v ? "1" : "0" });
             }
             return ggml_hrx_get_kernel(ctx->device, desc);
         };
@@ -733,14 +771,14 @@ static bool ggml_hrx_flash_attn_ext_run(ggml_backend_hrx_context * ctx, const gg
         std::vector<int64_t> scalars = {
                     n_q, n_head, k->ne[0], v->ne[0], n_kv, hg, ratio, n_seq / k->ne[3],
                     qs[1], qs[2], qs[3], (int64_t) (ggml_nbytes(q) / 4),
-                    ks[1], ks[2], ks[3], pack_v ? 256 : vs[1], pack_v ? n_kv * 256 : vs[2], pack_v ? 0 : vs[3],
+                    ks[1], ks[2], ks[3], read_packed_v ? 256 : vs[1], read_packed_v ? packed_stride : vs[2], read_packed_v ? 0 : vs[3],
                     mask != nullptr ? 1 : 0, m_ne2, m_ne3, wide ? 0 : ms[1], wide ? 0 : ms[2], wide ? 0 : ms[3], wide ? n_kv : m_span,
                     ggml_nelements(node), (int64_t) scale_bits, n_split, chunk, part_span,
                     sinks != nullptr ? 1 : 0, sinks != nullptr ? sinks->ne[0] : 1,
                     bias.n_bins, bias.i_s1, bias.t_span, wide && bias.on ? n_kv : bias.i_span,
                     bias.s_s1, bias.s_s2, bias.s_span,
         };
-        std::vector<const ggml_tensor *> buffers = { q, k, pack_v ? &packed_v : v, mask != nullptr ? mask : q, sinks != nullptr ? sinks : q,
+        std::vector<const ggml_tensor *> buffers = { q, k, value_source, mask != nullptr ? mask : q, sinks != nullptr ? sinks : q,
                                                     node, part, bias.table, bias.indices, bias.s };
         if (sparse) {
             scalars.push_back(sparse_span);

@@ -861,11 +861,12 @@ static bool silent_model_load_progress(float /*progress*/, void * /*user_data*/)
 }
 
 // dev == nullptr: CPU
-static void test_mtp_cache_only_dev(ggml_backend_dev_t dev, const size_t seed, const float stdev) {
+static void test_mtp_cache_only_dev(ggml_backend_dev_t dev, const size_t seed, const float stdev, uint32_t wide_ubatch = 0, bool snapshot_cuts = true) {
+    const bool wide = wide_ubatch > 0;
     gguf_context_ptr meta = get_gguf_ctx(LLM_ARCH_QWEN4EXP, true);
     const uint32_t sections[] = { 8, 8, 0, 0 };
     gguf_set_val_u32(meta.get(), "qwen4exp.nextn_predict_layers", 1);
-    gguf_set_val_u32(meta.get(), "qwen4exp.context_length", 4096);
+    gguf_set_val_u32(meta.get(), "qwen4exp.context_length", wide ? 2*wide_ubatch : 4096);
     gguf_set_val_u32(meta.get(), "qwen4exp.embedding_length", 32);
     gguf_set_val_u32(meta.get(), "qwen4exp.attention.head_count", 1);
     gguf_set_val_u32(meta.get(), "qwen4exp.attention.head_count_kv", 1);
@@ -893,9 +894,12 @@ static void test_mtp_cache_only_dev(ggml_backend_dev_t dev, const size_t seed, c
     struct observations {
         int stores = 0;
         int queries = 0;
+        bool trace = false;
+        int arm = 0;
     } seen[2];
     llama_context_params cp = llama_context_default_params();
-    cp.n_ctx = cp.n_batch = cp.n_ubatch = 4096;
+    cp.n_ctx = cp.n_batch = wide_ubatch == 8192 ? 32768 : wide_ubatch == 4096 ? 8192 : 4096;
+    cp.n_ubatch = wide ? wide_ubatch : 4096;
     cp.n_seq_max = 1;
     cp.n_rs_seq = 0;
     cp.n_threads = cp.n_threads_batch = 4;
@@ -905,6 +909,11 @@ static void test_mtp_cache_only_dev(ggml_backend_dev_t dev, const size_t seed, c
         if (!ask) { return false; }
         auto & seen = *static_cast<observations *>(opaque);
         if (strstr(t->name, "indexer_q-") != nullptr) { ++seen.queries; }
+        if (seen.trace && strncmp(t->name, "cache_", 6) == 0 &&
+                (t->op == GGML_OP_SET_ROWS || t->op == GGML_OP_CPY)) {
+            LOG("cache write arm=%d node=%s op=%s rows=%" PRId64 "\n",
+                    seen.arm, t->name, ggml_op_name(t->op), t->src[0]->ne[1]);
+        }
         if (t->op == GGML_OP_SET_ROWS && t->src[1]->type == GGML_TYPE_I64) {
             auto * ids = t->src[1];
             std::vector<int64_t> rows(ggml_nelements(ids));
@@ -915,14 +924,18 @@ static void test_mtp_cache_only_dev(ggml_backend_dev_t dev, const size_t seed, c
         return false;
     };
 
-    std::vector<uint8_t> states[2];
+    std::vector<std::vector<uint8_t>> states[2];
     std::vector<float> logits[2];
     const std::vector<float> hidden(llama_model_n_embd_out(model.get()), 0.125f);
     const int n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(model.get()));
     for (int pruned = 0; pruned < 2; ++pruned) {
         cp.cb_eval_user_data = &seen[pruned];
+        seen[pruned].trace = wide;
+        seen[pruned].arm = pruned;
         llama_context_ptr ctx(llama_init_from_model(model.get(), cp));
         GGML_ASSERT(ctx);
+        GGML_ASSERT(llama_n_batch(ctx.get()) == cp.n_batch);
+        GGML_ASSERT(llama_n_ubatch(ctx.get()) == cp.n_ubatch);
         llama_set_embeddings_nextn(ctx.get(), true, pruned != 0);
         llama_batch_ext_ptr batch(llama_batch_ext_init(ctx.get()));
         const auto run = [&](int first, int count, bool output) {
@@ -937,18 +950,30 @@ static void test_mtp_cache_only_dev(ggml_backend_dev_t dev, const size_t seed, c
             }
             GGML_ASSERT(llama_process(ctx.get(), LLAMA_PROCESS_TYPE_DECODE, batch.get()) == 0);
         };
-        // Three equal catch-ups grow metadata without changing incremental-pooling shapes.
-        for (int first = 0; first < 1536; first += 512) { run(first, 512, false); }
-        GGML_ASSERT(seen[pruned].stores == 11);
-        GGML_ASSERT(pruned ? seen[pruned].queries == 0 : seen[pruned].queries > 0);
         const auto save = [&] {
             std::vector<uint8_t> state(llama_state_seq_get_size(ctx.get(), 0));
             GGML_ASSERT(llama_state_seq_get_data(ctx.get(), state.data(), state.size(), 0) == state.size());
-            states[pruned].insert(states[pruned].end(), state.begin(), state.end());
+            states[pruned].push_back(std::move(state));
         };
-        save();
+        int end = 1536;
+        if (wide) {
+            const int split = wide_ubatch + 1;
+            for (const auto & [first, count] : { std::pair{ 0, split }, { split, 512 }, { split + 512, 512 } }) {
+                run(first, count, false);
+                if (snapshot_cuts || first == split + 512) { save(); }
+                LOG("cache cut arm=%d end=%d stores=%d queries=%d\n",
+                        pruned, first + count, seen[pruned].stores, seen[pruned].queries);
+            }
+            end = split + 1024;
+            GGML_ASSERT(seen[pruned].stores > 0);
+        } else {
+            for (int first = 0; first < end; first += 512) { run(first, 512, false); }
+            GGML_ASSERT(seen[pruned].stores == 11);
+            save();
+        }
+        GGML_ASSERT(pruned ? seen[pruned].queries == 0 : seen[pruned].queries > 0);
         llama_set_embeddings_nextn(ctx.get(), true, true);
-        for (int i = 1536; i < 1540; ++i) {
+        for (int i = end; i < end + 4; ++i) {
             run(i, 1, true);
             const float * output = llama_get_logits_ith(ctx.get(), 0);
             GGML_ASSERT(output);
@@ -957,10 +982,24 @@ static void test_mtp_cache_only_dev(ggml_backend_dev_t dev, const size_t seed, c
         }
         save();
     }
-    GGML_ASSERT(states[0] == states[1]);
+    GGML_ASSERT(states[0].size() == states[1].size());
+    bool equal = true;
+    for (size_t i = 0; i < states[0].size(); ++i) {
+        const auto & full = states[0][i];
+        const auto & pruned = states[1][i];
+        const bool same = full == pruned;
+        if (!same || wide) {
+            const size_t first = std::mismatch(full.begin(), full.end(), pruned.begin(), pruned.end()).first - full.begin();
+            LOG("cache comparison cut=%zu full=%zu pruned=%zu equal=%d first_diff=%zu\n",
+                    i, full.size(), pruned.size(), same, first);
+        }
+        equal &= same;
+    }
+    GGML_ASSERT(equal);
     GGML_ASSERT(logits[0].size() == logits[1].size());
     GGML_ASSERT(memcmp(logits[0].data(), logits[1].data(), logits[0].size()*sizeof(float)) == 0);
-    LOG("PASS: Qwen4Exp MTP cache-only growth, row bounds, cache bytes and four continuation logits match the full graph (%s)\n", dev ? ggml_backend_dev_name(dev) : "CPU");
+    LOG("PASS: Qwen4Exp MTP cache-only growth, row bounds, cache bytes and four continuation logits match the full graph (%s, b=%u ub=%u)\n",
+            dev ? ggml_backend_dev_name(dev) : "CPU", cp.n_batch, cp.n_ubatch);
 }
 
 static int test_mtp_cache_only(const size_t seed, const float stdev) {
@@ -973,6 +1012,13 @@ static int test_mtp_cache_only(const size_t seed, const float stdev) {
                 break;
             }
         }
+    }
+    const char * wide = std::getenv("LLAMA_HRX_MTP_WIDE_CACHE_ONLY");
+    if (wide && std::strcmp(wide, "1") == 0) {
+        auto * dev = ggml_backend_dev_by_name("HRX0");
+        GGML_ASSERT(dev != nullptr);
+        test_mtp_cache_only_dev(dev, seed, stdev, 4096, false);
+        test_mtp_cache_only_dev(dev, seed, stdev, 8192);
     }
     return 0;
 }

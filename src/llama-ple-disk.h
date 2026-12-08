@@ -20,6 +20,7 @@ struct llama_ple_disk {
     struct params {
         int32_t n_threads   = 64;         // parallel readers: random reads on NVMe need queue depth
         size_t  cache_bytes = 256u << 20; // direct-mapped cache of raw rows; 0 disables
+        bool    buffered_map = false;    // large buffered IQ4_NL gathers can map the existing file
         bool    direct_io   = true;       // O_DIRECT, so the rows never enter the page cache either
         int64_t ne_out      = 0;          // > 0: rows are not a ggml type, gather() decodes them into ne_out floats
     };

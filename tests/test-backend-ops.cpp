@@ -20384,6 +20384,8 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_concat(GGML_TYPE_F32, {3, 10240, 1, 1}, ne_b_d, 0, 16));
         test_cases.emplace_back(new test_concat(GGML_TYPE_F32, {1, 37, 1, 1}, ne_b_d, 0, 16));
     }
+    test_cases.emplace_back(new test_concat(GGML_TYPE_I32, {2051, 512, 1, 1}, 512, 1));
+    test_cases.emplace_back(new test_concat(GGML_TYPE_I32, {2051, 512, 1, 1}, 81, 1));
     test_cases.emplace_back(new test_concat(GGML_TYPE_F32, {64, 37, 1, 1}, 32, 0, 16));
     // Empty src0
     test_cases.emplace_back(new test_concat(GGML_TYPE_F32, {0, 64, 1, 1}, 33, 0, 16));

@@ -136,6 +136,25 @@ llama_memory_hybrid_idx::llama_memory_hybrid_idx(
     if (!mem_idx || !offload || n_swa != 0) { return; }
     qsa_prefix = qsa_prefix_state(kv_size);
     const int layers = model.hparams.n_layer_all;
+    const char * hrx_cache = std::getenv("LLAMA_HRX_QSA_INDEX_CACHE");
+    const bool hrx_wide = hrx_cache && std::strcmp(hrx_cache, "wide") == 0;
+    if (!no_alloc && model.arch == LLM_ARCH_QWEN4EXP && type_k == GGML_TYPE_F16 && type_v == GGML_TYPE_F16 &&
+        n_seq_max == 1 && (hrx_wide || (hrx_cache && std::strcmp(hrx_cache, "1") == 0))) {
+        bool any = false;
+        bool all = true;
+        for (int il = 0; il < layers; ++il) {
+            if (!model.hparams.has_kv(il) || !filter_idx(il) || model.hparams.dsv4_compress_ratios[il] != 4) {
+                continue;
+            }
+            auto * dev = model.dev_layer(il);
+            auto * reg = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
+            any = true;
+            all = all && reg && std::strcmp(ggml_backend_reg_name(reg), "HRX") == 0 &&
+                  std::strstr(ggml_backend_dev_name(dev), "+XDNA") == nullptr;
+        }
+        qsa_hrx_cache = any && all;
+        qsa_hrx_wide = qsa_hrx_cache && hrx_wide;
+    }
     qsa_keys.resize(layers, nullptr); qsa_ready.resize(layers, 0);
     std::map<ggml_backend_buffer_type_t, ggml_context_ptr> contexts;
     for (int il=0; il<layers; ++il) {
@@ -144,7 +163,7 @@ llama_memory_hybrid_idx::llama_memory_hybrid_idx(
         // validated on ROCm, Vulkan and CPU
         const char * reg = ggml_backend_reg_name(ggml_backend_dev_backend_reg(dev));
         const bool validated = std::strcmp(reg, "ROCm") == 0 || std::strcmp(reg, "Vulkan") == 0 || std::strcmp(reg, "CPU") == 0;
-        if (!validated) { continue; }
+        if (!validated && !qsa_hrx_cache) { continue; }
         incremental_qsa = true;
         auto * buft = ggml_backend_dev_buffer_type(dev);
         auto & ctx = contexts[buft];
@@ -1840,6 +1859,7 @@ bool llama_memory_hybrid_idx::qsa_prefix_matches(const llama_ubatch & u) const {
             qsa_prefix.pos_of[k] != u.pos[i]) { return false; }
         if (!qsa_text_pos(u, i)) { return false; }
     }
+    if (qsa_hrx_cache && !qsa_prefix.identity()) { return false; }
     // rank blocks are the selection's blocks only while this sequence is all the cache holds (otherwise it does not rank)
     if ((qsa_prefix.ranked() || !qsa_prefix.identity()) && mem_idx->get_cells(qsa_prefix.sequence).get_used() != qsa_prefix.cells.size()) { return false; }
     return true;
@@ -1858,12 +1878,19 @@ bool llama_memory_hybrid_idx::qsa_fast(int il, const llama_ubatch & u) const {
 
 bool llama_memory_hybrid_idx::qsa_fast_fits(int il, uint32_t n_tokens) const {
     static const int max_tokens = getenv("QSA_FAST_MAX") ? atoi(getenv("QSA_FAST_MAX")) : 512;
+    if (qsa_hrx_wide) {
+        return n_tokens <= 32768 && qsa_keys.at(il);
+    }
     return int(n_tokens) <= max_tokens && n_tokens <= 512 && qsa_keys.at(il);
 }
 
 ggml_tensor * llama_memory_hybrid_idx::qsa_cache(ggml_context * ctx, int il, int64_t blocks) const {
     if (!incremental_qsa || !qsa_keys.at(il)) { return nullptr; }
-    auto * k = qsa_keys[il]; GGML_ASSERT(blocks + 1 <= k->ne[1]);
+    auto * k = qsa_keys[il];
+    if (qsa_hrx_cache && (blocks < 0 || blocks >= k->ne[1])) {
+        return nullptr;
+    }
+    GGML_ASSERT(blocks + 1 <= k->ne[1]);
     return ggml_view_2d(ctx, k, k->ne[0], blocks + 1, k->nb[1], 0);
 }
 
@@ -1871,6 +1898,11 @@ void llama_memory_hybrid_idx::qsa_fill_updates(ggml_tensor * members, ggml_tenso
     // the complete blocks the ubatch's ranks [begin, end) touch (for an image-free prefix: begin/4 .. (end+3)/4)
     const auto & br = qsa_prefix.blk_rank;
     const int count = rows->ne[0], complete = (int) qsa_prefix.complete();
+    static const char * trace = std::getenv("LLAMA_HRX_QSA_INDEX_CACHE_TRACE");
+    if (qsa_hrx_cache && trace && std::strcmp(trace, "1") == 0) {
+        LLAMA_LOG_INFO("%s: hrx-index-cache tokens=%d pooled=%d complete=%d\n",
+            __func__, qsa_prefix.end - qsa_prefix.begin, count, complete);
+    }
     const int first = std::upper_bound(br.begin(), br.end(), qsa_prefix.begin - 4) - br.begin();
     const int last  = std::lower_bound(br.begin(), br.end(), qsa_prefix.end) - br.begin();
     GGML_ASSERT(last-first < count && complete >= count - 1);
