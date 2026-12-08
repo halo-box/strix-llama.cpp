@@ -179,10 +179,12 @@ bool ggml_hrx_op_qsa_rank_bitmap(ggml_backend_hrx_context * ctx, const ggml_tens
     ggml_hrx_kernel_desc desc;
     desc.file = "sort/qsa_rank_bitmap.loom";
     desc.symbol = "ggml_qsa_rank_bitmap";
+    static const char * sample = std::getenv("GGML_HRX_QSA_RANK_SAMPLE");
     desc.config = {
         { "ggml.qsa_rank.groups", std::to_string(cap) },
         { "ggml.qsa_rank.wg", cells <= 16384 ? "256" : "512" },
         { "ggml.qsa_rank.visible", node->op_params[rank_bitmap_visible_slot] ? "1" : "0" },
+        { "ggml.qsa_rank.sample", sample && std::strcmp(sample, "1") == 0 ? "1" : "0" },
     };
     return ggml_hrx_dispatch(ctx, ggml_hrx_get_kernel(ctx->device, desc), { score->ne[1] },
         { cells, score->ne[0], ggml_nelements(score), ggml_nelements(mask), ggml_nelements(node) },
