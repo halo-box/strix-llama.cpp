@@ -284,7 +284,7 @@ public:
     llm_graph_result * get_gf_res_reserve() const;
 
     // returns the result of ggml_backend_sched_graph_compute_async execution
-    ggml_status graph_compute(ggml_cgraph * gf, bool batched);
+    ggml_status graph_compute(ggml_cgraph * gf, bool batched, ggml_backend_sched_t sched_cur = nullptr);
 
     // reserve a graph with a dummy ubatch of the specified size
     ggml_cgraph * graph_reserve(
@@ -476,6 +476,34 @@ private:
     llm_graph_result_ptr gf_res_reserve;
 
     llm_graph_result * gf_res_prev_active = nullptr;
+
+    // Small decode graphs (catch-up / draft steps of an MTP context, verify batches of varying width) alternate between a few
+    // shapes. One scheduler holds one allocation, so every alternation rebuilt and reallocated the graph (~0.7 us per
+    // node). Each cache entry pairs a graph result with its own scheduler, so an entry's allocation stays live and its
+    // graph is reused whenever the same shape comes back. The schedulers are never reserved: their compute buffers
+    // grow to the small graphs they run.
+    struct graph_cache_entry {
+        llm_graph_result_ptr   res;
+        ggml_backend_sched_ptr sched;
+        bool     live     = false; // the graph in res is allocated in sched and can be reused
+        uint64_t last_use = 0;
+    };
+    std::array<graph_cache_entry, 4> gf_cache;
+    uint64_t gf_cache_tick = 0;
+
+    // the scheduler that ran the last graph: the outputs of that graph are read through it
+    ggml_backend_sched_t sched_last = nullptr;
+
+    // Backend samplers that write inputs (dist seeds, penalties, logit bias) keep pointers to the input tensors of the
+    // graph they were last applied to. With several graphs alive, a graph that applied such samplers is reused only
+    // while it is that graph.
+    const llm_graph_result * gf_sampler_owner = nullptr;
+
+    // whether this ubatch takes a graph cache entry instead of the main scheduler
+    bool graph_cache_use(const llama_ubatch & ubatch) const;
+    // drop all cached graphs; free_all also frees their schedulers and buffers
+    void graph_cache_invalidate(bool free_all);
+    ggml_backend_sched_ptr sched_make(const sched_params & params);
 
     // host buffer for the model output (logits and embeddings)
     ggml_backend_buffer_ptr buf_output;
