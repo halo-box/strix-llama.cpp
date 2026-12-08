@@ -1381,12 +1381,14 @@ uint32_t llama_kv_cache::get_stream(llama_seq_id seq_id) const {
     return seq_to_stream[seq_id];
 }
 
+static constexpr uint32_t LLAMA_KV_VIEW_PAD = 256;
+
 uint32_t llama_kv_cache::get_n_kv(const slot_info & sinfo) const {
     uint32_t result = 0;
 
     // pad the n_kv value so that the graph remains constant across batches and can be reused
     // note: this also helps some backends with performance (f.ex https://github.com/ggml-org/llama.cpp/pull/16812#issuecomment-3455112220)
-    const uint32_t n_pad = 256;
+    const uint32_t n_pad = LLAMA_KV_VIEW_PAD;
 
     for (uint32_t s = 0; s < sinfo.n_stream(); ++s) {
         const auto & cells = v_cells[sinfo.strm[s]];
@@ -3406,6 +3408,37 @@ uint32_t llama_kv_cache_context::get_n_kv() const {
 
 uint32_t llama_kv_cache_context::get_n_kv_rows() const {
     return n_kv_rows;
+}
+
+// Only trim a view when later queries own every occupied cell beyond the earlier view.
+std::pair<uint32_t, uint32_t> llama_kv_cache_context::get_query_padding_split(const llama_ubatch & u) const {
+    if (sinfos.empty() || !u.token || u.is_mixed() || !u.pos || !u.seq_id || !u.n_seq_id ||
+            u.n_tokens < 2 || u.n_tokens > 4 || u.n_seqs_unq != 1 || n_kv <= LLAMA_KV_VIEW_PAD) {
+        return {};
+    }
+    const auto & slot = sinfos[i_cur];
+    if (slot.n_stream() != 1 || slot.idxs[0].size() != u.n_tokens || u.n_seq_id[0] != 1 || !u.seq_id[0]) {
+        return {};
+    }
+    const auto & idxs = slot.idxs[0];
+    const uint32_t prefix = n_kv - LLAMA_KV_VIEW_PAD;
+    const uint32_t first = idxs[0];
+    if (prefix % LLAMA_KV_VIEW_PAD != 0 || first >= prefix || idxs.back() < prefix || idxs.back() >= n_kv) {
+        return {};
+    }
+    const llama_seq_id seq = u.seq_id[0][0];
+    const auto & cells = kv->get_cells(seq);
+    if (idxs.back() + 1 != cells.used_max_p1()) {
+        return {};
+    }
+    for (uint32_t i = 0; i < u.n_tokens; ++i) {
+        if (idxs[i] != first + i || u.n_seq_id[i] != 1 || !u.seq_id[i] || u.seq_id[i][0] != seq ||
+                (i && u.pos[i] <= u.pos[i-1]) || (u.is_pos_2d() &&
+                (u.pos[i + u.n_tokens] != u.pos[i] || u.pos[i + 2*u.n_tokens] != u.pos[i]))) {
+            return {};
+        }
+    }
+    return {prefix - first, prefix};
 }
 
 ggml_type llama_kv_cache_context::type_k() const {

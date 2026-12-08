@@ -1451,6 +1451,16 @@ static ggml_tensor * qwen4exp_finish_strips(ggml_context * ctx, ggml_cgraph * gr
 
 // QSA attends to a budget of whole blocks of compress_ratio tokens, plus the incomplete tail
 // one mean-pooled indexer key scores each block; set_input resolves the cache layout
+static std::pair<uint32_t, uint32_t> qwen4exp_qsa_padding_split(const llama_memory_hybrid_idx_context * mctx,
+        const llama_ubatch & ubatch, const llama_cparams & cparams) {
+    static const char * mode = std::getenv("LLAMA_HRX_QSA_ATTN_KV_STABLE");
+    if (!mode || std::strcmp(mode, "1") != 0 || !cparams.causal_attn || !cparams.flash_attn || !cparams.offload_kqv) {
+        return {};
+    }
+    const auto * attn = mctx->get_attn();
+    return attn ? attn->get_query_padding_split(ubatch) : std::pair<uint32_t, uint32_t>{};
+}
+
 class llama_model_qwen4exp::llm_graph_input_qsa : public llm_graph_input_i {
 public:
     llm_graph_input_qsa(const llama_memory_hybrid_idx_context * mctx, uint32_t ratio, bool blk_bias, bool causal_attn) :
@@ -1508,6 +1518,7 @@ public:
                 params.hparams.indexer_top_k/ratio, compact && n_stream == 1);
         res &= score_strip == next_strip;
         res &= score_key_limits == next_limits;
+        res &= padding_split == qwen4exp_qsa_padding_split(mctx, params.ubatch, params.cparams);
 
         return res;
     }
@@ -1519,6 +1530,8 @@ public:
     ggml_tensor * blk_pos   = nullptr;   // I32 [4*n_blocks*n_stream]
     ggml_tensor * bias      = nullptr;   // F32 [n_blocks or n_kv, n_tokens/n_stream, n_stream], or the compact
                                          // I32 [n_seq_max*n_blocks + 2*n_tps] visibility limits
+
+    std::pair<uint32_t, uint32_t> padding_split{};
 
     // complete-block selection (see qwen4exp_use_block_selection): the query's own partial block, -1 padded
     ggml_tensor * tail_idxs = nullptr;   // I32 [ratio-1, n_tokens/n_stream, n_stream]
@@ -1681,6 +1694,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_top_k(
                 mctx_hyb->qsa_scalar_visibility(ubatch, (uint32_t) r);
         qsa->compact  = scalar;   // I32 limits: one stream, or split streams of one sequence each
         qsa->maskless = scalar;
+        qsa->padding_split = qwen4exp_qsa_padding_split(mctx_hyb, ubatch, cparams);
         qsa->score_strip = qwen4exp_score_strip(n_tps, n_stream, n_blocks, hparams.indexer_n_head);
         qsa->score_key_limits = qwen4exp_score_key_limits(mctx_hyb, ubatch, n_blocks, qsa->score_strip, r,
                 hparams.indexer_top_k/r, qsa->compact && n_stream == 1);
@@ -1863,7 +1877,14 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_top_k(
 
         // rectify each head dot product before the sum, as in the DeepSeek lightning indexer
         // mul_mat matches ne[2], so the queries of stream s only meet the blocks of stream s
-        ggml_tensor * score = ggml_mul_mat(ctx0, score_keys, whole ? ggml_reshape_3d(ctx0, q, idx_dim, n_idx_h*n_tps, n_stream) :
+        static const char * stable_score = std::getenv("LLAMA_HRX_QSA_SCORE_QUERY_BATCH");
+        const bool batch_queries = stable_score && std::strcmp(stable_score, "1") == 0 &&
+                whole && n_stream == 1 && n_query >= 1 && n_query <= 4 && idx_dim == 128 && n_idx_h == 4 &&
+                q->type == GGML_TYPE_F32 && score_keys->type == GGML_TYPE_F32 && ggml_is_contiguous(q) &&
+                q->ne[2] == n_query && q->ne[3] == 1 && score_keys->ne[2] == 1 && score_keys->ne[3] == 1 &&
+                reg && std::strcmp(ggml_backend_reg_name(reg), "HRX") == 0;
+        ggml_tensor * score = ggml_mul_mat(ctx0, score_keys, batch_queries ? q :
+                whole ? ggml_reshape_3d(ctx0, q, idx_dim, n_idx_h*n_tps, n_stream) :
                 ggml_view_3d(ctx0, q, idx_dim, n_idx_h*n_query, n_stream, q->nb[1], q->nb[2]*(n_tps - q_first), (first - q_first)*q->nb[2]));
         score = ggml_reshape_4d(ctx0, score, score_blocks, n_idx_h, n_query, n_stream);
         score = ggml_relu(ctx0, score);
@@ -2078,8 +2099,31 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
                     ggml_backend_sched_set_tensor_backend(sched, op, backend);
                 }
                 cb(mask, "qsa_device_mask", il);
-                ggml_tensor * cur = build_attn_mha(q_cur, mctx_cur->get_k(ctx0, il), mctx_cur->get_v(ctx0, il),
-                        nullptr, mask, nullptr, nullptr, nullptr, 0, kq_scale, il, top_k, 0, false, nullptr, nullptr, packed_decode_v);
+                ggml_tensor * k = mctx_cur->get_k(ctx0, il);
+                ggml_tensor * v = mctx_cur->get_v(ctx0, il);
+                ggml_tensor * cur;
+                const auto split = shared_qsa != qsa_inps.end() ? shared_qsa->second->padding_split : std::pair<uint32_t, uint32_t>{};
+                if (!packed_decode_v && split.first > 0 && split.first < nq && split.second < nk && k->ne[2] == nk && v->ne[2] == nk &&
+                        k->ne[3] == 1 && v->ne[3] == 1 && v->nb[1] <= v->nb[2] && k->type == GGML_TYPE_F16 && v->type == GGML_TYPE_F16) {
+                    // Keep the earlier row's gfx1151 reduction order when a later row extends the padded view.
+                    const auto attend = [&](int64_t start, int64_t count, int64_t extent) {
+                        ggml_tensor * q = ggml_view_3d(ctx0, q_cur, q_cur->ne[0], q_cur->ne[1], count,
+                                q_cur->nb[1], q_cur->nb[2], start*q_cur->nb[2]);
+                        ggml_tensor * ms = ggml_view_2d(ctx0, mask, extent, count, mask->nb[1], start*mask->nb[1]);
+                        if (!ggml_is_contiguous(ms)) {
+                            ms = ggml_cont(ctx0, ms);
+                        }
+                        ggml_tensor * ks = extent == nk ? k : ggml_view_3d(ctx0, k, k->ne[0], k->ne[1], extent, k->nb[1], k->nb[2], 0);
+                        ggml_tensor * vs = extent == nk ? v : ggml_view_3d(ctx0, v, v->ne[0], v->ne[1], extent, v->nb[1], v->nb[2], 0);
+                        return build_attn_mha(q, ks, vs, nullptr, ms, nullptr, nullptr, nullptr, 0, kq_scale, il);
+                    };
+                    ggml_tensor * early = attend(0, split.first, split.second);
+                    ggml_tensor * late  = attend(split.first, nq - split.first, nk);
+                    cur = ggml_concat(ctx0, early, late, 1);
+                } else {
+                    cur = build_attn_mha(q_cur, k, v, nullptr, mask, nullptr, nullptr, nullptr, 0, kq_scale, il, top_k, 0,
+                            false, nullptr, nullptr, packed_decode_v);
+                }
                 cb(cur, "kqv_out", il);
                 if (inp->self_v_rot[il]) {
                     cur = llama_mul_mat_hadamard(ctx0, cur, inp->self_v_rot[il]);

@@ -6,6 +6,7 @@
 #include "llama-memory.h"
 
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 struct llama_cparams;
@@ -451,6 +452,7 @@ public:
 
     uint32_t get_n_kv() const;
     uint32_t get_n_kv_rows() const;
+    std::pair<uint32_t, uint32_t> get_query_padding_split(const llama_ubatch & ubatch) const;
 
     ggml_type type_k() const;
     ggml_type type_v() const;
