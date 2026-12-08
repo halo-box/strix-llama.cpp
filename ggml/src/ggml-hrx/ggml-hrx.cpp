@@ -37,7 +37,10 @@ bool ggml_hrx_check(hrx_status_t status, const char * expr, const char * file, i
     return false;
 }
 
+static std::atomic<uint64_t> ggml_hrx_next_buffer_id{1};
+
 struct ggml_hrx_buffer_context {
+    const uint64_t id = ggml_hrx_next_buffer_id.fetch_add(1, std::memory_order_relaxed);
     std::atomic<uint64_t> weight_version{0};
     bool shared_pool = false;
     ggml_hrx_device_context * dev    = nullptr;
@@ -68,6 +71,13 @@ static ggml_backend_buffer_t ggml_hrx_tensor_buffer(const ggml_tensor * t) {
 bool ggml_hrx_tensor_on_device(const ggml_tensor * t) {
     ggml_backend_buffer_t buffer = ggml_hrx_tensor_buffer(t);
     return buffer != nullptr && buffer->iface.get_base == ggml_backend_hrx_buffer_get_base;
+}
+
+static uint64_t ggml_hrx_buffer_id(ggml_backend_buffer_t buffer) {
+    if (buffer == nullptr || buffer->iface.get_base != ggml_backend_hrx_buffer_get_base) {
+        return 0;
+    }
+    return static_cast<const ggml_hrx_buffer_context *>(buffer->context)->id;
 }
 
 // buffer_stream records uploads up to this size. They run before the next graph or read.
@@ -1047,8 +1057,9 @@ static ggml_backend_hrx_context::node_props ggml_hrx_node_props(const ggml_tenso
     ggml_backend_hrx_context::node_props p;
     std::memset(&p, 0, sizeof(p));
     std::memcpy(&p.node, node, sizeof(ggml_tensor));
-    // All HRX buffers have the same fake base address. Thus keep the buffer of each tensor too.
+    // HRX buffers share a fake base address, and freed wrappers can reuse the same address.
     p.node.buffer = ggml_hrx_tensor_buffer(node);
+    p.buffer_id   = ggml_hrx_buffer_id(p.node.buffer);
     for (int j = 0; j < GGML_MAX_SRC; ++j) {
         const ggml_tensor * s = node->src[j];
         if (s == nullptr) {
@@ -1056,6 +1067,7 @@ static ggml_backend_hrx_context::node_props ggml_hrx_node_props(const ggml_tenso
         }
         p.src_data[j] = s->data;
         p.src_buf[j]  = ggml_hrx_tensor_buffer(s);
+        p.src_buf_id[j] = ggml_hrx_buffer_id(p.src_buf[j]);
         std::memcpy(p.src_ne[j], s->ne, sizeof(s->ne));
         std::memcpy(p.src_nb[j], s->nb, sizeof(s->nb));
         p.src_type[j] = s->type;
@@ -1608,6 +1620,9 @@ static ggml_backend_feature * ggml_backend_hrx_get_features(ggml_backend_reg_t) 
 
 static void * ggml_backend_hrx_get_proc_address(ggml_backend_reg_t reg, const char * name) {
     GGML_UNUSED(reg);
+    if (strcmp(name, "ggml_backend_hrx_qsa_selected_prefill") == 0) {
+        return reinterpret_cast<void *>(ggml_backend_hrx_device_supports_op);
+    }
     if (strcmp(name, "ggml_backend_hrx_npu_device") == 0) {
         return reinterpret_cast<void *>(ggml_backend_hrx_npu_device);
     }

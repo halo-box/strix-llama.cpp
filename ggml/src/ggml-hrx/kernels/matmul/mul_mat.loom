@@ -13,6 +13,8 @@ config.decl @ggml.mul_mat.vec_xs_depth : %value: index where [range(%value, 1, 4
 // 1: the last superblock is partial. Only for weight types with 32-value blocks.
 config.decl @ggml.mul_mat.vec_k_tail : %value: index where [range(%value, 0, 1)]
 
+config.decl @ggml.mul_mat.index_score : %value: index where [range(%value, 0, 1)]
+
 target.decl @ggml_wave64
 
 target.decl @ggml_wave32
@@ -1238,27 +1240,49 @@ kernel.def target(@ggml_wave32) export("ggml_mul_mat_tiled_f") @ggml_mul_mat_til
     scf.yield %r0, %r1, %r2v, %r3v, %n_w0, %n_w1, %n_x0, %n_x1 : vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>
   }
 
-  %out_row = index.add %tile_row0, %o_r0 : index
-  %out_col0 = index.add %tile_col0, %o_c0 : index
-  %out_col1 = index.add %out_col0, %c1 : index
-  %out_col2 = index.add %out_col0, %c2 : index
-  %out_col3 = index.add %out_col0, %c3 : index
-  %out_valid0 = index.cmp ult, %out_col0, %n_cols : index
-  %out_valid1 = index.cmp ult, %out_col1, %n_cols : index
-  %out_valid2 = index.cmp ult, %out_col2, %n_cols : index
-  %out_valid3 = index.cmp ult, %out_col3, %n_cols : index
-  %d_offset0 = index.mul %out_col0, %d_s1 : index
-  %d_offset1 = index.mul %out_col1, %d_s1 : index
-  %d_offset2 = index.mul %out_col2, %d_s1 : index
-  %d_offset3 = index.mul %out_col3, %d_s1 : index
-  %d_base0 = index.add %d_batch, %d_offset0 : index
-  %d_base1 = index.add %d_batch, %d_offset1 : index
-  %d_base2 = index.add %d_batch, %d_offset2 : index
-  %d_base3 = index.add %d_batch, %d_offset3 : index
-  func.call @ggml_hrx_mm_store4(%dst_noalias, %d_span, %d_base0, %out_row, %n_rows, %out_valid0, %acc0) : (buffer, index, index, index, index, i1, vector<4xf32>)
-  func.call @ggml_hrx_mm_store4(%dst_noalias, %d_span, %d_base1, %out_row, %n_rows, %out_valid1, %acc1) : (buffer, index, index, index, index, i1, vector<4xf32>)
-  func.call @ggml_hrx_mm_store4(%dst_noalias, %d_span, %d_base2, %out_row, %n_rows, %out_valid2, %acc2) : (buffer, index, index, index, index, i1, vector<4xf32>)
-  func.call @ggml_hrx_mm_store4(%dst_noalias, %d_span, %d_base3, %out_row, %n_rows, %out_valid3, %acc3) : (buffer, index, index, index, index, i1, vector<4xf32>)
+  %score_mode = config.get @ggml.mul_mat.index_score : index
+  %is_score = index.cmp eq, %score_mode, %c1 : index
+  scf.if %is_score {
+    %out_row = index.add %tile_row0, %o_r0 : index
+    %out_col = index.add %tile_col0, %o_c0 : index
+    %out_valid = index.cmp ult, %out_col, %n_cols : index
+    %query = index.div %out_col, %c4 : index
+    %base = index.madd %query, %d_s1, %d_batch : index
+    %positive0 = vector.cmpf ogt, %acc0, %zero4 : vector<4xf32> -> vector<4xi1>
+    %head0 = vector.select %positive0, %acc0, %zero4 : vector<4xf32>
+    %positive1 = vector.cmpf ogt, %acc1, %zero4 : vector<4xf32> -> vector<4xi1>
+    %head1 = vector.select %positive1, %acc1, %zero4 : vector<4xf32>
+    %positive2 = vector.cmpf ogt, %acc2, %zero4 : vector<4xf32> -> vector<4xi1>
+    %head2 = vector.select %positive2, %acc2, %zero4 : vector<4xf32>
+    %positive3 = vector.cmpf ogt, %acc3, %zero4 : vector<4xf32> -> vector<4xi1>
+    %head3 = vector.select %positive3, %acc3, %zero4 : vector<4xf32>
+    %sum01 = vector.addf %head0, %head1 : vector<4xf32>
+    %sum012 = vector.addf %sum01, %head2 : vector<4xf32>
+    %sum = vector.addf %sum012, %head3 : vector<4xf32>
+    func.call @ggml_hrx_mm_store4(%dst_noalias, %d_span, %base, %out_row, %n_rows, %out_valid, %sum) : (buffer, index, index, index, index, i1, vector<4xf32>)
+  } else {
+    %out_row = index.add %tile_row0, %o_r0 : index
+    %out_col0 = index.add %tile_col0, %o_c0 : index
+    %out_col1 = index.add %out_col0, %c1 : index
+    %out_col2 = index.add %out_col0, %c2 : index
+    %out_col3 = index.add %out_col0, %c3 : index
+    %out_valid0 = index.cmp ult, %out_col0, %n_cols : index
+    %out_valid1 = index.cmp ult, %out_col1, %n_cols : index
+    %out_valid2 = index.cmp ult, %out_col2, %n_cols : index
+    %out_valid3 = index.cmp ult, %out_col3, %n_cols : index
+    %d_offset0 = index.mul %out_col0, %d_s1 : index
+    %d_offset1 = index.mul %out_col1, %d_s1 : index
+    %d_offset2 = index.mul %out_col2, %d_s1 : index
+    %d_offset3 = index.mul %out_col3, %d_s1 : index
+    %d_base0 = index.add %d_batch, %d_offset0 : index
+    %d_base1 = index.add %d_batch, %d_offset1 : index
+    %d_base2 = index.add %d_batch, %d_offset2 : index
+    %d_base3 = index.add %d_batch, %d_offset3 : index
+    func.call @ggml_hrx_mm_store4(%dst_noalias, %d_span, %d_base0, %out_row, %n_rows, %out_valid0, %acc0) : (buffer, index, index, index, index, i1, vector<4xf32>)
+    func.call @ggml_hrx_mm_store4(%dst_noalias, %d_span, %d_base1, %out_row, %n_rows, %out_valid1, %acc1) : (buffer, index, index, index, index, i1, vector<4xf32>)
+    func.call @ggml_hrx_mm_store4(%dst_noalias, %d_span, %d_base2, %out_row, %n_rows, %out_valid2, %acc2) : (buffer, index, index, index, index, i1, vector<4xf32>)
+    func.call @ggml_hrx_mm_store4(%dst_noalias, %d_span, %d_base3, %out_row, %n_rows, %out_valid3, %acc3) : (buffer, index, index, index, index, i1, vector<4xf32>)
+  }
   kernel.return
 }
 

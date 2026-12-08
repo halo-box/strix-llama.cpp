@@ -1,6 +1,8 @@
 #include "ggml-hrx-ops.h"
 
 #include <climits>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <string>
 
@@ -394,4 +396,235 @@ int ggml_hrx_fuse_dsv4_hc_post_norm(ggml_backend_hrx_context * ctx, const ggml_c
         GGML_ABORT("%s: failed to run nodes %d..%d (%s)", __func__, i, k, mul->name);
     }
     return k;
+}
+
+// The decode hc mix as two dispatches: MUL_MAT(inject), MUL_MAT(down), SCALE, SILU, MUL_MAT(up), DSV4_HC_PRE for up to 8 tokens, BF16
+// weights. ggml_dsv4_hc_down_inject has the lane work of ggml_mul_mat_vec_f for the down and inject rows (K 8192: 256 lanes for a row) and
+// stores silu(scale * down) in scratch; ggml_dsv4_hc_up_mix has the one of the up rows (K 256: 16 lanes) and the gated mix. Both give the same
+// bits as the nodes. The down and up outputs and the SCALE and SILU outputs are not written. kernels/fused/dsv4_hc_mv.loom.
+static constexpr int64_t GGML_HRX_HC_MIX_MAX_COLS = 8;
+static constexpr int64_t GGML_HRX_HC_MIX_LOW_RANK = 256;
+
+static bool ggml_hrx_hc_mix_weight(const ggml_tensor * w, int64_t k, int64_t rows) {
+    int64_t s[GGML_MAX_DIMS];
+    return w != nullptr && w->type == GGML_TYPE_BF16 && w->ne[0] == k && w->ne[1] == rows && w->ne[2] == 1 && w->ne[3] == 1 &&
+           ggml_hrx_tensor_on_device(w) && ggml_hrx_hc_strides(w, s) && s[0] == 1 && w->view_offs % 2 == 0 && ggml_nbytes(w) <= INT_MAX;
+}
+
+int ggml_hrx_fuse_dsv4_hc_q8_up(ggml_backend_hrx_context * ctx, const ggml_cgraph * cgraph, int i, std::vector<int> * absorbed) {
+    static const char * mode = std::getenv("GGML_HRX_HC_FUSE_Q8_UP");
+    if (!mode || std::strcmp(mode, "1") != 0) {
+        return -1;
+    }
+    const ggml_tensor * up = cgraph->nodes[i];
+    static const char * census = std::getenv("GGML_HRX_HC_FUSE_Q8_CENSUS");
+    const bool log = absorbed && census && std::strcmp(census, "1") == 0 &&
+        up->op == GGML_OP_MUL_MAT && up->ne[0] == 8192 && up->ne[1] >= 2048 &&
+        up->src[0]->type == GGML_TYPE_Q8_0 && up->src[0]->ne[0] == 256;
+    if (!ggml_hrx_hc_q8_up_mat_ok(ctx->device, up) || !ggml_hrx_only_used_by(cgraph, up, 1)) {
+        if (log) std::fprintf(stderr, "hc-q8-census,%s,projection\n", up->name);
+        return -1;
+    }
+    const int j = ggml_hrx_next_node(cgraph, i);
+    const ggml_tensor * pre = j >= 0 ? cgraph->nodes[j] : nullptr;
+    if (!pre || pre->op != GGML_OP_DSV4_HC_PRE || ggml_get_op_params_i32(pre, 1) == 0 || pre->type != GGML_TYPE_F32 ||
+        !ggml_hrx_supports_dsv4_hc(ctx->device, pre)) {
+        if (log) std::fprintf(stderr, "hc-q8-census,%s,next=%s\n", up->name, pre ? ggml_op_desc(pre) : "end");
+        return -1;
+    }
+    const ggml_tensor * gate = pre->src[1];
+    const ggml_tensor * xp = pre->src[0];
+    const ggml_tensor * w = up->src[0];
+    const ggml_tensor * x = up->src[1];
+    const int64_t nt = up->ne[1];
+    constexpr int64_t embd = 2048;
+    if (!gate || gate->op != GGML_OP_RESHAPE || gate->src[0] != up || !ggml_hrx_only_used_by(cgraph, gate, 1) ||
+        xp->type != GGML_TYPE_F32 || xp->ne[0] != embd || xp->ne[1] != 4 || xp->ne[2] != nt || xp->ne[3] != 1 ||
+        pre->ne[0] != embd || pre->ne[1] != nt || pre->ne[2] != 1 || pre->ne[3] != 1 ||
+        !ggml_is_contiguous(xp) || !ggml_is_contiguous(pre) ||
+        !ggml_hrx_tensor_on_device(w) || !ggml_hrx_tensor_on_device(x) || !ggml_hrx_tensor_on_device(xp) ||
+        !ggml_hrx_tensor_on_device(pre) ||
+        ggml_hrx_overlap(w, x) || ggml_hrx_overlap(w, xp) || ggml_hrx_overlap(x, xp) ||
+        ggml_hrx_overlap(pre, w) || ggml_hrx_overlap(pre, xp)) {
+        if (log) std::fprintf(stderr, "hc-q8-census,%s,layout,pre_x=%d,pre_xp=%d,pre_w=%d,x_xp=%d\n",
+                              up->name, ggml_hrx_overlap(pre, x), ggml_hrx_overlap(pre, xp),
+                              ggml_hrx_overlap(pre, w), ggml_hrx_overlap(x, xp));
+        return -1;
+    }
+    const bool staged = ggml_hrx_overlap(pre, x);
+    if (absorbed) {
+        if (log) std::fprintf(stderr, "hc-q8-census,%s,eligible,staged=%d\n", up->name, staged);
+        return j;
+    }
+    ggml_hrx_kernel_desc desc;
+    desc.file   = "fused/dsv4_hc_q8_up.loom";
+    desc.symbol = "ggml_dsv4_hc_q8_prefill_up_mix";
+    desc.libs   = {"motifs/common.loom", "motifs/float.loom", "motifs/q8_0.loom", "motifs/wmma.loom",
+                   "matmul/lib/mm_core.loom", "matmul/lib/mm_wmma.loom", "matmul/mul_mat_wmma_q8_0.loom",
+                   "matmul/mul_mat_wmma_bf16.loom", "fused/dsv4_hc.loom"};
+    desc.config = {{"ggml.dsv4_hc.q8_input_f16", staged ? "1" : "0"},
+                   {"ggml.dsv4_hc.q8_tail", nt % 128 != 0 ? "1" : "0"}};
+    auto * kernel = ggml_hrx_get_kernel(ctx->device, desc);
+    if (!kernel) {
+        return -1;
+    }
+    const ggml_tensor * gate_input = x;
+    if (staged) {
+        gate_input = ggml_hrx_scratch(ctx, ggml_nelements(x) * sizeof(ggml_fp16_t));
+        if (!gate_input) {
+            return -1;
+        }
+        ggml_hrx_kernel_desc cvt;
+        cvt.file = "matmul/mul_mat_q8_staged.loom";
+        cvt.symbol = "ggml_q8_stage_f16";
+        auto * cvt_kernel = ggml_hrx_get_kernel(ctx->device, cvt);
+        if (!cvt_kernel) {
+            return -1;
+        }
+        const int64_t vecs = ggml_nelements(x) / 4;
+        if (!ggml_hrx_dispatch(ctx, cvt_kernel, {vecs}, {vecs}, {x, gate_input})) {
+            GGML_ABORT("%s: failed to stage node %d (%s)", __func__, i, up->name);
+        }
+    }
+    const std::vector<const ggml_tensor *> writes = {pre};
+    ctx->dispatch_writes = &writes;
+    const auto ok = ggml_hrx_dispatch(ctx, kernel, {embd, nt},
+        {w->ne[0], w->ne[1], nt, (int64_t) (ggml_nbytes(w) / 2), ggml_hrx_hc_span(x),
+         (int64_t) (w->nb[1] / 2), (int64_t) (x->nb[1] / 4), ggml_hrx_hc_bits(ggml_get_op_params_f32(pre, 0)),
+         (int64_t) (xp->nb[1] / 4), (int64_t) (xp->nb[2] / 4), ggml_hrx_hc_span(xp),
+         (int64_t) (pre->nb[1] / 4), ggml_hrx_hc_span(pre)},
+        {w, gate_input, xp, pre});
+    ctx->dispatch_writes = nullptr;
+    if (!ok) {
+        GGML_ABORT("%s: failed to run nodes %d..%d (%s)", __func__, i, j, pre->name);
+    }
+    return j;
+}
+
+int ggml_hrx_fuse_dsv4_hc_mix(ggml_backend_hrx_context * ctx, const ggml_cgraph * cgraph, int i, std::vector<int> * absorbed) {
+    GGML_UNUSED(absorbed);
+    const ggml_hrx_tune * tune = ctx->device->tune;
+    const ggml_tensor * inj    = cgraph->nodes[i];
+    if (inj->op != GGML_OP_MUL_MAT || inj->type != GGML_TYPE_F32 || inj->src[0]->type != GGML_TYPE_BF16) {
+        return -1;
+    }
+    const ggml_tensor * xn = inj->src[1];
+    const int64_t       k  = xn->ne[0];
+    const int64_t       nt = xn->ne[1];
+    // The unfused inject rows must run ggml_mul_mat_vec_f: more K than the vec_xs kernel takes.
+    if (xn->type != GGML_TYPE_F32 || xn->ne[2] != 1 || xn->ne[3] != 1 || nt > GGML_HRX_HC_MIX_MAX_COLS || nt > tune->mul_mat_vec[GGML_TYPE_BF16].max_cols ||
+        k % 8 != 0 || k <= tune->mul_mat_vec[GGML_TYPE_BF16].xs_max_k || inj->ne[0] != GGML_HRX_HC || inj->ne[1] != nt ||
+        !ggml_hrx_hc_mix_weight(inj->src[0], k, GGML_HRX_HC)) {
+        return -1;
+    }
+    const int j = ggml_hrx_next_node(cgraph, i);
+    const ggml_tensor * dn = j >= 0 ? cgraph->nodes[j] : nullptr;
+    if (dn == nullptr || dn->op != GGML_OP_MUL_MAT || dn->src[1] != xn || dn->type != GGML_TYPE_F32 || dn->ne[1] != nt ||
+        !ggml_hrx_hc_mix_weight(dn->src[0], k, GGML_HRX_HC_MIX_LOW_RANK) || !ggml_hrx_only_used_by(cgraph, dn, 1)) {
+        return -1;
+    }
+    const int l = ggml_hrx_next_node(cgraph, j);
+    const ggml_tensor * sc = l >= 0 ? cgraph->nodes[l] : nullptr;
+    if (sc == nullptr || sc->op != GGML_OP_SCALE || sc->src[0] != dn || sc->type != GGML_TYPE_F32 || ggml_get_op_params_f32(sc, 1) != 0.0f ||
+        !ggml_hrx_only_used_by(cgraph, sc, 1)) {
+        return -1;
+    }
+    const int m = ggml_hrx_next_node(cgraph, l);
+    const ggml_tensor * silu = m >= 0 ? cgraph->nodes[m] : nullptr;
+    if (silu == nullptr || silu->op != GGML_OP_UNARY || ggml_get_unary_op(silu) != GGML_UNARY_OP_SILU || silu->src[0] != sc ||
+        silu->type != GGML_TYPE_F32 || !ggml_hrx_only_used_by(cgraph, silu, 1)) {
+        return -1;
+    }
+    const int q = ggml_hrx_next_node(cgraph, m);
+    const ggml_tensor * up = q >= 0 ? cgraph->nodes[q] : nullptr;
+    if (up == nullptr || up->op != GGML_OP_MUL_MAT || up->src[1] != silu || up->type != GGML_TYPE_F32 || up->ne[1] != nt ||
+        up->ne[0] % (4 * GGML_HRX_HC) != 0 || !ggml_hrx_hc_mix_weight(up->src[0], GGML_HRX_HC_MIX_LOW_RANK, up->ne[0]) ||
+        !ggml_hrx_only_used_by(cgraph, up, 1)) {
+        return -1;
+    }
+    const int64_t n_embd = up->ne[0] / GGML_HRX_HC;
+    const int r = ggml_hrx_next_node(cgraph, q);
+    const ggml_tensor * pre = r >= 0 ? cgraph->nodes[r] : nullptr;
+    if (pre == nullptr || pre->op != GGML_OP_DSV4_HC_PRE || ggml_get_op_params_i32(pre, 1) == 0 || pre->type != GGML_TYPE_F32 ||
+        !ggml_hrx_supports_dsv4_hc(ctx->device, pre)) {
+        return -1;
+    }
+    const ggml_tensor * gate = pre->src[1];
+    if (gate->op == GGML_OP_RESHAPE && gate->src[0] == up && ggml_hrx_only_used_by(cgraph, gate, 1)) {
+        gate = up;
+    }
+    const ggml_tensor * xp = pre->src[0];
+    int64_t xs[GGML_MAX_DIMS];
+    int64_t ds[GGML_MAX_DIMS];
+    int64_t is[GGML_MAX_DIMS];
+    if (gate != up || xp->type != GGML_TYPE_F32 || pre->ne[0] != n_embd || pre->ne[1] != nt || xp->ne[0] != n_embd || xp->ne[2] != nt ||
+        !ggml_hrx_hc_strides(xp, xs) || !ggml_hrx_hc_strides(pre, ds) || !ggml_hrx_hc_strides(inj, is) || ds[0] != 1 || is[0] != 1 ||
+        !ggml_hrx_tensor_on_device(xn) || !ggml_hrx_tensor_on_device(xp) || ggml_hrx_overlap(pre, xp) || ggml_hrx_overlap(pre, xn) ||
+        ggml_hrx_overlap(inj, xn) || ggml_hrx_overlap(inj, pre)) {
+        return -1;
+    }
+    const ggml_tensor * w_inj = inj->src[0];
+    const ggml_tensor * w_dn  = dn->src[0];
+    const ggml_tensor * w_up  = up->src[0];
+    int64_t xcs[GGML_MAX_DIMS];
+    if (!ggml_hrx_elem_strides(xn, xcs) || xcs[0] != 1) {
+        return -1;
+    }
+    if (ggml_hrx_offset(w_up) % 16 != 0) {
+        return -1;
+    }
+    if (absorbed != nullptr) {
+        return r;
+    }
+    int64_t wis[GGML_MAX_DIMS];
+    int64_t wds[GGML_MAX_DIMS];
+    int64_t wus[GGML_MAX_DIMS];
+    ggml_hrx_elem_strides(w_inj, wis);
+    ggml_hrx_elem_strides(w_dn, wds);
+    ggml_hrx_elem_strides(w_up, wus);
+    const ggml_tensor * act = ggml_hrx_scratch(ctx, (size_t) (GGML_HRX_HC_MIX_LOW_RANK * nt * sizeof(float)));
+    if (act == nullptr) {
+        return -1;
+    }
+    const int64_t act_span = GGML_HRX_HC_MIX_LOW_RANK * nt;
+
+    ggml_hrx_kernel_desc a;
+    a.file   = "fused/dsv4_hc_mv.loom";
+    a.symbol = "ggml_dsv4_hc_down_inject";
+    a.libs   = { "motifs/reduce.loom" };
+    a.config = {
+        { "ggml.mul_mat.vec_cols", std::to_string(nt) },
+        { "ggml.mul_mat.vec_f_lanes", std::to_string(ggml_hrx_mul_mat_vec_f_lanes(k)) },
+        { "ggml.dsv4_hc.cols", std::to_string(nt) },
+    };
+    ggml_hrx_kernel_desc b;
+    b.file   = "fused/dsv4_hc_mv.loom";
+    b.symbol = "ggml_dsv4_hc_up_mix";
+    b.libs   = { "motifs/reduce.loom" };
+    b.config = a.config;
+    ggml_hrx_kernel * ka = ggml_hrx_get_kernel(ctx->device, a);
+    ggml_hrx_kernel * kb = ggml_hrx_get_kernel(ctx->device, b);
+    if (ka == nullptr || kb == nullptr) {
+        return -1;
+    }
+    const std::vector<const ggml_tensor *> writes = { inj, pre };
+    ctx->dispatch_writes = &writes;
+    const int64_t n_rows = GGML_HRX_HC_MIX_LOW_RANK + GGML_HRX_HC;
+    bool ok = ggml_hrx_dispatch(ctx, ka, { n_rows, nt, 1 },
+        {
+            k, GGML_HRX_HC_MIX_LOW_RANK, GGML_HRX_HC, nt, xcs[1], ggml_hrx_hc_span(xn), wds[1], ggml_hrx_hc_span(w_dn), wis[1], ggml_hrx_hc_span(w_inj),
+            act_span, is[1], ggml_hrx_hc_span(inj), ggml_hrx_hc_bits(ggml_get_op_params_f32(sc, 0)),
+        },
+        { w_dn, w_inj, xn, act, inj });
+    ok = ok && ggml_hrx_dispatch(ctx, kb, { n_embd / 4 },
+        {
+            n_embd, wus[1], ggml_hrx_hc_span(w_up), act_span, xs[1], xs[2], ggml_hrx_hc_span(xp), ds[1], ggml_hrx_hc_span(pre),
+            ggml_hrx_hc_bits(ggml_get_op_params_f32(pre, 0)),
+        },
+        { act, w_up, xp, pre });
+    ctx->dispatch_writes = nullptr;
+    if (!ok) {
+        GGML_ABORT("%s: failed to run nodes %d..%d (%s)", __func__, i, r, pre->name);
+    }
+    return r;
 }

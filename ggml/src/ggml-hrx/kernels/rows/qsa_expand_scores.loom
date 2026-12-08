@@ -1,0 +1,69 @@
+target.decl @ggml_wave32
+
+func.def inline @ggml_qsa_read_score(%scores: view<[%span]xf32>, %span: index, %base: index, %blocks: index, %bid: i32) -> (f32) {
+  %zero = scalar.constant 0.0 : f32
+  %b = index.cast %bid : i32 to index
+  %valid = index.cmp ult, %b, %blocks : index
+  %value = scf.if %valid -> (f32) {
+    %i0 = index.add %base, %b : index
+    %i = index.assume %i0 [range(%i0, 0, 8388607), lt(%i0, %span)] : index
+    %x = view.load %scores[%i] : view<[%span]xf32> -> f32
+    scf.yield %x : f32
+  } else {
+    scf.yield %zero : f32
+  }
+  func.return %value : f32
+}
+
+kernel.def target(@ggml_wave32) export("ggml_qsa_expand_scores_f32") @ggml_qsa_expand_scores_f32(%cells: index, %queries: index) {
+  %c1 = index.constant 1 : index
+  %c512 = index.constant 512 : index
+  %c128 = index.constant 128 : index
+  %c511 = index.constant 511 : index
+  %rounded = index.add %cells, %c511 : index
+  %groups = index.div %rounded, %c512 : index
+  kernel.launch.config workgroups(%groups, %queries, %c1) workgroup_size(%c128, %c1, %c1) : index
+} launch(%cells_in: index, %blocks_in: index, %score_span_in: index, %dst_span_in: index, %scores: buffer, %map: buffer, %mask: buffer, %dst: buffer) {
+  %cells = index.assume %cells_in [range(%cells_in, 8192, 65536), multiple_of(%cells_in, 256)] : index
+  %blocks = index.assume %blocks_in [range(%blocks_in, 1, 16384)] : index
+  %span = index.assume %score_span_in [range(%score_span_in, 1, 8388608)] : index
+  %dst_span = index.assume %dst_span_in [range(%dst_span_in, 4, 33554432)] : index
+  %t = kernel.workitem.id<x> : index
+  %group = kernel.workgroup.id<x> : index
+  %q = kernel.workgroup.id<y> : index
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c3 = index.constant 3 : index
+  %c4 = index.constant 4 : index
+  %c512 = index.constant 512 : index
+  %zero = index.constant 0 : offset
+  %t4 = index.mul %t, %c4 : index
+  %j0 = index.madd %group, %c512, %t4 : index
+  %tail = index.sub %cells, %c3 : index
+  %live = index.cmp ult, %j0, %tail : index
+  scf.if %live {
+    %j = index.assume %j0 [range(%j0, 0, 65532), lt(%j0, %tail)] : index
+    %dst0 = index.madd %q, %cells, %j : index
+    %dst_tail = index.sub %dst_span, %c3 : index
+    %di = index.assume %dst0 [range(%dst0, 0, 33554428), lt(%dst0, %dst_tail)] : index
+    %base = index.mul %q, %blocks : index
+    %sv = buffer.view %scores[%zero] : buffer -> view<[%span]xf32>
+    %mv = buffer.view %map[%zero] : buffer -> view<[%cells]xi32>
+    %bv = buffer.view %mask[%zero] : buffer -> view<[%dst_span]xf16>
+    %dv = buffer.view %dst[%zero] : buffer -> view<[%dst_span]xf32>
+    %maps = vector.load %mv[%j] : view<[%cells]xi32> -> vector<4xi32>
+    %biases = vector.load %bv[%di] : view<[%dst_span]xf16> -> vector<4xf16>
+    %z = vector.splatf 0.0 : vector<4xf32>
+    %result = scf.for %i = [%c0 to %c4 step %c1](%o = %z : vector<4xf32>) -> (vector<4xf32>) unroll {
+      %b = vector.extract %maps[%i] : vector<4xi32> -> i32
+      %v = func.call @ggml_qsa_read_score(%sv, %span, %base, %blocks, %b) : (view<[%span]xf32>, index, index, index, i32) -> (f32)
+      %h = vector.extract %biases[%i] : vector<4xf16> -> f16
+      %bf = scalar.extf %h : f16 to f32
+      %y = scalar.addf %v, %bf : f32
+      %next = vector.insert %y into %o[%i] : f32, vector<4xf32>
+      scf.yield %next : vector<4xf32>
+    }
+    vector.store %result, %dv[%di] : vector<4xf32>, view<[%dst_span]xf32>
+  }
+  kernel.return
+}

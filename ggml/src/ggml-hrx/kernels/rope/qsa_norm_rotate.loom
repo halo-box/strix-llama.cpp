@@ -1,0 +1,313 @@
+target.decl @ggml_wave64
+
+config.decl @ggml.rope.mrope : %value: index where [range(%value, 2, 2)]
+config.decl @ggml.qsa.norm_rope.cache : %value: index where [range(%value, 0, 1)]
+template.decl @ggml.reduce.sum_f32(%value: f32, %lanes: index) -> (f32)
+func.def inline @ggml_hrx_rms_norm_sq(%acc: f32, %v: vector<4xf32>) -> (f32) {
+  %sq = vector.mulf %v, %v : vector<4xf32>
+  %r = vector.reduce<addf> %sq, %acc : vector<4xf32>, f32
+  func.return %r : f32
+}
+
+func.def inline @ggml_hrx_qsa_angle(%pos: buffer, %i2: index, %ne2: index, %pos_span: index, %j: index, %is_rot: i1, %log2_theta_scale_bits: index, %freq_scale_bits: index, %ext_factor_bits: index, %corr0_bits: index, %corr1_bits: index, %mscale_bits: index, %sec0_in: index, %sec1_in: index, %sec2_in: index, %sec3_in: index) -> (f32, f32) {
+  %c1 = index.constant 1 : index
+  %c2 = index.constant 2 : index
+  %n_offs = index.constant 0 : index
+  %zero = index.constant 0 : offset
+  %ff = buffer.assume.alignment %pos {minimum_alignment = 4} : buffer
+  %ff_span = index.constant 1 : index
+  %has_ff = index.constant 0 : index
+  %cos_theta, %sin_theta = scf.if %is_rot -> (f32, f32) {
+    // Here ch >= n_offs. Thus k >= 0.
+    %half_offs = index.div %n_offs, %c2 : index
+    %k_raw = index.sub %j, %half_offs : index
+    %k = index.assume %k_raw [range(%k_raw, 0, 1073741823)] : index
+    %mrope = config.get @ggml.rope.mrope : index
+    %c0 = index.constant 0 : index
+    %c3 = index.constant 3 : index
+    %is_mrope = index.cmp ne, %mrope, %c0 : index
+    %stream = scf.if %is_mrope -> (index) {
+      %sec0 = index.assume %sec0_in [range(%sec0_in, 0, 1024)] : index
+      %sec1 = index.assume %sec1_in [range(%sec1_in, 0, 1024)] : index
+      %sec2 = index.assume %sec2_in [range(%sec2_in, 0, 1024)] : index
+      %sec3 = index.assume %sec3_in [range(%sec3_in, 0, 1024)] : index
+      %sec01 = index.add %sec0, %sec1 : index
+      %sec012 = index.add %sec01, %sec2 : index
+      %sect_raw = index.add %sec012, %sec3 : index
+      %sect = index.assume %sect_raw [range(%sect_raw, 1, 4096)] : index
+      %sector = index.rem %k, %sect : index
+      %is_imrope = index.cmp eq, %mrope, %c2 : index
+      %st = scf.if %is_imrope -> (index) {
+        %m3 = index.rem %sector, %c3 : index
+        %u0 = index.mul %sec0, %c3 : index
+        %u1 = index.mul %sec1, %c3 : index
+        %u2 = index.mul %sec2, %c3 : index
+        %lt0 = index.cmp ult, %sector, %u0 : index
+        %lt1 = index.cmp ult, %sector, %u1 : index
+        %lt2 = index.cmp ult, %sector, %u2 : index
+        %m0 = index.cmp eq, %m3, %c0 : index
+        %m1 = index.cmp eq, %m3, %c1 : index
+        %m2 = index.cmp eq, %m3, %c2 : index
+        %is_t = scalar.andi %m0, %lt0 : i1
+        %is_h = scalar.andi %m1, %lt1 : i1
+        %is_w = scalar.andi %m2, %lt2 : i1
+        %s_w = scf.select %is_w, %c2, %c3 : index
+        %s_t = scf.select %is_t, %c0, %s_w : index
+        %s_h = scf.select %is_h, %c1, %s_t : index
+        scf.yield %s_h : index
+      } else {
+        %ge0 = index.cmp uge, %sector, %sec0 : index
+        %lt_w = index.cmp ult, %sector, %sec01 : index
+        %ge_w = index.cmp uge, %sector, %sec01 : index
+        %lt_e = index.cmp ult, %sector, %sec012 : index
+        %ge_e = index.cmp uge, %sector, %sec012 : index
+        %is_h = scalar.andi %ge0, %lt_w : i1
+        %is_w = scalar.andi %ge_w, %lt_e : i1
+        %s_e = scf.select %ge_e, %c3, %c0 : index
+        %s_w = scf.select %is_w, %c2, %s_e : index
+        %s_h = scf.select %is_h, %c1, %s_w : index
+        scf.yield %s_h : index
+      }
+      scf.yield %st : index
+    } else {
+      scf.yield %c0 : index
+    }
+    %pos_stream = index.mul %stream, %ne2 : index
+    %pos_idx = index.add %i2, %pos_stream : index
+    %pos_off = index.assume %pos_idx [range(%pos_idx, 0, 2147483646)] : index
+    %pos_ok = index.cmp ult, %pos_off, %pos_span : index
+    %c0_i32 = scalar.constant 0 : i32
+    %p_i32 = scf.if %pos_ok -> (i32) {
+      %pos_view = buffer.view %pos[%zero] : buffer -> view<[%pos_span]xi32>
+      %pv = view.load %pos_view[%pos_off] : view<[%pos_span]xi32> -> i32
+      scf.yield %pv : i32
+    } else {
+      scf.yield %c0_i32 : i32
+    }
+    %p = scalar.sitofp %p_i32 : i32 to f32
+
+    %log2_theta_scale_i32 = index.cast %log2_theta_scale_bits : index to i32
+    %freq_scale_i32 = index.cast %freq_scale_bits : index to i32
+    %ext_factor_i32 = index.cast %ext_factor_bits : index to i32
+    %corr0_i32 = index.cast %corr0_bits : index to i32
+    %corr1_i32 = index.cast %corr1_bits : index to i32
+    %mscale_i32 = index.cast %mscale_bits : index to i32
+    %log2_theta_scale_vec = vector.from_elements %log2_theta_scale_i32 : vector<1xi32>
+    %freq_scale_vec = vector.from_elements %freq_scale_i32 : vector<1xi32>
+    %ext_factor_vec = vector.from_elements %ext_factor_i32 : vector<1xi32>
+    %corr0_vec = vector.from_elements %corr0_i32 : vector<1xi32>
+    %corr1_vec = vector.from_elements %corr1_i32 : vector<1xi32>
+    %mscale_vec = vector.from_elements %mscale_i32 : vector<1xi32>
+    %log2_theta_scale_fvec = vector.bitcast %log2_theta_scale_vec : vector<1xi32> to vector<1xf32>
+    %freq_scale_fvec = vector.bitcast %freq_scale_vec : vector<1xi32> to vector<1xf32>
+    %ext_factor_fvec = vector.bitcast %ext_factor_vec : vector<1xi32> to vector<1xf32>
+    %corr0_fvec = vector.bitcast %corr0_vec : vector<1xi32> to vector<1xf32>
+    %corr1_fvec = vector.bitcast %corr1_vec : vector<1xi32> to vector<1xf32>
+    %mscale_fvec = vector.bitcast %mscale_vec : vector<1xi32> to vector<1xf32>
+    %log2_theta_scale = vector.extract %log2_theta_scale_fvec[0] : vector<1xf32> -> f32
+    %freq_scale = vector.extract %freq_scale_fvec[0] : vector<1xf32> -> f32
+    %ext_factor = vector.extract %ext_factor_fvec[0] : vector<1xf32> -> f32
+    %corr0 = vector.extract %corr0_fvec[0] : vector<1xf32> -> f32
+    %corr1 = vector.extract %corr1_fvec[0] : vector<1xf32> -> f32
+    %mscale = vector.extract %mscale_fvec[0] : vector<1xf32> -> f32
+
+    %k_i32 = index.cast %k : index to i32
+    %k_f32 = scalar.sitofp %k_i32 : i32 to f32
+    %freq_exp = scalar.mulf %k_f32, %log2_theta_scale : f32
+    %freq = scalar.exp2f<afn> %freq_exp : f32
+    %theta_base = scalar.mulf %p, %freq : f32
+    %use_ff = index.cmp eq, %has_ff, %c1 : index
+    %theta_extrap = scf.if %use_ff -> (f32) {
+      %ff_ok = index.cmp ult, %k, %ff_span : index
+      %scaled = scf.if %ff_ok -> (f32) {
+        %ff_view = buffer.view %ff[%zero] : buffer -> view<[%ff_span]xf32>
+        %factor = view.load %ff_view[%k] : view<[%ff_span]xf32> -> f32
+        %q = scalar.divf %theta_base, %factor : f32
+        scf.yield %q : f32
+      } else {
+        scf.yield %theta_base : f32
+      }
+      scf.yield %scaled : f32
+    } else {
+      scf.yield %theta_base : f32
+    }
+
+    // As in ggml-cpu, YaRN is not used when ext_factor is 0.
+    %c0_f32 = scalar.constant 0.0 : f32
+    %c1_f32 = scalar.constant 1.0 : f32
+    %min_span = scalar.constant 0.001 : f32
+    %theta_interp = scalar.mulf %freq_scale, %theta_extrap : f32
+    %corr_span = scalar.subf %corr1, %corr0 : f32
+    %corr_span_safe = scalar.maxnumf %corr_span, %min_span : f32
+    %ramp_num = scalar.subf %k_f32, %corr0 : f32
+    %ramp_y = scalar.divf %ramp_num, %corr_span_safe : f32
+    %ramp_y_clamped = scalar.clampf<number> %ramp_y, %c0_f32, %c1_f32 : f32
+    %ramp = scalar.subf %c1_f32, %ramp_y_clamped : f32
+    %ramp_mix = scalar.mulf %ramp, %ext_factor : f32
+    %keep = scalar.subf %c1_f32, %ramp_mix : f32
+    %interp_part = scalar.mulf %theta_interp, %keep : f32
+    %extrap_part = scalar.mulf %theta_extrap, %ramp_mix : f32
+    %theta_yarn = scalar.addf %interp_part, %extrap_part : f32
+    %has_ext = scalar.cmpf one, %ext_factor, %c0_f32 : f32
+    %theta = scf.select %has_ext, %theta_yarn, %theta_interp : f32
+
+    // The approximate sin and cos need an angle in [-pi, pi]. A two-part 2*pi keeps the precision.
+    %inv_two_pi = scalar.constant 0.15915494309189535 : f32
+    %two_pi_hi = scalar.constant 6.2831854820251465 : f32
+    %two_pi_lo = scalar.constant -1.7484556000744487e-07 : f32
+    %turns = scalar.mulf %theta, %inv_two_pi : f32
+    %turns_n = scalar.roundf %turns : f32
+    %neg_n = scalar.negf %turns_n : f32
+    %red_hi = scalar.fmaf %neg_n, %two_pi_hi, %theta : f32
+    %red = scalar.fmaf %neg_n, %two_pi_lo, %red_hi : f32
+    %cos_raw = scalar.cosf<afn> %red : f32
+    %sin_raw = scalar.sinf<afn> %red : f32
+    %cos_m = scalar.mulf %cos_raw, %mscale : f32
+    %sin_m = scalar.mulf %sin_raw, %mscale : f32
+    scf.yield %cos_m, %sin_m : f32, f32
+  } else {
+    %one_f32 = scalar.constant 1.0 : f32
+    %zero_f32 = scalar.constant 0.0 : f32
+    scf.yield %one_f32, %zero_f32 : f32, f32
+  }
+  func.return %cos_theta, %sin_theta : f32, f32
+}
+
+kernel.def target(@ggml_wave64) export("ggml_qsa_norm_rotate") @ggml_qsa_norm_rotate(%groups: index) {
+  %one = index.constant 1 : index
+  %wg = index.constant 256 : index
+  kernel.launch.config workgroups(%groups, %one, %one) workgroup_size(%wg, %one, %one) : index
+} launch(%rows_in: index, %heads_in: index, %tokens_in: index, %head_stride_in: index, %token_stride_in: index, %span_in: index, %dst_span_in: index, %dst_rows_in: index, %pos_span_in: index, %eps_bits: index, %log2_theta_scale_bits: index, %freq_scale_bits: index, %ext_factor_bits: index, %corr0_bits: index, %corr1_bits: index, %mscale_bits: index, %sec0: index, %sec1: index, %sec2: index, %sec3: index, %src: buffer, %weight: buffer, %pos: buffer, %slots: buffer, %dst: buffer) {
+  %rows = index.assume %rows_in [range(%rows_in, 2, 524288)] : index
+  %heads = index.assume %heads_in [range(%heads_in, 2, 16)] : index
+  %tokens = index.assume %tokens_in [range(%tokens_in, 1, 32768)] : index
+  %head_stride = index.assume %head_stride_in [range(%head_stride_in, 256, 512), multiple_of(%head_stride_in, 4)] : index
+  %token_stride = index.assume %token_stride_in [range(%token_stride_in, 512, 8192), multiple_of(%token_stride_in, 4)] : index
+  %span = index.assume %span_in [range(%span_in, 512, 268435456)] : index
+  %dst_span = index.assume %dst_span_in [range(%dst_span_in, 512, 2147483640)] : index
+  %dst_rows = index.assume %dst_rows_in [range(%dst_rows_in, 1, 4194303)] : index
+  %pos_span = index.assume %pos_span_in [range(%pos_span_in, 4, 131072)] : index
+  %zero = index.constant 0 : offset
+  %c0 = index.constant 0 : index
+  %c4 = index.constant 4 : index
+  %c32 = index.constant 32 : index
+  %c64 = index.constant 64 : index
+  %c256 = index.constant 256 : index
+  %c512 = index.constant 512 : index
+  %wave = kernel.subgroup.id : index
+  %lane0 = kernel.subgroup.lane.id : index
+  %lane = index.assume %lane0 [range(%lane0, 0, 63)] : index
+  %grp = kernel.workgroup.id<x> : index
+  %row = index.madd %grp, %c4, %wave : index
+  %in = index.cmp ult, %row, %rows : index
+  scf.if %in {
+    %tok = index.div %row, %heads : index
+    %head = index.rem %row, %heads : index
+    %feature = index.mul %lane, %c4 : index
+    %lo = index.mul %tok, %token_stride : index
+    %ls = index.madd %head, %head_stride, %lo : index
+    %src_at0 = index.add %ls, %feature : index
+    %src_last = index.sub %span, %c4 : index
+    %src_at = index.assume %src_at0 [range(%src_at0, 0, 268435452), multiple_of(%src_at0, 4), le(%src_at0, %src_last)] : index
+    %src_v = buffer.view %src[%zero] : buffer -> view<[%span]xf32>
+    %weight_v = buffer.view %weight[%zero] : buffer -> view<256xf32>
+    %x = vector.load %src_v[%src_at] : view<[%span]xf32> -> vector<4xf32>
+    %wf = vector.load %weight_v[%feature] : view<256xf32> -> vector<4xf32>
+    %zero_f32 = scalar.constant 0.0 : f32
+    %local = func.call @ggml_hrx_rms_norm_sq(%zero_f32, %x) : (f32, vector<4xf32>) -> (f32)
+    %sum = template.apply<@ggml.reduce.sum_f32>(%local, %c64) : (f32, index) -> (f32)
+    %eps_i32 = index.cast %eps_bits : index to i32
+    %eps_v = vector.from_elements %eps_i32 : vector<1xi32>
+    %eps_f = vector.bitcast %eps_v : vector<1xi32> to vector<1xf32>
+    %eps = vector.extract %eps_f[0] : vector<1xf32> -> f32
+    %one = scalar.constant 1.0 : f32
+    %channels = scalar.constant 256.0 : f32
+    %mean = scalar.divf %sum, %channels : f32
+    %biased = scalar.addf %mean, %eps : f32
+    %root = scalar.sqrtf %biased : f32
+    %factor = scalar.divf %one, %root : f32
+    %fv = vector.splat %factor : vector<4xf32>
+    %normed = vector.mulf %x, %fv : vector<4xf32>
+    %weighted = vector.mulf %normed, %wf : vector<4xf32>
+    %rot = index.cmp ult, %feature, %c64 : index
+    %first = index.cmp ult, %feature, %c32 : index
+    %pair_base = index.rem %feature, %c32 : index
+    %shift = scalar.constant 8 : i32
+    %simd = scalar.constant 32 : i32
+    %w0 = vector.extract %weighted[0] : vector<4xf32> -> f32
+    %peer0, %present0 = kernel.subgroup.shuffle<xor> %w0, %shift, %simd : f32, i32, i32
+    %w1 = vector.extract %weighted[1] : vector<4xf32> -> f32
+    %peer1, %present1 = kernel.subgroup.shuffle<xor> %w1, %shift, %simd : f32, i32, i32
+    %w2 = vector.extract %weighted[2] : vector<4xf32> -> f32
+    %peer2, %present2 = kernel.subgroup.shuffle<xor> %w2, %shift, %simd : f32, i32, i32
+    %w3 = vector.extract %weighted[3] : vector<4xf32> -> f32
+    %peer3, %present3 = kernel.subgroup.shuffle<xor> %w3, %shift, %simd : f32, i32, i32
+    %out = scf.if %rot -> (vector<4xf32>) {
+      %off0 = index.constant 0 : index
+      %key0 = index.add %pair_base, %off0 : index
+      %c0f, %s0f = func.call @ggml_hrx_qsa_angle(%pos, %tok, %tokens, %pos_span, %key0, %rot, %log2_theta_scale_bits, %freq_scale_bits, %ext_factor_bits, %corr0_bits, %corr1_bits, %mscale_bits, %sec0, %sec1, %sec2, %sec3) : (buffer, index, index, index, index, i1, index, index, index, index, index, index, index, index, index, index) -> (f32, f32)
+      %ownc0 = scalar.mulf %w0, %c0f : f32
+      %peers0 = scalar.mulf %peer0, %s0f : f32
+      %left0 = scalar.subf %ownc0, %peers0 : f32
+      %right0 = scalar.addf %peers0, %ownc0 : f32
+      %out0 = scf.select %first, %left0, %right0 : f32
+      %off1 = index.constant 1 : index
+      %key1 = index.add %pair_base, %off1 : index
+      %c1f, %s1f = func.call @ggml_hrx_qsa_angle(%pos, %tok, %tokens, %pos_span, %key1, %rot, %log2_theta_scale_bits, %freq_scale_bits, %ext_factor_bits, %corr0_bits, %corr1_bits, %mscale_bits, %sec0, %sec1, %sec2, %sec3) : (buffer, index, index, index, index, i1, index, index, index, index, index, index, index, index, index, index) -> (f32, f32)
+      %ownc1 = scalar.mulf %w1, %c1f : f32
+      %peers1 = scalar.mulf %peer1, %s1f : f32
+      %left1 = scalar.subf %ownc1, %peers1 : f32
+      %right1 = scalar.addf %peers1, %ownc1 : f32
+      %out1 = scf.select %first, %left1, %right1 : f32
+      %off2 = index.constant 2 : index
+      %key2 = index.add %pair_base, %off2 : index
+      %c2f, %s2f = func.call @ggml_hrx_qsa_angle(%pos, %tok, %tokens, %pos_span, %key2, %rot, %log2_theta_scale_bits, %freq_scale_bits, %ext_factor_bits, %corr0_bits, %corr1_bits, %mscale_bits, %sec0, %sec1, %sec2, %sec3) : (buffer, index, index, index, index, i1, index, index, index, index, index, index, index, index, index, index) -> (f32, f32)
+      %ownc2 = scalar.mulf %w2, %c2f : f32
+      %peers2 = scalar.mulf %peer2, %s2f : f32
+      %left2 = scalar.subf %ownc2, %peers2 : f32
+      %right2 = scalar.addf %peers2, %ownc2 : f32
+      %out2 = scf.select %first, %left2, %right2 : f32
+      %off3 = index.constant 3 : index
+      %key3 = index.add %pair_base, %off3 : index
+      %c3f, %s3f = func.call @ggml_hrx_qsa_angle(%pos, %tok, %tokens, %pos_span, %key3, %rot, %log2_theta_scale_bits, %freq_scale_bits, %ext_factor_bits, %corr0_bits, %corr1_bits, %mscale_bits, %sec0, %sec1, %sec2, %sec3) : (buffer, index, index, index, index, i1, index, index, index, index, index, index, index, index, index, index) -> (f32, f32)
+      %ownc3 = scalar.mulf %w3, %c3f : f32
+      %peers3 = scalar.mulf %peer3, %s3f : f32
+      %left3 = scalar.subf %ownc3, %peers3 : f32
+      %right3 = scalar.addf %peers3, %ownc3 : f32
+      %out3 = scf.select %first, %left3, %right3 : f32
+      %v = vector.from_elements %out0, %out1, %out2, %out3 : vector<4xf32>
+      scf.yield %v : vector<4xf32>
+    } else {
+      scf.yield %weighted : vector<4xf32>
+    }
+    %cache = config.get @ggml.qsa.norm_rope.cache : index
+    %put = index.cmp ne, %cache, %c0 : index
+    scf.if %put {
+      %rows_v = buffer.view %slots[%zero] : buffer -> view<[%tokens]xi64>
+      %token = index.assume %tok [range(%tok, 0, 32767), lt(%tok, %tokens)] : index
+      %idx = view.load %rows_v[%token] : view<[%tokens]xi64> -> i64
+      %limit = index.cast %dst_rows : index to i64
+      %i64zero = scalar.constant 0 : i64
+      %nonneg = scalar.cmpi sge, %idx, %i64zero : i64
+      %below = scalar.cmpi slt, %idx, %limit : i64
+      %write = scalar.andi %nonneg, %below : i1
+      scf.if %write {
+        %slot = index.cast %idx : i64 to index
+        %cache_at = index.madd %slot, %c512, %feature : index
+        %d0 = index.madd %head, %c256, %cache_at : index
+        %dst_last = index.sub %dst_span, %c4 : index
+        %d = index.assume %d0 [range(%d0, 0, 2147483636), multiple_of(%d0, 4), le(%d0, %dst_last)] : index
+        %dv = buffer.view %dst[%zero] : buffer -> view<[%dst_span]xf16>
+        %v = vector.fptrunc %out : vector<4xf32> to vector<4xf16>
+        vector.store %v, %dv[%d] : vector<4xf16>, view<[%dst_span]xf16>
+      }
+    } else {
+      %d0 = index.madd %row, %c256, %feature : index
+      %dst_last = index.sub %dst_span, %c4 : index
+      %d = index.assume %d0 [range(%d0, 0, 134217724), multiple_of(%d0, 4), le(%d0, %dst_last)] : index
+      %dv = buffer.view %dst[%zero] : buffer -> view<[%dst_span]xf32>
+      vector.store %out, %dv[%d] : vector<4xf32>, view<[%dst_span]xf32>
+    }
+  }
+  kernel.return
+}

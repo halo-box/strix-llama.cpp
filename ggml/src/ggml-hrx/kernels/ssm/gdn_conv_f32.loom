@@ -1,0 +1,150 @@
+// Convolution step of a gated delta net layer for a few tokens: x = CONCAT(past, cur) along the time, then
+// out[c, t, s] = silu(sum over k < 4 of x[t + k, c, s] * w[k, c]) with the sums in increasing k, and the conv state windows
+// written back to the cache. past is [3, C, S]: sequence s is at s * past_s2, or with gather 1 it is row rows[s] of the buffer
+// (as GET_ROWS gives it). cur is the transposed projection, element (t, c, s) at t * cur_s0 + c + s * cur_s2.
+// Window i of Kw starts at column n - Kw + 1 + i and goes to slot Kw - 1 - i:
+// store[slot * st_s1 + s * st_s2 + 3 c + j] = x[n - Kw + 1 + i + j, c, s]. Strides are in elements. One lane for each (c, s).
+
+target.decl @ggml_wave64
+
+config.decl @ggml.elementwise.wg_size : %value: index where [range(%value, 64, 1024), multiple_of(%value, 64)]
+
+// 1: the past is gathered from the rows of its buffer. 0: sequence s is at s * past_s2.
+config.decl @ggml.gdn_conv.gather : %value: index where [range(%value, 0, 1)]
+
+kernel.def target(@ggml_wave64) export("ggml_gdn_conv_f32") @ggml_gdn_conv_f32(%lanes: index) {
+  %one = index.constant 1 : index
+  %wg_size = config.get @ggml.elementwise.wg_size : index
+  %round = index.sub %wg_size, %one : index
+  %n_round = index.add %lanes, %round : index
+  %groups = index.div %n_round, %wg_size : index
+  kernel.launch.config workgroups(%groups, %one, %one) workgroup_size(%wg_size, %one, %one) : index
+} launch(%lanes_in: index, %channels_in: index, %n_in: index, %n_win_in: index, %past_s2_in: index, %past_span_in: index, %cur_s0_in: index, %cur_s2_in: index, %cur_span_in: index, %w_s1_in: index, %w_span_in: index, %out_span_in: index, %st_s1_in: index, %st_s2_in: index, %st_span_in: index, %n_rows_in: index, %rows_span_in: index, %past: buffer, %cur: buffer, %w: buffer, %out: buffer, %store: buffer, %rows: buffer) {
+  // The caller checks these ranges: 1 <= n <= 16, 1 <= n_win <= n, w_s0 is 1, the offsets stay below 2^31 - 8.
+  %lanes = index.assume %lanes_in [range(%lanes_in, 1, 2147483647)] : index
+  %channels = index.assume %channels_in [range(%channels_in, 1, 2147483647)] : index
+  %n = index.assume %n_in [range(%n_in, 1, 16)] : index
+  %n_win = index.assume %n_win_in [range(%n_win_in, 1, 16)] : index
+  %past_s2 = index.assume %past_s2_in [range(%past_s2_in, 0, 2147483647)] : index
+  %past_span = index.assume %past_span_in [range(%past_span_in, 1, 2147483647)] : index
+  %cur_s0 = index.assume %cur_s0_in [range(%cur_s0_in, 0, 2147483647)] : index
+  %cur_s2 = index.assume %cur_s2_in [range(%cur_s2_in, 0, 2147483647)] : index
+  %cur_span = index.assume %cur_span_in [range(%cur_span_in, 1, 2147483647)] : index
+  %w_s1 = index.assume %w_s1_in [range(%w_s1_in, 0, 2147483647)] : index
+  %w_span = index.assume %w_span_in [range(%w_span_in, 1, 2147483647)] : index
+  %out_span = index.assume %out_span_in [range(%out_span_in, 1, 2147483647)] : index
+  %st_s1 = index.assume %st_s1_in [range(%st_s1_in, 0, 2147483647)] : index
+  %st_s2 = index.assume %st_s2_in [range(%st_s2_in, 0, 2147483647)] : index
+  %st_span = index.assume %st_span_in [range(%st_span_in, 1, 2147483647)] : index
+  %n_rows = index.assume %n_rows_in [range(%n_rows_in, 1, 2147483647)] : index
+  %rows_span = index.assume %rows_span_in [range(%rows_span_in, 1, 2147483647)] : index
+  %wg_size = config.get @ggml.elementwise.wg_size : index
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c3 = index.constant 3 : index
+  %group = kernel.workgroup.id<x> : index
+  %item = kernel.workitem.id<x> : index
+  %base = index.mul %group, %wg_size : index
+  %j_raw = index.add %base, %item : index
+  %j = index.assume %j_raw [range(%j_raw, 0, 2147483646)] : index
+  %zero = index.constant 0 : offset
+  %past_view = buffer.view %past[%zero] : buffer -> view<[%past_span]xf32>
+  %cur_view = buffer.view %cur[%zero] : buffer -> view<[%cur_span]xf32>
+  %w_view = buffer.view %w[%zero] : buffer -> view<[%w_span]xf32>
+  %out_view = buffer.view %out[%zero] : buffer -> view<[%out_span]xf32>
+  %store_view = buffer.view %store[%zero] : buffer -> view<[%st_span]xf32>
+  %rows_view = buffer.view %rows[%zero] : buffer -> view<[%rows_span]xi32>
+  %in_bounds = index.cmp ult, %j, %lanes : index
+  scf.if %in_bounds {
+    %ch = index.rem %j, %channels : index
+    %seq = index.div %j, %channels : index
+    %c0_f32 = scalar.constant 0.0 : f32
+    // past: 3 values of channel ch
+    %use_gather = config.get @ggml.gdn_conv.gather : index
+    %is_gather = index.cmp eq, %use_gather, %c1 : index
+    %past_row = scf.if %is_gather -> (index) {
+      %seq_ok = index.cmp ult, %seq, %rows_span : index
+      %row_i32 = scf.if %seq_ok -> (i32) {
+        %rv = view.load %rows_view[%seq] : view<[%rows_span]xi32> -> i32
+        scf.yield %rv : i32
+      } else {
+        %zero_i32 = scalar.constant 0 : i32
+        scf.yield %zero_i32 : i32
+      }
+      %row_raw = index.cast %row_i32 : i32 to index
+      %row_ok = index.cmp ult, %row_raw, %n_rows : index
+      %row_sel = scf.select %row_ok, %row_raw, %c0 : index
+      scf.yield %row_sel : index
+    } else {
+      scf.yield %seq : index
+    }
+    %pb0 = index.mul %past_row, %past_s2 : index
+    %pb1 = index.mul %ch, %c3 : index
+    %pb = index.add %pb0, %pb1 : index
+    %p0_i = index.assume %pb [range(%pb, 0, 2147483640), lt(%pb, %past_span)] : index
+    %pb_1 = index.add %pb, %c1 : index
+    %p1_i = index.assume %pb_1 [range(%pb_1, 0, 2147483640), lt(%pb_1, %past_span)] : index
+    %pb_2 = index.add %pb_1, %c1 : index
+    %p2_i = index.assume %pb_2 [range(%pb_2, 0, 2147483640), lt(%pb_2, %past_span)] : index
+    %x0 = view.load %past_view[%p0_i] : view<[%past_span]xf32> -> f32
+    %x1 = view.load %past_view[%p1_i] : view<[%past_span]xf32> -> f32
+    %x2 = view.load %past_view[%p2_i] : view<[%past_span]xf32> -> f32
+    // taps of channel ch: w is [4, C] with w_s1 between channels
+    %wb = index.mul %ch, %w_s1 : index
+    %wb_1 = index.add %wb, %c1 : index
+    %wb_2 = index.add %wb_1, %c1 : index
+    %wb_3 = index.add %wb_2, %c1 : index
+    %w0_i = index.assume %wb [range(%wb, 0, 2147483640), lt(%wb, %w_span)] : index
+    %w1_i = index.assume %wb_1 [range(%wb_1, 0, 2147483640), lt(%wb_1, %w_span)] : index
+    %w2_i = index.assume %wb_2 [range(%wb_2, 0, 2147483640), lt(%wb_2, %w_span)] : index
+    %w3_i = index.assume %wb_3 [range(%wb_3, 0, 2147483640), lt(%wb_3, %w_span)] : index
+    %w0 = view.load %w_view[%w0_i] : view<[%w_span]xf32> -> f32
+    %w1 = view.load %w_view[%w1_i] : view<[%w_span]xf32> -> f32
+    %w2 = view.load %w_view[%w2_i] : view<[%w_span]xf32> -> f32
+    %w3 = view.load %w_view[%w3_i] : view<[%w_span]xf32> -> f32
+    %cb0 = index.mul %seq, %cur_s2 : index
+    %cb = index.add %cb0, %ch : index
+    %win0 = index.sub %n, %n_win : index
+    %st_seq = index.mul %seq, %st_s2 : index
+    %st_ch = index.mul %ch, %c3 : index
+    %st_base = index.add %st_seq, %st_ch : index
+    %f0, %f1, %f2 = scf.for %t = [%c0 to %n step %c1](%a = %x0 : f32, %b = %x1 : f32, %c = %x2 : f32) -> (f32, f32, f32) {
+      %ct = index.mul %t, %cur_s0 : index
+      %c_idx = index.add %cb, %ct : index
+      %c_off = index.assume %c_idx [range(%c_idx, 0, 2147483640), lt(%c_idx, %cur_span)] : index
+      %d = view.load %cur_view[%c_off] : view<[%cur_span]xf32> -> f32
+      %m0 = scalar.mulf %a, %w0 : f32
+      %s0 = scalar.addf %c0_f32, %m0 : f32
+      %m1 = scalar.mulf %b, %w1 : f32
+      %s1 = scalar.addf %s0, %m1 : f32
+      %m2 = scalar.mulf %c, %w2 : f32
+      %s2 = scalar.addf %s1, %m2 : f32
+      %m3 = scalar.mulf %d, %w3 : f32
+      %s3 = scalar.addf %s2, %m3 : f32
+      %y = scalar.siluf %s3 : f32
+      %o_t = index.madd %seq, %n, %t : index
+      %o_idx = index.madd %o_t, %channels, %ch : index
+      %o_off = index.assume %o_idx [range(%o_idx, 0, 2147483646), lt(%o_idx, %out_span)] : index
+      view.store %y, %out_view[%o_off] : f32, view<[%out_span]xf32>
+      // After this token the triple (b, c, d) is the window that starts at column t + 1.
+      %in_win = index.cmp uge, %t, %win0 : index
+      scf.if %in_win {
+        %wi = index.sub %t, %win0 : index
+        %slot = index.sub %n_win, %wi : index
+        %slot_m1 = index.sub %slot, %c1 : index
+        %so = index.mul %slot_m1, %st_s1 : index
+        %s_idx = index.add %so, %st_base : index
+        %s_idx1 = index.add %s_idx, %c1 : index
+        %s_idx2 = index.add %s_idx1, %c1 : index
+        %s0_a = index.assume %s_idx [range(%s_idx, 0, 2147483640), lt(%s_idx, %st_span)] : index
+        %s1_a = index.assume %s_idx1 [range(%s_idx1, 0, 2147483640), lt(%s_idx1, %st_span)] : index
+        %s2_a = index.assume %s_idx2 [range(%s_idx2, 0, 2147483640), lt(%s_idx2, %st_span)] : index
+        view.store %b, %store_view[%s0_a] : f32, view<[%st_span]xf32>
+        view.store %c, %store_view[%s1_a] : f32, view<[%st_span]xf32>
+        view.store %d, %store_view[%s2_a] : f32, view<[%st_span]xf32>
+      }
+      scf.yield %b, %c, %d : f32, f32, f32
+    }
+  }
+  kernel.return
+}

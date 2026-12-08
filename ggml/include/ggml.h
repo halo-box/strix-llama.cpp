@@ -1619,6 +1619,8 @@ extern "C" {
     //   ne3 % ne12 == 0
     //
     // return view(a)
+    #define GGML_SET_ROWS_HRX_Q8_CACHE_PARAM 0
+
     GGML_API struct ggml_tensor * ggml_set_rows(
             struct ggml_context * ctx,
             struct ggml_tensor  * a,  // destination
@@ -2352,6 +2354,10 @@ extern "C" {
             struct ggml_tensor * a,
             struct ggml_tensor * top_k,
                      int64_t     n_kv_raw);
+
+    // HRX prototype: src[3] is the base mask, so src[6] is required for visibility.
+    #define GGML_FLASH_ATTN_EXT_HRX_QSA_PARAM 7
+    #define GGML_FLASH_ATTN_EXT_HRX_QSA_MARKER 0x51534131
 
     GGML_API bool ggml_flash_attn_ext_has_indexed_bias(const struct ggml_tensor * a);
 

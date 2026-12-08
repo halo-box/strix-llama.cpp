@@ -1805,6 +1805,18 @@ static struct llama_sampler_i llama_sampler_top_k_i = {
     /* .copy_state        = */ llama_sampler_backend_copy_state<llama_sampler_top_k>,
 };
 
+int32_t llama_sampler_backend_only_top_k(const llama_sampler * sampler) {
+    if (sampler == nullptr || sampler->iface != &llama_sampler_chain_i) {
+        return 0;
+    }
+    const auto * chain = static_cast<const llama_sampler_chain *>(sampler->ctx);
+    if (!chain->is_init || chain->samplers.size() != 1 || !chain->samplers[0].is_backend) {
+        return 0;
+    }
+    const llama_sampler * top = chain->samplers[0].ptr;
+    return top->iface == &llama_sampler_top_k_i ? static_cast<const llama_sampler_top_k *>(top->ctx)->k : 0;
+}
+
 struct llama_sampler * llama_sampler_init_top_k(int32_t k) {
     const bool is_empty = (k <= 0);
 

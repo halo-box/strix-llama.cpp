@@ -1,0 +1,62 @@
+target.decl @ggml_wave64
+
+kernel.def target(@ggml_wave64) export("ggml_flash_attn_qsa_pack_v") @ggml_flash_attn_qsa_pack_v(%blocks: index, %ch_groups: index, %heads: index) {
+  %threads = index.constant 128 : index
+  %one = index.constant 1 : index
+  kernel.launch.config workgroups(%blocks, %ch_groups, %heads) workgroup_size(%threads, %one, %one) : index
+} launch(%n_kv_in: index, %heads_in: index, %stride_t_in: index, %stride_h_in: index, %src: buffer, %dst: buffer) {
+  %zero = index.constant 0 : offset
+  %c2 = index.constant 2 : index
+  %c8 = index.constant 8 : index
+  %c16 = index.constant 16 : index
+  %c64 = index.constant 64 : index
+  %n_kv = index.assume %n_kv_in [range(%n_kv_in, 2048, 65536), multiple_of(%n_kv_in, 256)] : index
+  %heads = index.assume %heads_in [range(%heads_in, 1, 16)] : index
+  %stride_t = index.assume %stride_t_in [range(%stride_t_in, 0, 16777216), multiple_of(%stride_t_in, 8)] : index
+  %stride_h = index.assume %stride_h_in [range(%stride_h_in, 0, 16777216), multiple_of(%stride_h_in, 8)] : index
+  %block_id = kernel.workgroup.id<x> : index
+  %group_id = kernel.workgroup.id<y> : index
+  %head_id = kernel.workgroup.id<z> : index
+  %c3 = index.constant 3 : index
+  %c15 = index.constant 15 : index
+  %c4095 = index.constant 4095 : index
+  %block = index.min %block_id, %c4095 : index
+  %group = index.min %group_id, %c3 : index
+  %head0 = index.min %head_id, %c15 : index
+  %tid0 = kernel.workitem.id<x> : index
+  %tid = index.assume %tid0 [range(%tid0, 0, 127)] : index
+  %head = index.assume %head0 [range(%head0, 0, 15), lt(%head0, %heads)] : index
+  %key = index.div %tid, %c8 : index
+  %lane_g = index.rem %tid, %c8 : index
+  %lane_x = index.mul %lane_g, %c8 : index
+  %key0 = index.mul %block, %c16 : index
+  %ch0 = index.mul %group, %c64 : index
+  %src_k0 = index.add %key0, %key : index
+  %src_k = index.assume %src_k0 [range(%src_k0, 0, 65535), lt(%src_k0, %n_kv)] : index
+  %src_x0 = index.add %ch0, %lane_x : index
+  %src_x = index.assume %src_x0 [range(%src_x0, 0, 248), multiple_of(%src_x0, 8)] : index
+  %size = index.constant 2304 : offset
+  %lds = buffer.alloca<workgroup> align(16) %size : buffer
+  %local = buffer.view %lds[%zero] : buffer -> view<16x72xi16>
+  %src_aligned = buffer.assume.alignment %src {minimum_alignment = 16} : buffer
+  %dst_aligned = buffer.assume.alignment %dst {minimum_alignment = 16} : buffer
+  %source_layout = encoding.layout.strided [%stride_h, %stride_t, 1] : encoding<layout>
+  %source = buffer.view %src_aligned[%zero] : buffer -> view<[%heads]x[%n_kv]x256xi16, %source_layout>
+  %blocks = index.div %n_kv, %c16 : index
+  %blk = index.assume %block [range(%block, 0, 4095), lt(%block, %blocks)] : index
+  %dest = buffer.view %dst_aligned[%zero] : buffer -> view<[%heads]x[%blocks]x256x16xi16>
+  %val = vector.load %source[%head, %src_k, %src_x] : view<[%heads]x[%n_kv]x256xi16, %source_layout> -> vector<8xi16>
+  vector.store %val, %local[%key, %lane_x] : vector<8xi16>, view<16x72xi16>
+  kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+
+  %loc_x = index.div %tid, %c2 : index
+  %ch_out0 = index.add %ch0, %loc_x : index
+  %ch_out = index.assume %ch_out0 [range(%ch_out0, 0, 255)] : index
+  %half = index.rem %tid, %c2 : index
+  %k_out = index.mul %half, %c8 : index
+  %loc_as_t = encoding.layout.strided [1, 72] : encoding<layout>
+  %transposed = buffer.view %lds[%zero] : buffer -> view<64x16xi16, %loc_as_t>
+  %kw = vector.load %transposed[%loc_x, %k_out] : view<64x16xi16, %loc_as_t> -> vector<8xi16>
+  vector.store %kw, %dest[%head, %blk, %ch_out, %k_out] : vector<8xi16>, view<[%heads]x[%blocks]x256x16xi16>
+  kernel.return
+}

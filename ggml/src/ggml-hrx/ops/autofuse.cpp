@@ -22,7 +22,7 @@
 enum af_op : uint8_t {
     AF_ADD, AF_SUB, AF_MUL, AF_DIV,
     AF_SCALE, AF_CLAMP, AF_FILL,
-    AF_SQR, AF_SQRT, AF_LOG, AF_SIGMOID, AF_TANH, AF_EXP, AF_NEG, AF_ABS, AF_SILU, AF_RELU, AF_GELU, AF_SGN, AF_STEP,
+    AF_SQR, AF_SQRT, AF_LOG, AF_SIGMOID, AF_TANH, AF_EXP, AF_NEG, AF_ABS, AF_SILU, AF_RELU, AF_GELU, AF_SGN, AF_STEP, AF_SOFTPLUS,
     AF_COPY, // CPY, CONT, DUP and REPEAT of a binding, GET_ROWS
     AF_CONCAT,
     AF_SUM_ROWS, AF_RMS_NORM, AF_SOFT_MAX,
@@ -372,6 +372,7 @@ static int af_op_of(const ggml_tensor * t) {
                 case GGML_UNARY_OP_GELU:    return AF_GELU;
                 case GGML_UNARY_OP_SGN:     return AF_SGN;
                 case GGML_UNARY_OP_STEP:    return AF_STEP;
+                case GGML_UNARY_OP_SOFTPLUS: return AF_SOFTPLUS;
                 default:                    return -1;
             }
         default: return -1;
@@ -2260,6 +2261,7 @@ struct af_codegen {
             case AF_NEG:  return un("scalar.negf");
             case AF_ABS:  return un("scalar.absf");
             case AF_SILU: return un("scalar.siluf");
+            case AF_SOFTPLUS: return un("scalar.softplusf");
             case AF_GELU: return un("scalar.geluf<tanh, afn>");
             case AF_SGN:  return un("scalar.signf");
             case AF_RELU:

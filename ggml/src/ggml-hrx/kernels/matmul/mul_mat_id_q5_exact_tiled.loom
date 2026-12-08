@@ -1,0 +1,533 @@
+target.decl @ggml_wave32
+
+config.decl @ggml.mul_mat_id.q5_route32 : %value: index where [range(%value, 0, 1)]
+
+config.decl @ggml.mul_mat_id.cpu_exact_q6 : %value: index where [range(%value, 0, 1)]
+
+func.decl @ggml_q6_exact_tiled_slab(%weight: buffer, %scratch: buffer, %wo: offset, %qo: offset, %acc: vector<8xf32>, %parity: index) -> (vector<8xf32>)
+
+func.decl @ggml_mmid_q4k_scale_min(%s0: i32, %s1: i32, %s2: i32, %j: index) -> (i32, i32)
+func.decl @ggml_mmid_q4k_halves(%word: i32) -> (f32, f32)
+
+func.def inline @ggml_q5_tiled_codes(%q: vector<4xi32>, %h: vector<4xi32>, %g: index) -> (vector<4xi32>) {
+  %c2 = index.constant 2 : index
+  %c4 = index.constant 4 : index
+  %p = index.rem %g, %c2 : index
+  %shift0 = index.mul %p, %c4 : index
+  %shift = index.cast %shift0 : index to i32
+  %lo_shift = vector.splat %shift : vector<4xi32>
+  %lo_mask = vector.splati 252645135 : vector<4xi32>
+  %lo0 = vector.shrui %q, %lo_shift : vector<4xi32>
+  %lo = vector.andi %lo0, %lo_mask : vector<4xi32>
+  %gi = index.cast %g : index to i32
+  %hi_shift = vector.splat %gi : vector<4xi32>
+  %hi_mask = vector.splati 16843009 : vector<4xi32>
+  %hi_bit = vector.splati 4 : vector<4xi32>
+  %hi0 = vector.shrui %h, %hi_shift : vector<4xi32>
+  %hi1 = vector.andi %hi0, %hi_mask : vector<4xi32>
+  %hi = vector.shli %hi1, %hi_bit : vector<4xi32>
+  %word = vector.ori %lo, %hi : vector<4xi32>
+  func.return %word : vector<4xi32>
+}
+
+// Accumulate the eight scaled groups as i32.
+func.def inline @ggml_q5_tiled_slab(%weight: buffer, %scratch: buffer, %wo: offset, %qo: offset, %acc: vector<8xf32>, %parity: index) -> (vector<8xf32>) {
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c2 = index.constant 2 : index
+  %c4 = index.constant 4 : index
+  %c8 = index.constant 8 : index
+  %c12 = index.constant 12 : index
+  %c16 = index.constant 16 : index
+  %c65 = index.constant 65 : index
+  %w = buffer.view %weight[%wo] : buffer -> view<44xi32>
+  %q = buffer.view %scratch[%qo] : buffer -> view<73xi32>
+  %hdr = view.load %w[0] : view<44xi32> -> i32
+  %s0 = view.load %w[1] : view<44xi32> -> i32
+  %s1 = view.load %w[2] : view<44xi32> -> i32
+  %s2 = view.load %w[3] : view<44xi32> -> i32
+  %d, %dmin = func.call @ggml_mmid_q4k_halves(%hdr) : (i32) -> (f32, f32)
+  %h0 = vector.load %w[%c4] : view<44xi32> -> vector<4xi32>
+  %h1 = vector.load %w[%c8] : view<44xi32> -> vector<4xi32>
+  %zf = vector.splatf 0.0 : vector<8xf32>
+  %zi = vector.splati 0 : vector<8xi32>
+  %i_init = vector.fragment<init> %zi shape [%c16, %c16] : vector<8xi32>
+  %x_schema = encoding.define #encoding.operand<element_format=i8, payload_elements=16, payload_registers=4> : encoding<schema>
+  %w_schema = encoding.define #encoding.operand<element_format=u8, payload_elements=16, payload_registers=4> : encoding<schema>
+
+  %dot, %mins = scf.for %g = [%c0 to %c8 step %c1](%dot0 = %zi : vector<8xi32>, %mins0 = %zi : vector<8xi32>) -> (vector<8xi32>, vector<8xi32>) unroll {
+    %pair = index.div %g, %c2 : index
+    %wd = index.mul %pair, %c8 : index
+    %wl = index.add %wd, %c12 : index
+    %wh = index.add %wl, %c4 : index
+    %xd = index.mul %g, %c8 : index
+    %xl = index.add %xd, %c1 : index
+    %xh = index.add %xl, %c4 : index
+    %lw = vector.load %w[%wl] : view<44xi32> -> vector<4xi32>
+    %lx = vector.load %q[%xl] : view<73xi32> -> vector<4xi32>
+    %lcw = func.call @ggml_q5_tiled_codes(%lw, %h0, %g) : (vector<4xi32>, vector<4xi32>, index) -> (vector<4xi32>)
+    %al = vector.fragment<lhs> %lx shape [%c16, %c16] using {schema = %x_schema : encoding<schema>} : vector<4xi32>
+    %bl = vector.fragment<rhs> %lcw shape [%c16, %c16] using {schema = %w_schema : encoding<schema>} : vector<4xi32>
+    %half = vector.mma %al, %bl, %i_init : vector<4xi32>, vector<4xi32>, vector<8xi32>
+    %hw = vector.load %w[%wh] : view<44xi32> -> vector<4xi32>
+    %hx = vector.load %q[%xh] : view<73xi32> -> vector<4xi32>
+    %hcw = func.call @ggml_q5_tiled_codes(%hw, %h1, %g) : (vector<4xi32>, vector<4xi32>, index) -> (vector<4xi32>)
+    %ah = vector.fragment<lhs> %hx shape [%c16, %c16] using {schema = %x_schema : encoding<schema>} : vector<4xi32>
+    %bh = vector.fragment<rhs> %hcw shape [%c16, %c16] using {schema = %w_schema : encoding<schema>} : vector<4xi32>
+    %si = vector.mma %ah, %bh, %half : vector<4xi32>, vector<4xi32>, vector<8xi32>
+    %sc, %mn = func.call @ggml_mmid_q4k_scale_min(%s0, %s1, %s2, %g) : (i32, i32, i32, index) -> (i32, i32)
+    %scale = vector.splat %sc : vector<8xi32>
+    %scaled = vector.muli %si, %scale : vector<8xi32>
+    %next = vector.addi %dot0, %scaled : vector<8xi32>
+    %mns = vector.insert %mn into %mins0[%g] : i32, vector<8xi32>
+    scf.yield %next, %mns : vector<8xi32>, vector<8xi32>
+  }
+
+  // Split each signed group sum into (sum >> 5, sum & 31) to keep both terms in i8.
+  %sums = vector.load %q[%c65] : view<73xi32> -> vector<8xi32>
+  %shift = vector.splati 5 : vector<8xi32>
+  %mask = vector.splati 31 : vector<8xi32>
+  %hi = vector.shrsi %sums, %shift : vector<8xi32>
+  %lo = vector.andi %sums, %mask : vector<8xi32>
+  %lz = vector.splati 0 : vector<8xi8>
+  %cl = vector.trunci %lo : vector<8xi32> to vector<8xi8>
+  %ch = vector.trunci %hi : vector<8xi32> to vector<8xi8>
+  %mm = vector.trunci %mins : vector<8xi32> to vector<8xi8>
+  %ll = vector.concat<0> %cl, %lz : vector<8xi8>, vector<8xi8> -> vector<16xi8>
+  %hh = vector.concat<0> %ch, %lz : vector<8xi8>, vector<8xi8> -> vector<16xi8>
+  %wm = vector.concat<0> %mm, %lz : vector<8xi8>, vector<8xi8> -> vector<16xi8>
+  %l = vector.bitcast %ll : vector<16xi8> to vector<4xi32>
+  %h = vector.bitcast %hh : vector<16xi8> to vector<4xi32>
+  %wf = vector.bitcast %wm : vector<16xi8> to vector<4xi32>
+  %a0 = vector.fragment<lhs> %l shape [%c16, %c16] using {schema = %x_schema : encoding<schema>} : vector<4xi32>
+  %a1 = vector.fragment<lhs> %h shape [%c16, %c16] using {schema = %x_schema : encoding<schema>} : vector<4xi32>
+  %b = vector.fragment<rhs> %wf shape [%c16, %c16] using {schema = %w_schema : encoding<schema>} : vector<4xi32>
+  %min0 = vector.mma %a0, %b, %i_init : vector<4xi32>, vector<4xi32>, vector<8xi32>
+  %min1 = vector.mma %a1, %b, %i_init : vector<4xi32>, vector<4xi32>, vector<8xi32>
+  %min_hi = vector.shli %min1, %shift : vector<8xi32>
+  %min_int = vector.addi %min0, %min_hi : vector<8xi32>
+  %minsum = vector.sitofp %min_int : vector<8xi32> to vector<8xf32>
+
+  %bits = view.load %q[%c0] : view<73xi32> -> i32
+  %qd = scalar.bitcast %bits : i32 to f32
+  %width = scalar.constant 32 : i32
+  %xscales = scf.for %j = [%c0 to %c8 step %c1](%v = %zf : vector<8xf32>) -> (vector<8xf32>) unroll {
+    %e = index.mul %j, %c2 : index
+    %col = index.add %e, %parity : index
+    %src = index.cast %col : index to i32
+    %x, %ok = kernel.subgroup.shuffle<index> %qd, %src, %width : f32, i32, i32
+    %p = vector.insert %x into %v[%j] : f32, vector<8xf32>
+    scf.yield %p : vector<8xf32>
+  }
+  %fd = vector.sitofp %dot : vector<8xi32> to vector<8xf32>
+  %d0 = vector.splat %d : vector<8xf32>
+  %neg = scalar.negf %dmin : f32
+  %dm = vector.splat %neg : vector<8xf32>
+  %term = vector.mulf %fd, %d0 : vector<8xf32>
+  %corr = vector.fmaf %dm, %minsum, %term : vector<8xf32>
+  %out = vector.fmaf %corr, %xscales, %acc : vector<8xf32>
+  func.return %out : vector<8xf32>
+}
+
+func.def inline @ggml_q5_tiled_slab_pair(%weight: buffer, %scratch: buffer, %wo: offset, %qo: offset, %acc: vector<8xf32>, %parity: index, %qo_hi: offset, %acc_hi: vector<8xf32>) -> (vector<8xf32>, vector<8xf32>) {
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c2 = index.constant 2 : index
+  %c4 = index.constant 4 : index
+  %c8 = index.constant 8 : index
+  %c12 = index.constant 12 : index
+  %c16 = index.constant 16 : index
+  %c65 = index.constant 65 : index
+  %w = buffer.view %weight[%wo] : buffer -> view<44xi32>
+  %q = buffer.view %scratch[%qo] : buffer -> view<73xi32>
+  %q_hi = buffer.view %scratch[%qo_hi] : buffer -> view<73xi32>
+  %hdr = view.load %w[0] : view<44xi32> -> i32
+  %s0 = view.load %w[1] : view<44xi32> -> i32
+  %s1 = view.load %w[2] : view<44xi32> -> i32
+  %s2 = view.load %w[3] : view<44xi32> -> i32
+  %d, %dmin = func.call @ggml_mmid_q4k_halves(%hdr) : (i32) -> (f32, f32)
+  %h0 = vector.load %w[%c4] : view<44xi32> -> vector<4xi32>
+  %h1 = vector.load %w[%c8] : view<44xi32> -> vector<4xi32>
+  %zf = vector.splatf 0.0 : vector<8xf32>
+  %zi = vector.splati 0 : vector<8xi32>
+  %i_init = vector.fragment<init> %zi shape [%c16, %c16] : vector<8xi32>
+  %x_schema = encoding.define #encoding.operand<element_format=i8, payload_elements=16, payload_registers=4> : encoding<schema>
+  %w_schema = encoding.define #encoding.operand<element_format=u8, payload_elements=16, payload_registers=4> : encoding<schema>
+
+  %dot, %dot_hi, %mins = scf.for %g = [%c0 to %c8 step %c1](%dot0 = %zi : vector<8xi32>, %dot0_hi = %zi : vector<8xi32>, %mins0 = %zi : vector<8xi32>) -> (vector<8xi32>, vector<8xi32>, vector<8xi32>) unroll {
+    %pair = index.div %g, %c2 : index
+    %wd = index.mul %pair, %c8 : index
+    %wl = index.add %wd, %c12 : index
+    %wh = index.add %wl, %c4 : index
+    %xd = index.mul %g, %c8 : index
+    %xl = index.add %xd, %c1 : index
+    %xh = index.add %xl, %c4 : index
+    %lw = vector.load %w[%wl] : view<44xi32> -> vector<4xi32>
+    %lx = vector.load %q[%xl] : view<73xi32> -> vector<4xi32>
+    %lcw = func.call @ggml_q5_tiled_codes(%lw, %h0, %g) : (vector<4xi32>, vector<4xi32>, index) -> (vector<4xi32>)
+    %al = vector.fragment<lhs> %lx shape [%c16, %c16] using {schema = %x_schema : encoding<schema>} : vector<4xi32>
+    %bl = vector.fragment<rhs> %lcw shape [%c16, %c16] using {schema = %w_schema : encoding<schema>} : vector<4xi32>
+    %half = vector.mma %al, %bl, %i_init : vector<4xi32>, vector<4xi32>, vector<8xi32>
+    %hw = vector.load %w[%wh] : view<44xi32> -> vector<4xi32>
+    %hx = vector.load %q[%xh] : view<73xi32> -> vector<4xi32>
+    %hcw = func.call @ggml_q5_tiled_codes(%hw, %h1, %g) : (vector<4xi32>, vector<4xi32>, index) -> (vector<4xi32>)
+    %ah = vector.fragment<lhs> %hx shape [%c16, %c16] using {schema = %x_schema : encoding<schema>} : vector<4xi32>
+    %bh = vector.fragment<rhs> %hcw shape [%c16, %c16] using {schema = %w_schema : encoding<schema>} : vector<4xi32>
+    %si = vector.mma %ah, %bh, %half : vector<4xi32>, vector<4xi32>, vector<8xi32>
+    %sc, %mn = func.call @ggml_mmid_q4k_scale_min(%s0, %s1, %s2, %g) : (i32, i32, i32, index) -> (i32, i32)
+    %scale = vector.splat %sc : vector<8xi32>
+    %scaled = vector.muli %si, %scale : vector<8xi32>
+    %next = vector.addi %dot0, %scaled : vector<8xi32>
+    %lx_hi = vector.load %q_hi[%xl] : view<73xi32> -> vector<4xi32>
+    %al_hi = vector.fragment<lhs> %lx_hi shape [%c16, %c16] using {schema = %x_schema : encoding<schema>} : vector<4xi32>
+    %half_hi = vector.mma %al_hi, %bl, %i_init : vector<4xi32>, vector<4xi32>, vector<8xi32>
+    %hx_hi = vector.load %q_hi[%xh] : view<73xi32> -> vector<4xi32>
+    %ah_hi = vector.fragment<lhs> %hx_hi shape [%c16, %c16] using {schema = %x_schema : encoding<schema>} : vector<4xi32>
+    %si_hi = vector.mma %ah_hi, %bh, %half_hi : vector<4xi32>, vector<4xi32>, vector<8xi32>
+    %scaled_hi = vector.muli %si_hi, %scale : vector<8xi32>
+    %next_hi = vector.addi %dot0_hi, %scaled_hi : vector<8xi32>
+    %mns = vector.insert %mn into %mins0[%g] : i32, vector<8xi32>
+    scf.yield %next, %next_hi, %mns : vector<8xi32>, vector<8xi32>, vector<8xi32>
+  }
+
+  // Split each signed group sum into (sum >> 5, sum & 31) to keep both terms in i8.
+  %sums = vector.load %q[%c65] : view<73xi32> -> vector<8xi32>
+  %shift = vector.splati 5 : vector<8xi32>
+  %mask = vector.splati 31 : vector<8xi32>
+  %hi = vector.shrsi %sums, %shift : vector<8xi32>
+  %lo = vector.andi %sums, %mask : vector<8xi32>
+  %lz = vector.splati 0 : vector<8xi8>
+  %cl = vector.trunci %lo : vector<8xi32> to vector<8xi8>
+  %ch = vector.trunci %hi : vector<8xi32> to vector<8xi8>
+  %mm = vector.trunci %mins : vector<8xi32> to vector<8xi8>
+  %ll = vector.concat<0> %cl, %lz : vector<8xi8>, vector<8xi8> -> vector<16xi8>
+  %hh = vector.concat<0> %ch, %lz : vector<8xi8>, vector<8xi8> -> vector<16xi8>
+  %wm = vector.concat<0> %mm, %lz : vector<8xi8>, vector<8xi8> -> vector<16xi8>
+  %l = vector.bitcast %ll : vector<16xi8> to vector<4xi32>
+  %h = vector.bitcast %hh : vector<16xi8> to vector<4xi32>
+  %wf = vector.bitcast %wm : vector<16xi8> to vector<4xi32>
+  %a0 = vector.fragment<lhs> %l shape [%c16, %c16] using {schema = %x_schema : encoding<schema>} : vector<4xi32>
+  %a1 = vector.fragment<lhs> %h shape [%c16, %c16] using {schema = %x_schema : encoding<schema>} : vector<4xi32>
+  %b = vector.fragment<rhs> %wf shape [%c16, %c16] using {schema = %w_schema : encoding<schema>} : vector<4xi32>
+  %min0 = vector.mma %a0, %b, %i_init : vector<4xi32>, vector<4xi32>, vector<8xi32>
+  %min1 = vector.mma %a1, %b, %i_init : vector<4xi32>, vector<4xi32>, vector<8xi32>
+  %min_hi = vector.shli %min1, %shift : vector<8xi32>
+  %min_int = vector.addi %min0, %min_hi : vector<8xi32>
+  %minsum = vector.sitofp %min_int : vector<8xi32> to vector<8xf32>
+  %sums_hi = vector.load %q_hi[%c65] : view<73xi32> -> vector<8xi32>
+  %hi_hi = vector.shrsi %sums_hi, %shift : vector<8xi32>
+  %lo_hi = vector.andi %sums_hi, %mask : vector<8xi32>
+  %cl_hi = vector.trunci %lo_hi : vector<8xi32> to vector<8xi8>
+  %ch_hi = vector.trunci %hi_hi : vector<8xi32> to vector<8xi8>
+  %ll_hi = vector.concat<0> %cl_hi, %lz : vector<8xi8>, vector<8xi8> -> vector<16xi8>
+  %hh_hi = vector.concat<0> %ch_hi, %lz : vector<8xi8>, vector<8xi8> -> vector<16xi8>
+  %l_hi = vector.bitcast %ll_hi : vector<16xi8> to vector<4xi32>
+  %h_hi = vector.bitcast %hh_hi : vector<16xi8> to vector<4xi32>
+  %a0_hi = vector.fragment<lhs> %l_hi shape [%c16, %c16] using {schema = %x_schema : encoding<schema>} : vector<4xi32>
+  %a1_hi = vector.fragment<lhs> %h_hi shape [%c16, %c16] using {schema = %x_schema : encoding<schema>} : vector<4xi32>
+  %min0_hi = vector.mma %a0_hi, %b, %i_init : vector<4xi32>, vector<4xi32>, vector<8xi32>
+  %min1_hi = vector.mma %a1_hi, %b, %i_init : vector<4xi32>, vector<4xi32>, vector<8xi32>
+  %min_hi_hi = vector.shli %min1_hi, %shift : vector<8xi32>
+  %min_int_hi = vector.addi %min0_hi, %min_hi_hi : vector<8xi32>
+  %minsum_hi = vector.sitofp %min_int_hi : vector<8xi32> to vector<8xf32>
+
+  %bits = view.load %q[%c0] : view<73xi32> -> i32
+  %qd = scalar.bitcast %bits : i32 to f32
+  %width = scalar.constant 32 : i32
+  %xscales = scf.for %j = [%c0 to %c8 step %c1](%v = %zf : vector<8xf32>) -> (vector<8xf32>) unroll {
+    %e = index.mul %j, %c2 : index
+    %col = index.add %e, %parity : index
+    %src = index.cast %col : index to i32
+    %x, %ok = kernel.subgroup.shuffle<index> %qd, %src, %width : f32, i32, i32
+    %p = vector.insert %x into %v[%j] : f32, vector<8xf32>
+    scf.yield %p : vector<8xf32>
+  }
+  %fd = vector.sitofp %dot : vector<8xi32> to vector<8xf32>
+  %d0 = vector.splat %d : vector<8xf32>
+  %neg = scalar.negf %dmin : f32
+  %dm = vector.splat %neg : vector<8xf32>
+  %term = vector.mulf %fd, %d0 : vector<8xf32>
+  %corr = vector.fmaf %dm, %minsum, %term : vector<8xf32>
+  %out = vector.fmaf %corr, %xscales, %acc : vector<8xf32>
+  %bits_hi = view.load %q_hi[%c0] : view<73xi32> -> i32
+  %qd_hi = scalar.bitcast %bits_hi : i32 to f32
+  %width_hi = scalar.constant 32 : i32
+  %xscales_hi = scf.for %j_hi = [%c0 to %c8 step %c1](%v_hi = %zf : vector<8xf32>) -> (vector<8xf32>) unroll {
+    %e_hi = index.mul %j_hi, %c2 : index
+    %col_hi = index.add %e_hi, %parity : index
+    %src_hi = index.cast %col_hi : index to i32
+    %x_hi, %ok_hi = kernel.subgroup.shuffle<index> %qd_hi, %src_hi, %width_hi : f32, i32, i32
+    %p_hi = vector.insert %x_hi into %v_hi[%j_hi] : f32, vector<8xf32>
+    scf.yield %p_hi : vector<8xf32>
+  }
+  %fd_hi = vector.sitofp %dot_hi : vector<8xi32> to vector<8xf32>
+  %term_hi = vector.mulf %fd_hi, %d0 : vector<8xf32>
+  %corr_hi = vector.fmaf %dm, %minsum_hi, %term_hi : vector<8xf32>
+  %out_hi = vector.fmaf %corr_hi, %xscales_hi, %acc_hi : vector<8xf32>
+  func.return %out, %out_hi : vector<8xf32>, vector<8xf32>
+}
+
+// One wave per 16 rows. The route table has 18-word records after its four-word header.
+kernel.def target(@ggml_wave32) export("ggml_mmid_cpu_exact_tiled") @ggml_mmid_cpu_exact_tiled(%m: index, %n_records: index) {
+  %one = index.constant 1 : index
+  %c63 = index.constant 63 : index
+  %c64 = index.constant 64 : index
+  %wg = index.constant 128 : index
+  %rounded = index.add %m, %c63 : index
+  %gx = index.div %rounded, %c64 : index
+  kernel.launch.config workgroups(%gx, %n_records, %one) workgroup_size(%wg, %one, %one) : index
+} launch(%m_in: index, %n_k_in: index, %n_as_in: index, %n_ids_in: index, %ne11_in: index, %records_in: index, %routes_in: index, %w_s1_in: index, %w_s2_in: index, %d_s1_in: index, %d_s2_in: index, %hist_words_in: index, %q_words_in: index, %tiled_min_in: index, %weight: buffer, %scratch: buffer, %dst: buffer) {
+  %m = index.assume %m_in [range(%m_in, 1, 2147483584)] : index
+  %n_k = index.assume %n_k_in [range(%n_k_in, 1, 32)] : index
+  %n_as = index.assume %n_as_in [range(%n_as_in, 1, 1023)] : index
+  %n_ids = index.assume %n_ids_in [range(%n_ids_in, 1, 65535)] : index
+  %ne11 = index.assume %ne11_in [range(%ne11_in, 1, 65535)] : index
+  %records = index.assume %records_in [range(%records_in, 1, 65535)] : index
+  %routes = index.assume %routes_in [range(%routes_in, 1, 524288)] : index
+  %w_s1 = index.assume %w_s1_in [range(%w_s1_in, 0, 2147483647)] : index
+  %w_s2 = index.assume %w_s2_in [range(%w_s2_in, 0, 2147483647)] : index
+  %d_s1 = index.assume %d_s1_in [range(%d_s1_in, 0, 2147483647)] : index
+  %d_s2 = index.assume %d_s2_in [range(%d_s2_in, 0, 2147483647)] : index
+  %h_words = index.assume %hist_words_in [range(%hist_words_in, 1, 2147483647)] : index
+  %q_words = index.assume %q_words_in [range(%q_words_in, 1, 2147483647)] : index
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c2 = index.constant 2 : index
+  %c8 = index.constant 8 : index
+  %c16 = index.constant 16 : index
+  %c64 = index.constant 64 : index
+  %c32 = index.constant 32 : index
+  %o0 = index.constant 0 : offset
+  %o4 = index.constant 4 : offset
+  %o16 = index.constant 16 : offset
+  %q6_flag = config.get @ggml.mul_mat_id.cpu_exact_q6 : index
+  %q6 = index.cmp ne, %q6_flag, %c0 : index
+  %w_q5 = index.constant 176 : offset
+  %w_q6 = index.constant 210 : offset
+  %w_bytes = scf.select %q6, %w_q6, %w_q5 : offset
+  %q_bytes = index.constant 292 : offset
+  %h_off = index.scale %h_words, %o4 : index, offset -> offset
+  %q_off = index.scale %q_words, %o4 : index, offset -> offset
+  %tiled_min = index.cast %tiled_min_in : index to i32
+  %tile_x = kernel.workgroup.id<x> : index
+  %rec = kernel.workgroup.id<y> : index
+  %wave = kernel.subgroup.id : index
+  %lane = kernel.subgroup.lane.id : index
+  %l = index.rem %lane, %c16 : index
+  %parity = index.div %lane, %c16 : index
+  %wide_flag = config.get @ggml.mul_mat_id.q5_route32 : index
+  %wide = index.cmp ne, %wide_flag, %c0 : index
+  %tile = scf.select %wide, %c32, %c16 : index
+  %table_width = index.add %tile, %c2 : index
+  %hdr = buffer.view %scratch[%o0] : buffer -> view<1xi32>
+  %table = buffer.view %scratch[%o16] : buffer -> view<[%records]x[%table_width]xi32>
+  %hist = buffer.view %scratch[%h_off] : buffer -> view<[%n_as]xi32>
+  %count32 = view.load %hdr[%c0] : view<1xi32> -> i32
+  %count = index.cast %count32 : i32 to index
+  %r_live = index.cmp ult, %rec, %count : index
+  %r_in = index.cmp ult, %rec, %records : index
+  %rec_ok = scalar.andi %r_live, %r_in : i1
+  scf.if %rec_ok {
+    %e32 = view.load %table[%rec, %c0] : view<[%records]x[%table_width]xi32> -> i32
+    %expert = index.cast %e32 : i32 to index
+    %e_in = index.cmp ult, %expert, %n_as : index
+    scf.if %e_in {
+      %pop = view.load %hist[%expert] : view<[%n_as]xi32> -> i32
+      %take = scalar.cmpi sge, %pop, %tiled_min : i32
+      scf.if %take {
+        %live32 = view.load %table[%rec, %c1] : view<[%records]x[%table_width]xi32> -> i32
+        %live0 = index.cast %live32 : i32 to index
+        %live = index.min %live0, %tile : index
+        %has_pair = index.cmp ugt, %live, %c16 : index
+        %pair = scalar.andi %wide, %has_pair : i1
+        scf.if %pair {
+          %has_route = index.cmp ult, %l, %live : index
+          %invalid = scalar.constant -1 : i32
+          %route32 = scf.if %has_route -> (i32) {
+            %field = index.add %l, %c2 : index
+            %r = view.load %table[%rec, %field] : view<[%records]x[%table_width]xi32> -> i32
+            scf.yield %r : i32
+          } else {
+            scf.yield %invalid : i32
+          }
+          %route0 = index.cast %route32 : i32 to index
+          %route_ok = index.cmp ult, %route0, %routes : index
+          %route = scf.select %route_ok, %route0, %c0 : index
+          %slot = index.rem %route, %n_ids : index
+          %token = index.div %route, %n_ids : index
+          %ds = index.mul %slot, %d_s1 : index
+          %dt = index.mul %token, %d_s2 : index
+          %db = index.add %ds, %dt : index
+          %db32 = index.cast %db : index to i32
+          %out_base = scf.select %route_ok, %db32, %invalid : i32
+          %xslot = index.rem %slot, %ne11 : index
+          %trow = index.mul %token, %ne11 : index
+          %xrow = index.add %trow, %xslot : index
+          %qrow = index.mul %xrow, %n_k : index
+          %qb = index.scale %qrow, %q_bytes : index, offset -> offset
+          %qo = index.add %q_off, %qb : offset
+
+          %l_hi = index.add %l, %c16 : index
+          %has_route_hi = index.cmp ult, %l_hi, %live : index
+          %invalid_hi = scalar.constant -1 : i32
+          %route32_hi = scf.if %has_route_hi -> (i32) {
+            %field_hi = index.add %l_hi, %c2 : index
+            %field_hi_bound = index.assume %field_hi [lt(%field_hi, %table_width)] : index
+            %r_hi = view.load %table[%rec, %field_hi_bound] : view<[%records]x[%table_width]xi32> -> i32
+            scf.yield %r_hi : i32
+          } else {
+            scf.yield %invalid_hi : i32
+          }
+          %route0_hi = index.cast %route32_hi : i32 to index
+          %route_ok_hi = index.cmp ult, %route0_hi, %routes : index
+          %route_hi = scf.select %route_ok_hi, %route0_hi, %c0 : index
+          %slot_hi = index.rem %route_hi, %n_ids : index
+          %token_hi = index.div %route_hi, %n_ids : index
+          %ds_hi = index.mul %slot_hi, %d_s1 : index
+          %dt_hi = index.mul %token_hi, %d_s2 : index
+          %db_hi = index.add %ds_hi, %dt_hi : index
+          %db32_hi = index.cast %db_hi : index to i32
+          %out_base_hi = scf.select %route_ok_hi, %db32_hi, %invalid_hi : i32
+          %xslot_hi = index.rem %slot_hi, %ne11 : index
+          %trow_hi = index.mul %token_hi, %ne11 : index
+          %xrow_hi = index.add %trow_hi, %xslot_hi : index
+          %qrow_hi = index.mul %xrow_hi, %n_k : index
+          %qb_hi = index.scale %qrow_hi, %q_bytes : index, offset -> offset
+          %qo_hi = index.add %q_off, %qb_hi : offset
+
+          %tile_row = index.mul %tile_x, %c64 : index
+          %wave_row = index.mul %wave, %c16 : index
+          %row0 = index.add %tile_row, %wave_row : index
+          %row = index.add %row0, %l : index
+          %last = index.sub %m, %c1 : index
+          %read_row = index.min %row, %last : index
+          %wb = index.mul %expert, %w_s2 : index
+          %wr = index.mul %read_row, %w_s1 : index
+          %wa = index.add %wb, %wr : index
+          %wo = index.scale %wa, %o4 : index, offset -> offset
+          %init = vector.splatf 0.0 : vector<8xf32>
+          %acc, %acc_hi = scf.for %k = [%c0 to %n_k step %c1](%acc0 = %init : vector<8xf32>, %acc0_hi = %init : vector<8xf32>) -> (vector<8xf32>, vector<8xf32>) {
+            %wk = index.scale %k, %w_bytes : index, offset -> offset
+            %ww = index.add %wo, %wk : offset
+            %qk = index.scale %k, %q_bytes : index, offset -> offset
+            %qq = index.add %qo, %qk : offset
+            %qq_hi = index.add %qo_hi, %qk : offset
+            %v, %v_hi = func.call @ggml_q5_tiled_slab_pair(%weight, %scratch, %ww, %qq, %acc0, %parity, %qq_hi, %acc0_hi) : (buffer, buffer, offset, offset, vector<8xf32>, index, offset, vector<8xf32>) -> (vector<8xf32>, vector<8xf32>)
+            scf.yield %v, %v_hi : vector<8xf32>, vector<8xf32>
+          }
+
+          // All lanes shuffle before testing the output bound.
+          %row_ok = index.cmp ult, %row, %m : index
+          %width = scalar.constant 32 : i32
+          %zero32 = scalar.constant 0 : i32
+          scf.for %j = [%c0 to %c8 step %c1] unroll {
+            %off = index.mul %j, %c2 : index
+            %col = index.add %off, %parity : index
+            %src = index.cast %col : index to i32
+            %raw, %active = kernel.subgroup.shuffle<index> %out_base, %src, %width : i32, i32, i32
+            %valid = scalar.cmpi sge, %raw, %zero32 : i32
+            %write = scalar.andi %row_ok, %valid : i1
+            scf.if %write {
+              %base = index.cast %raw : i32 to index
+              %di = index.add %base, %row : index
+              %dest = index.scale %di, %o4 : index, offset -> offset
+              %out = buffer.view %dst[%dest] : buffer -> view<1xf32>
+              %f = vector.extract %acc[%j] : vector<8xf32> -> f32
+              view.store %f, %out[%c0] : f32, view<1xf32>
+            }
+          }
+          scf.for %j_hi = [%c0 to %c8 step %c1] unroll {
+            %off_hi = index.mul %j_hi, %c2 : index
+            %col_hi = index.add %off_hi, %parity : index
+            %src_hi = index.cast %col_hi : index to i32
+            %raw_hi, %active_hi = kernel.subgroup.shuffle<index> %out_base_hi, %src_hi, %width : i32, i32, i32
+            %valid_hi = scalar.cmpi sge, %raw_hi, %zero32 : i32
+            %write_hi = scalar.andi %row_ok, %valid_hi : i1
+            scf.if %write_hi {
+              %base_hi = index.cast %raw_hi : i32 to index
+              %di_hi = index.add %base_hi, %row : index
+              %dest_hi = index.scale %di_hi, %o4 : index, offset -> offset
+              %out_hi = buffer.view %dst[%dest_hi] : buffer -> view<1xf32>
+              %f_hi = vector.extract %acc_hi[%j_hi] : vector<8xf32> -> f32
+              view.store %f_hi, %out_hi[%c0] : f32, view<1xf32>
+            }
+          }
+        } else {
+          %has_route = index.cmp ult, %l, %live : index
+          %invalid = scalar.constant -1 : i32
+          %route32 = scf.if %has_route -> (i32) {
+            %field = index.add %l, %c2 : index
+            %r = view.load %table[%rec, %field] : view<[%records]x[%table_width]xi32> -> i32
+            scf.yield %r : i32
+          } else {
+            scf.yield %invalid : i32
+          }
+          %route0 = index.cast %route32 : i32 to index
+          %route_ok = index.cmp ult, %route0, %routes : index
+          %route = scf.select %route_ok, %route0, %c0 : index
+          %slot = index.rem %route, %n_ids : index
+          %token = index.div %route, %n_ids : index
+          %ds = index.mul %slot, %d_s1 : index
+          %dt = index.mul %token, %d_s2 : index
+          %db = index.add %ds, %dt : index
+          %db32 = index.cast %db : index to i32
+          %out_base = scf.select %route_ok, %db32, %invalid : i32
+          %xslot = index.rem %slot, %ne11 : index
+          %trow = index.mul %token, %ne11 : index
+          %xrow = index.add %trow, %xslot : index
+          %qrow = index.mul %xrow, %n_k : index
+          %qb = index.scale %qrow, %q_bytes : index, offset -> offset
+          %qo = index.add %q_off, %qb : offset
+
+          %tile_row = index.mul %tile_x, %c64 : index
+          %wave_row = index.mul %wave, %c16 : index
+          %row0 = index.add %tile_row, %wave_row : index
+          %row = index.add %row0, %l : index
+          %last = index.sub %m, %c1 : index
+          %read_row = index.min %row, %last : index
+          %wb = index.mul %expert, %w_s2 : index
+          %wr = index.mul %read_row, %w_s1 : index
+          %wa = index.add %wb, %wr : index
+          %wo = index.scale %wa, %o4 : index, offset -> offset
+          %init = vector.splatf 0.0 : vector<8xf32>
+          %acc = scf.for %k = [%c0 to %n_k step %c1](%acc0 = %init : vector<8xf32>) -> (vector<8xf32>) {
+            %wk = index.scale %k, %w_bytes : index, offset -> offset
+            %ww = index.add %wo, %wk : offset
+            %qk = index.scale %k, %q_bytes : index, offset -> offset
+            %qq = index.add %qo, %qk : offset
+            %a = scf.if %q6 -> (vector<8xf32>) {
+              %v = func.call @ggml_q6_exact_tiled_slab(%weight, %scratch, %ww, %qq, %acc0, %parity) : (buffer, buffer, offset, offset, vector<8xf32>, index) -> (vector<8xf32>)
+              scf.yield %v : vector<8xf32>
+            } else {
+              %v = func.call @ggml_q5_tiled_slab(%weight, %scratch, %ww, %qq, %acc0, %parity) : (buffer, buffer, offset, offset, vector<8xf32>, index) -> (vector<8xf32>)
+              scf.yield %v : vector<8xf32>
+            }
+            scf.yield %a : vector<8xf32>
+          }
+
+          // All lanes shuffle before testing the output bound.
+          %row_ok = index.cmp ult, %row, %m : index
+          %width = scalar.constant 32 : i32
+          %zero32 = scalar.constant 0 : i32
+          scf.for %j = [%c0 to %c8 step %c1] unroll {
+            %off = index.mul %j, %c2 : index
+            %col = index.add %off, %parity : index
+            %src = index.cast %col : index to i32
+            %raw, %active = kernel.subgroup.shuffle<index> %out_base, %src, %width : i32, i32, i32
+            %valid = scalar.cmpi sge, %raw, %zero32 : i32
+            %write = scalar.andi %row_ok, %valid : i1
+            scf.if %write {
+              %base = index.cast %raw : i32 to index
+              %di = index.add %base, %row : index
+              %dest = index.scale %di, %o4 : index, offset -> offset
+              %out = buffer.view %dst[%dest] : buffer -> view<1xf32>
+              %f = vector.extract %acc[%j] : vector<8xf32> -> f32
+              view.store %f, %out[%c0] : f32, view<1xf32>
+            }
+          }
+        }
+      }
+    }
+  }
+  kernel.return
+}

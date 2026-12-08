@@ -5,9 +5,15 @@
 // for each slot. Slot s is the state s tokens before the last one. Slots from the token count on are not written.
 // With cache 1 the slots go to the cache buffer instead: slot s of sequence b at s * cache_s2 + b * cache_s1 (a state of 128 x 128 x heads
 // values, contiguous), and dst gets only the outputs.
+// With gather 1 the input state of sequence b is row rows[b] of the state buffer (a row has 128 x 128 x heads values), as GET_ROWS gives it.
 
 // 1: the state slots go to the cache buffer. 0: to dst.
 config.decl @ggml.gdn.cache : %value: index where [range(%value, 0, 1)]
+
+// 1: the input state is gathered from the rows of the state buffer. 0: sequence b has the state b.
+config.decl @ggml.gdn.gather : %value: index where [range(%value, 0, 1)]
+
+config.decl @ggml.gdn.window4 : %value: index where [range(%value, 0, 1)]
 
 target.decl @ggml_wave32
 
@@ -65,8 +71,14 @@ kernel.def target(@ggml_wave32) export("ggml_gated_delta_net_f32") @ggml_gated_d
   %c1 = index.constant 1 : index
   %c8 = index.constant 8 : index
   %c32 = index.constant 32 : index
-  kernel.launch.config workgroups(%c8, %n_heads, %n_seqs) workgroup_size(%c32, %c1, %c1) : index
-} launch(%n_tokens_in: index, %n_heads_in: index, %n_kheads_in: index, %n_slots_in: index, %q_s1_in: index, %q_s2_in: index, %q_s3_in: index, %q_span_in: index, %k_s1_in: index, %k_s2_in: index, %k_s3_in: index, %k_span_in: index, %v_s1_in: index, %v_s2_in: index, %v_s3_in: index, %v_span_in: index, %gb_span_in: index, %state_span_in: index, %attn_elems_in: index, %snap_elems_in: index, %dst_span_in: index, %cache_s1_in: index, %cache_s2_in: index, %cache_span_in: index, %q: buffer, %k: buffer, %v: buffer, %g: buffer, %beta: buffer, %state: buffer, %dst: buffer, %cache: buffer) {
+  %c2 = index.constant 2 : index
+  %c128 = index.constant 128 : index
+  %width = config.get @ggml.gdn.window4 : index
+  %use_window = index.cmp eq, %width, %c1 : index
+  %tiles = scf.select %use_window, %c2, %c8 : index
+  %wg = scf.select %use_window, %c128, %c32 : index
+  kernel.launch.config workgroups(%tiles, %n_heads, %n_seqs) workgroup_size(%wg, %c1, %c1) : index
+} launch(%n_tokens_in: index, %n_heads_in: index, %n_kheads_in: index, %n_slots_in: index, %q_s1_in: index, %q_s2_in: index, %q_s3_in: index, %q_span_in: index, %k_s1_in: index, %k_s2_in: index, %k_s3_in: index, %k_span_in: index, %v_s1_in: index, %v_s2_in: index, %v_s3_in: index, %v_span_in: index, %gb_span_in: index, %state_span_in: index, %attn_elems_in: index, %snap_elems_in: index, %dst_span_in: index, %cache_s1_in: index, %cache_s2_in: index, %cache_span_in: index, %n_rows_in: index, %rows_span_in: index, %q: buffer, %k: buffer, %v: buffer, %g: buffer, %beta: buffer, %state: buffer, %dst: buffer, %cache: buffer, %rows: buffer) {
   // supports_gated_delta_net checks these ranges. The strides and the spans are multiples of 4.
   %n_tokens = index.assume %n_tokens_in [range(%n_tokens_in, 1, 2147483647)] : index
   %n_heads = index.assume %n_heads_in [range(%n_heads_in, 1, 65535)] : index
@@ -92,6 +104,8 @@ kernel.def target(@ggml_wave32) export("ggml_gated_delta_net_f32") @ggml_gated_d
   %cache_s1 = index.assume %cache_s1_in [range(%cache_s1_in, 0, 2147483647), multiple_of(%cache_s1_in, 4)] : index
   %cache_s2 = index.assume %cache_s2_in [range(%cache_s2_in, 0, 2147483647), multiple_of(%cache_s2_in, 4)] : index
   %cache_span = index.assume %cache_span_in [range(%cache_span_in, 16384, 2147483647), multiple_of(%cache_span_in, 4)] : index
+  %n_rows = index.assume %n_rows_in [range(%n_rows_in, 1, 2147483647)] : index
+  %rows_span = index.assume %rows_span_in [range(%rows_span_in, 1, 2147483647)] : index
   %zero_i = index.constant 0 : index
   %c0 = index.constant 0 : index
   %c1 = index.constant 1 : index
@@ -110,11 +124,20 @@ kernel.def target(@ggml_wave32) export("ggml_gated_delta_net_f32") @ggml_gated_d
   %cache_lim = index.sub %cache_span, %c15 : index
   %c16384 = index.constant 16384 : index
   %zero = index.constant 0 : offset
-  %tile = kernel.workgroup.id<x> : index
+  %tile_raw = kernel.workgroup.id<x> : index
+  %window_flag = config.get @ggml.gdn.window4 : index
+  %has_window = index.cmp eq, %window_flag, %c1 : index
   %head = kernel.workgroup.id<y> : index
   %seq = kernel.workgroup.id<z> : index
-  %lane_raw = kernel.workitem.id<x> : index
+  %thread0 = kernel.workitem.id<x> : index
+  %thread = index.assume %thread0 [range(%thread0, 0, 127)] : index
+  %c32 = index.constant 32 : index
+  %lane_raw = index.rem %thread, %c32 : index
   %lane = index.assume %lane_raw [range(%lane_raw, 0, 31)] : index
+  %wave0 = index.div %thread, %c32 : index
+  %wave = index.assume %wave0 [range(%wave0, 0, 3)] : index
+  %tile_w = index.madd %tile_raw, %c4, %wave : index
+  %tile = scf.select %has_window, %tile_w, %tile_raw : index
   %r_raw = index.rem %lane, %c8 : index
   %r = index.assume %r_raw [range(%r_raw, 0, 7)] : index
   %cg_raw = index.div %lane, %c8 : index
@@ -132,6 +155,7 @@ kernel.def target(@ggml_wave32) export("ggml_gated_delta_net_f32") @ggml_gated_d
   %state_view = buffer.view %state[%zero] : buffer -> view<[%state_span]xf32>
   %dst_view = buffer.view %dst[%zero] : buffer -> view<[%dst_span]xf32>
   %cache_view = buffer.view %cache[%zero] : buffer -> view<[%cache_span]xf32>
+  %rows_view = buffer.view %rows[%zero] : buffer -> view<[%rows_span]xi32>
 
   // Uniform element offsets at token 0. The lane part (below 128) is added last, so that it is a 32-bit vector offset.
   %kh = index.rem %head, %n_kheads : index
@@ -144,9 +168,28 @@ kernel.def target(@ggml_wave32) export("ggml_gated_delta_net_f32") @ggml_gated_d
   // g and beta: [head, token, seq]
   %gb_s = index.mul %seq, %n_tokens : index
   %gb_base = index.madd %gb_s, %n_heads, %head : index
-  // The state and the slots: [i, j, head, seq]
-  %hs = index.madd %seq, %n_heads, %head : index
-  %st_hs = index.mul %hs, %c16384 : index
+  // The state and the slots: [i, j, head, seq]. The input state is in row %st_row of the state buffer.
+  %use_gather = config.get @ggml.gdn.gather : index
+  %is_gather = index.cmp eq, %use_gather, %c1 : index
+  %st_row = scf.if %is_gather -> (index) {
+    %seq_ok = index.cmp ult, %seq, %rows_span : index
+    %row_i32 = scf.if %seq_ok -> (i32) {
+      %rv = view.load %rows_view[%seq] : view<[%rows_span]xi32> -> i32
+      scf.yield %rv : i32
+    } else {
+      %zero_i32 = scalar.constant 0 : i32
+      scf.yield %zero_i32 : i32
+    }
+    %row_raw = index.cast %row_i32 : i32 to index
+    %row_ok = index.cmp ult, %row_raw, %n_rows : index
+    %row_sel = scf.select %row_ok, %row_raw, %c0 : index
+    scf.yield %row_sel : index
+  } else {
+    scf.yield %seq : index
+  }
+  %row_elems = index.mul %n_heads, %c16384 : index
+  %st_head = index.mul %head, %c16384 : index
+  %st_hs = index.madd %st_row, %row_elems, %st_head : index
   %st_col = index.madd %col0, %c128, %row0 : index
   %st_base = index.add %st_hs, %st_col : index
   %st1 = index.add %st_base, %c128 : index
@@ -168,24 +211,142 @@ kernel.def target(@ggml_wave32) export("ggml_gated_delta_net_f32") @ggml_gated_d
   %s1_init = vector.load %state_view[%st1_a] : view<[%state_span]xf32> -> vector<16xf32>
   %s2_init = vector.load %state_view[%st2_a] : view<[%state_span]xf32> -> vector<16xf32>
   %s3_init = vector.load %state_view[%st3_a] : view<[%state_span]xf32> -> vector<16xf32>
-  %q_i0 = index.add %q_u1, %row0 : index
-  %k_i0 = index.add %k_u1, %row0 : index
-  %v_i0 = index.add %v_u1, %col0 : index
+  // The last min(n_slots, n_tokens) tokens store their states.
+  %last = index.sub %n_tokens, %c1 : index
+  %n_keep = index.min %n_slots, %n_tokens : index
+  %n_main = index.sub %n_tokens, %n_keep : index
+  %main_range = index.assume %n_main [range(%n_main, 0, 2147483646)] : index
+  %full_windows = index.div %main_range, %c4 : index
+  %bulk_end = index.mul %full_windows, %c4 : index
+  %n_bulk = scf.select %has_window, %bulk_end, %c0 : index
+  %s0_bulk, %s1_bulk, %s2_bulk, %s3_bulk = scf.if %has_window -> (vector<16xf32>, vector<16xf32>, vector<16xf32>, vector<16xf32>) {
+    %c2 = index.constant 2 : index
+    %c64 = index.constant 64 : index
+    %st_q_bytes = index.constant 4096 : offset
+    %st_v_bytes = index.constant 2048 : offset
+    %st_gate_bytes = index.constant 64 : offset
+    %qmem = buffer.alloca<workgroup> align(16) %st_q_bytes : buffer
+    %kmem = buffer.alloca<workgroup> align(16) %st_q_bytes : buffer
+    %vmem = buffer.alloca<workgroup> align(16) %st_v_bytes : buffer
+    %gmem = buffer.alloca<workgroup> align(16) %st_gate_bytes : buffer
+    %qs = buffer.view %qmem[%zero] : buffer -> view<2x4x4x32xf32>
+    %ks = buffer.view %kmem[%zero] : buffer -> view<2x4x4x32xf32>
+    %vs = buffer.view %vmem[%zero] : buffer -> view<2x4x64xf32>
+    %gs = buffer.view %gmem[%zero] : buffer -> view<2x4x2xf32>
+    %load_kq = index.mul %lane, %c4 : index
+    %qpart = index.rem %lane, %c4 : index
+    %qrow0 = index.div %lane, %c4 : index
+    %qwrite = index.mul %qrow0, %c4 : index
+    %qread = index.mul %r, %c4 : index
+    %vlan = index.rem %lane, %c16 : index
+    %vwrite = index.mul %vlan, %c4 : index
+    %vblock = index.mul %tile_raw, %c64 : index
+    %vglobal = index.add %vblock, %vwrite : index
+    %vread = index.sub %col0, %vblock : index
+    %vread_a = index.assume %vread [range(%vread, 0, 60)] : index
+    %v_publish = index.cmp ult, %lane, %c16 : index
+    %g_publish = index.cmp eq, %lane, %c0 : index
+
+    %first = index.min %wave, %last : index
+    %qi_first = index.madd %first, %q_s2, %q_u1 : index
+    %ki_first = index.madd %first, %k_s2, %k_u1 : index
+    %vi_first = index.madd %first, %v_s2, %v_u1 : index
+    %qo_first = index.add %qi_first, %load_kq : index
+    %ko_first = index.add %ki_first, %load_kq : index
+    %vo_first = index.add %vi_first, %vglobal : index
+    %go_first = index.madd %first, %n_heads, %gb_base : index
+    %q_bound = index.sub %q_span, %c3 : index
+    %k_bound = index.sub %k_span, %c3 : index
+    %qf = index.assume %qo_first [range(%qo_first, 0, 2147483643), lt(%qo_first, %q_bound)] : index
+    %kf = index.assume %ko_first [range(%ko_first, 0, 2147483643), lt(%ko_first, %k_bound)] : index
+    %vf = index.assume %vo_first [range(%vo_first, 0, 2147483643), lt(%vo_first, %v_lim)] : index
+    %gf = index.assume %go_first [range(%go_first, 0, 2147483646), lt(%go_first, %gb_span)] : index
+    %wq0 = vector.load %q_view[%qf] : view<[%q_span]xf32> -> vector<4xf32>
+    %wk0 = vector.load %k_view[%kf] : view<[%k_span]xf32> -> vector<4xf32>
+    %wv0 = vector.load %v_view[%vf] : view<[%v_span]xf32> -> vector<4xf32>
+    %wg0 = view.load %g_view[%gf] : view<[%gb_span]xf32> -> f32
+    %wb0 = view.load %b_view[%gf] : view<[%gb_span]xf32> -> f32
+
+    %s0_end, %s1_end, %s2_end, %s3_end, %q_end, %k_end, %v_end, %g_end, %b_end = scf.for %win = [%c0 to %n_bulk step %c4](%a0 = %s0_init : vector<16xf32>, %a1 = %s1_init : vector<16xf32>, %a2 = %s2_init : vector<16xf32>, %a3 = %s3_init : vector<16xf32>, %wq = %wq0 : vector<4xf32>, %wk = %wk0 : vector<4xf32>, %wv = %wv0 : vector<4xf32>, %wg = %wg0 : f32, %wb = %wb0 : f32) -> (vector<16xf32>, vector<16xf32>, vector<16xf32>, vector<16xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>, f32, f32) {
+      %ordinal = index.div %win, %c4 : index
+      %slot0 = index.rem %ordinal, %c2 : index
+      %slot = index.assume %slot0 [range(%slot0, 0, 1)] : index
+      vector.store %wq, %qs[%slot, %wave, %qpart, %qwrite] : vector<4xf32>, view<2x4x4x32xf32>
+      vector.store %wk, %ks[%slot, %wave, %qpart, %qwrite] : vector<4xf32>, view<2x4x4x32xf32>
+      scf.if %v_publish {
+        vector.store %wv, %vs[%slot, %wave, %vwrite] : vector<4xf32>, view<2x4x64xf32>
+      }
+      scf.if %g_publish {
+        view.store %wg, %gs[%slot, %wave, %c0] : f32, view<2x4x2xf32>
+        view.store %wb, %gs[%slot, %wave, %c1] : f32, view<2x4x2xf32>
+      }
+      // The other slot's publication retired readers of this slot.
+      kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+
+      %next = index.add %win, %c4 : index
+      %next_wave = index.add %next, %wave : index
+      %nt = index.min %next_wave, %last : index
+      %qni = index.madd %nt, %q_s2, %q_u1 : index
+      %kni = index.madd %nt, %k_s2, %k_u1 : index
+      %vni = index.madd %nt, %v_s2, %v_u1 : index
+      %qno = index.add %qni, %load_kq : index
+      %kno = index.add %kni, %load_kq : index
+      %vno = index.add %vni, %vglobal : index
+      %gno = index.madd %nt, %n_heads, %gb_base : index
+      %qn = index.assume %qno [range(%qno, 0, 2147483643), lt(%qno, %q_bound)] : index
+      %kn = index.assume %kno [range(%kno, 0, 2147483643), lt(%kno, %k_bound)] : index
+      %vn = index.assume %vno [range(%vno, 0, 2147483643), lt(%vno, %v_lim)] : index
+      %gn = index.assume %gno [range(%gno, 0, 2147483646), lt(%gno, %gb_span)] : index
+      %qnext = vector.load %q_view[%qn] : view<[%q_span]xf32> -> vector<4xf32>
+      %knext = vector.load %k_view[%kn] : view<[%k_span]xf32> -> vector<4xf32>
+      %vnext = vector.load %v_view[%vn] : view<[%v_span]xf32> -> vector<4xf32>
+      %gnext = view.load %g_view[%gn] : view<[%gb_span]xf32> -> f32
+      %bnext = view.load %b_view[%gn] : view<[%gb_span]xf32> -> f32
+
+      %z0, %z1, %z2, %z3 = scf.for %t0 = [%c0 to %c4 step %c1](%b0 = %a0 : vector<16xf32>, %b1 = %a1 : vector<16xf32>, %b2 = %a2 : vector<16xf32>, %b3 = %a3 : vector<16xf32>) -> (vector<16xf32>, vector<16xf32>, vector<16xf32>, vector<16xf32>) {
+        %t = index.assume %t0 [range(%t0, 0, 3)] : index
+        %qp = vector.load %qs[%slot, %t, %c0, %qread] : view<2x4x4x32xf32> -> vector<4x4xf32>
+        %kp = vector.load %ks[%slot, %t, %c0, %qread] : view<2x4x4x32xf32> -> vector<4x4xf32>
+        %qv = vector.bitcast %qp : vector<4x4xf32> to vector<16xf32>
+        %kv = vector.bitcast %kp : vector<4x4xf32> to vector<16xf32>
+        %vv = vector.load %vs[%slot, %t, %vread_a] : view<2x4x64xf32> -> vector<4xf32>
+        %g = view.load %gs[%slot, %t, %c0] : view<2x4x2xf32> -> f32
+        %beta_w = view.load %gs[%slot, %t, %c1] : view<2x4x2xf32> -> f32
+        %decay_w = scalar.expf<afn> %g : f32
+        %y0, %y1, %y2, %y3, %out = func.call @ggml_hrx_gdn_step(%b0, %b1, %b2, %b3, %kv, %qv, %vv, %decay_w, %beta_w) : (vector<16xf32>, vector<16xf32>, vector<16xf32>, vector<16xf32>, vector<16xf32>, vector<16xf32>, vector<4xf32>, f32, f32) -> (vector<16xf32>, vector<16xf32>, vector<16xf32>, vector<16xf32>, vector<4xf32>)
+        scf.if %is_r0 {
+          %step = index.add %win, %t : index
+          %o_i = index.madd %step, %tok_stride, %o_base : index
+          %o_a = index.assume %o_i [range(%o_i, 0, 2147483643), lt(%o_i, %dst_lim4)] : index
+          vector.store %out, %dst_view[%o_a] : vector<4xf32>, view<[%dst_span]xf32>
+        }
+        scf.yield %y0, %y1, %y2, %y3 : vector<16xf32>, vector<16xf32>, vector<16xf32>, vector<16xf32>
+      }
+      scf.yield %z0, %z1, %z2, %z3, %qnext, %knext, %vnext, %gnext, %bnext : vector<16xf32>, vector<16xf32>, vector<16xf32>, vector<16xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>, f32, f32
+    }
+    scf.yield %s0_end, %s1_end, %s2_end, %s3_end : vector<16xf32>, vector<16xf32>, vector<16xf32>, vector<16xf32>
+  } else {
+    scf.yield %s0_init, %s1_init, %s2_init, %s3_init : vector<16xf32>, vector<16xf32>, vector<16xf32>, vector<16xf32>
+  }
+
+  %q_u_bulk = index.madd %n_bulk, %q_s2, %q_u1 : index
+  %q_i0 = index.add %q_u_bulk, %row0 : index
+  %k_u_bulk = index.madd %n_bulk, %k_s2, %k_u1 : index
+  %k_i0 = index.add %k_u_bulk, %row0 : index
+  %v_u_bulk = index.madd %n_bulk, %v_s2, %v_u1 : index
+  %v_i0 = index.add %v_u_bulk, %col0 : index
   %q_off0 = index.assume %q_i0 [range(%q_i0, 0, 2147483631), lt(%q_i0, %q_lim)] : index
   %k_off0 = index.assume %k_i0 [range(%k_i0, 0, 2147483631), lt(%k_i0, %k_lim)] : index
   %v_off0 = index.assume %v_i0 [range(%v_i0, 0, 2147483643), lt(%v_i0, %v_lim)] : index
-  %gb_off0 = index.assume %gb_base [range(%gb_base, 0, 2147483646), lt(%gb_base, %gb_span)] : index
+  %gb_i0 = index.madd %n_bulk, %n_heads, %gb_base : index
+  %gb_off0 = index.assume %gb_i0 [range(%gb_i0, 0, 2147483646), lt(%gb_i0, %gb_span)] : index
   %q_init = vector.load %q_view[%q_off0] : view<[%q_span]xf32> -> vector<16xf32>
   %k_init = vector.load %k_view[%k_off0] : view<[%k_span]xf32> -> vector<16xf32>
   %v_init = vector.load %v_view[%v_off0] : view<[%v_span]xf32> -> vector<4xf32>
   %g_init = view.load %g_view[%gb_off0] : view<[%gb_span]xf32> -> f32
   %b_init = view.load %b_view[%gb_off0] : view<[%gb_span]xf32> -> f32
 
-  // The last min(n_slots, n_tokens) tokens store their states.
-  %last = index.sub %n_tokens, %c1 : index
-  %n_keep = index.min %n_slots, %n_tokens : index
-  %n_main = index.sub %n_tokens, %n_keep : index
-  %m0, %m1, %m2, %m3, %mq, %mk, %mv, %mg, %mb = scf.for %t = [%c0 to %n_main step %c1](%s0 = %s0_init : vector<16xf32>, %s1 = %s1_init : vector<16xf32>, %s2 = %s2_init : vector<16xf32>, %s3 = %s3_init : vector<16xf32>, %qv = %q_init : vector<16xf32>, %kv = %k_init : vector<16xf32>, %vv = %v_init : vector<4xf32>, %gv = %g_init : f32, %bv = %b_init : f32) -> (vector<16xf32>, vector<16xf32>, vector<16xf32>, vector<16xf32>, vector<16xf32>, vector<16xf32>, vector<4xf32>, f32, f32) {
+  %m0, %m1, %m2, %m3, %mq, %mk, %mv, %mg, %mb = scf.for %t = [%n_bulk to %n_main step %c1](%s0 = %s0_bulk : vector<16xf32>, %s1 = %s1_bulk : vector<16xf32>, %s2 = %s2_bulk : vector<16xf32>, %s3 = %s3_bulk : vector<16xf32>, %qv = %q_init : vector<16xf32>, %kv = %k_init : vector<16xf32>, %vv = %v_init : vector<4xf32>, %gv = %g_init : f32, %bv = %b_init : f32) -> (vector<16xf32>, vector<16xf32>, vector<16xf32>, vector<16xf32>, vector<16xf32>, vector<16xf32>, vector<4xf32>, f32, f32) {
     // Loads of the next token.
     %t1 = index.add %t, %c1 : index
     %tn = index.min %t1, %last : index

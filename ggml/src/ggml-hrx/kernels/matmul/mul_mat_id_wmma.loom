@@ -1030,6 +1030,8 @@ kernel.def target(@ggml_wave32) export("ggml_mul_mat_id_wmma128") @ggml_mul_mat_
       %val00, %val01, %val02, %val03, %val10, %val11, %val12, %val13 = func.call @ggml_hrx_mmid128_kloop(%wtype, %w_sel, %w_span, %w_base, %table_noalias, %xh_span, %x_base, %k_size, %local, %part, %x_stage, %w_stage, %sub_col0, %sub_row0, %sub_live, %sub_live_hi) : (index, buffer, index, index, buffer, index, index, index, index, index, buffer, buffer, index, index, i1, i1) -> (vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>)
       scf.yield %val00, %val01, %val02, %val03, %val10, %val11, %val12, %val13 : vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>
     } else {
+      // Skipping the K loop also skips its barrier before other waves read d_cols and d_wts.
+      kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
       %zero = template.apply<@ggml.mma.zero_acc>() : () -> (vector<8xf32>)
       scf.yield %zero, %zero, %zero, %zero, %zero, %zero, %zero, %zero : vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>
     }

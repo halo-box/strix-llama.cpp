@@ -1,6 +1,8 @@
 #include "ggml-hrx-ops.h"
 
 #include <climits>
+#include <cstdlib>
+#include <cstring>
 #include <string>
 
 // Counts and spans are 32-bit launch scalars.
@@ -29,6 +31,81 @@ static bool ggml_hrx_get_rows_src_strides(const ggml_tensor * src, int64_t s[GGM
     }
     *span = (int64_t) (ggml_nbytes(src) / 2);
     return true;
+}
+
+static bool ggml_hrx_qsa_swap(const ggml_tensor * t) {
+    return t && t->op == GGML_OP_PERMUTE && ggml_get_op_params_i32(t, 0) == 1 && ggml_get_op_params_i32(t, 1) == 0 &&
+           ggml_get_op_params_i32(t, 2) == 2 && ggml_get_op_params_i32(t, 3) == 3;
+}
+
+int ggml_hrx_fuse_qsa_expand_scores(ggml_backend_hrx_context * ctx, const ggml_cgraph * g, int i, std::vector<int> * absorbed) {
+    const ggml_tensor * trans = g->nodes[i];
+    if (trans->op != GGML_OP_CONT || !ggml_hrx_qsa_swap(trans->src[0])) {
+        return -1;
+    }
+    static const char * mode = std::getenv("GGML_HRX_QSA_EXPAND_SCORES");
+    if (!mode || std::strcmp(mode, "1") != 0 || std::strcmp(ctx->device->arch->name, "gfx1151") != 0) {
+        return -1;
+    }
+    const ggml_tensor * score = trans->src[0]->src[0];
+    if (score->type != GGML_TYPE_F32 || !ggml_is_matrix(score) || !ggml_is_contiguous(score) ||
+        score->ne[0] < 1 || score->ne[0] > 16384 || score->ne[1] < 128 || score->ne[1] > 512 ||
+        !ggml_hrx_only_used_by(g, trans->src[0], 1) || !ggml_hrx_only_used_by(g, trans, 1)) {
+        return -1;
+    }
+    const auto next = [&](int k) -> int { return k < 0 ? -1 : ggml_hrx_next_node(g, k); };
+    const int row = next(i);
+    const int perm = next(row);
+    const int cast = next(perm);
+    const int last = next(cast);
+    if (last < 0) {
+        return -1;
+    }
+    const ggml_tensor * gather = g->nodes[row];
+    const ggml_tensor * expand = g->nodes[perm];
+    const ggml_tensor * mask32 = g->nodes[cast];
+    const ggml_tensor * result = g->nodes[last];
+    // The mask cast counts itself as a use through src[1].
+    if (gather->op != GGML_OP_GET_ROWS || gather->src[0] != trans ||
+        expand->op != GGML_OP_CONT || !ggml_hrx_qsa_swap(expand->src[0]) || expand->src[0]->src[0] != gather ||
+        mask32->op != GGML_OP_CPY || mask32->type != GGML_TYPE_F32 || mask32->src[1] != mask32 ||
+        result->op != GGML_OP_ADD || result->src[0] != expand ||
+        !ggml_hrx_only_used_by(g, gather, 1) || !ggml_hrx_only_used_by(g, expand->src[0], 1) ||
+        !ggml_hrx_only_used_by(g, expand, 1) || !ggml_hrx_only_used_by(g, mask32, 2)) {
+        return -1;
+    }
+    const ggml_tensor * map = gather->src[1];
+    const ggml_tensor * mask = mask32->src[0];
+    const ggml_tensor * add_mask = result->src[1];
+    if (add_mask != mask32 && (!add_mask || add_mask->op != GGML_OP_RESHAPE || add_mask->src[0] != mask32 ||
+        !ggml_hrx_only_used_by(g, add_mask, 1))) {
+        return -1;
+    }
+    if (map->type != GGML_TYPE_I32 || !ggml_is_vector(map) || !ggml_is_contiguous(map) ||
+        mask->type != GGML_TYPE_F16 || !ggml_is_matrix(mask) || !ggml_is_contiguous(mask) ||
+        result->type != GGML_TYPE_F32 || !ggml_is_matrix(result) || !ggml_is_contiguous(result) ||
+        mask->ne[0] != map->ne[0] || mask->ne[1] != score->ne[1] || !ggml_are_same_shape(mask, result) ||
+        map->ne[0] < 8192 || map->ne[0] > 65536 || map->ne[0] % 256 != 0 ||
+        !ggml_hrx_tensor_on_device(score) || !ggml_hrx_tensor_on_device(map) ||
+        !ggml_hrx_tensor_on_device(mask) || !ggml_hrx_tensor_on_device(result) ||
+        ggml_hrx_overlap(result, score) || ggml_hrx_overlap(result, map) || ggml_hrx_overlap(result, mask)) {
+        return -1;
+    }
+    if (absorbed) {
+        return last;
+    }
+    ggml_hrx_kernel_desc desc;
+    desc.file   = "rows/qsa_expand_scores.loom";
+    desc.symbol = "ggml_qsa_expand_scores_f32";
+    const std::vector<const ggml_tensor *> writes = { result };
+    const auto * saved = ctx->dispatch_writes;
+    ctx->dispatch_writes = &writes;
+    const auto cells = map->ne[0];
+    const auto queries = score->ne[1];
+    const bool ok = ggml_hrx_dispatch(ctx, ggml_hrx_get_kernel(ctx->device, desc), { cells, queries },
+        { cells, score->ne[0], ggml_nelements(score), ggml_nelements(result) }, { score, map, mask, result });
+    ctx->dispatch_writes = saved;
+    return ok ? last : -1;
 }
 
 bool ggml_hrx_supports_get_rows(const ggml_hrx_device_context * dev, const ggml_tensor * op) {

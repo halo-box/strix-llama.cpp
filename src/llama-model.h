@@ -799,8 +799,11 @@ struct llama_exl3 {
 struct llama_mtp_draft_vocab {
     int32_t n_keep = 0;
 
-    ggml_tensor * head = nullptr; // [n_embd, n_rows], same type as the LM head
+    bool target_compact = false;
+
+    ggml_tensor * head = nullptr; // [n_embd, n_rows]
     ggml_tensor * ids  = nullptr; // [n_rows] I64, token id of each row
+    ggml_tensor * ids_i32 = nullptr; // [n_rows] I32, compact sampling candidate IDs
 
     ggml_context_ptr        ctx;
     ggml_backend_buffer_ptr buf;
