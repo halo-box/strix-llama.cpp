@@ -1747,6 +1747,27 @@ bool llama_memory_hybrid_idx_context::qsa_position_prefix(const llama_ubatch & u
     return qsa_single_sequence_prefix(mem->get_mem_idx()->get_cells(seq),qsa_n_cells_seen(),seq);
 }
 
+bool llama_memory_hybrid_idx_context::qsa_score_clip_prefix(const llama_ubatch & u) const {
+    if (reserve || !qsa_prefix_matches(u) || !mem->qsa_prefix_identity()) {
+        return false;
+    }
+    const int64_t end = int64_t(u.pos[0]) + u.n_tokens;
+    const auto seq = u.seq_id[0][0];
+    const auto & index = mem->get_mem_idx()->get_cells(seq);
+    const auto & attn = mem->get_mem_attn()->get_cells(seq);
+    const uint32_t n_kv = get_idx()->get_n_kv();
+    if (u.pos[0] < 0 || end > n_kv || index.get_used() != end || n_kv > index.size() || n_kv > attn.size()) {
+        return false;
+    }
+    for (uint32_t slot = 0; slot < n_kv; ++slot) {
+        if (!index.is_empty(slot) && (attn.is_empty(slot) ||
+                index.pos_get(slot) != attn.pos_get(slot))) {
+            return false;
+        }
+    }
+    return true;
+}
+
 uint32_t llama_memory_hybrid_idx_context::qsa_n_cells_seen() const {
     // graph reservation sizes the buffers for the route of an empty cache, as at load. With the live cells, a resident
     // image conversation next to another sequence turns the reserved worst case ([n_kv, n_ubatch] at the full cache)

@@ -734,7 +734,11 @@ int ggml_hrx_fuse_qsa_index_score(ggml_backend_hrx_context * ctx, const ggml_cgr
     desc.file   = "matmul/mul_mat.loom";
     desc.symbol = "ggml_mul_mat_tiled_f";
     desc.libs   = ggml_hrx_mul_mat_libs;
-    desc.config = { { "ggml.mul_mat.weight_type", "0" }, { "ggml.mul_mat.index_score", "1" } };
+    const int64_t begin = ggml_get_op_params_i32(mm, GGML_MUL_MAT_HRX_QSA_CLIP_BEGIN);
+    const int64_t spare = ggml_get_op_params_i32(mm, GGML_MUL_MAT_HRX_QSA_CLIP_SPARE);
+    const bool clip = begin > 0 && begin + queries - 1 <= 4*blocks && spare > 0 && spare <= blocks;
+    const int64_t clip_arg = clip ? begin + (spare - 1)*65536 : 0;
+    desc.config = { { "ggml.mul_mat.weight_type", "0" }, { "ggml.mul_mat.index_score", clip ? "2" : "1" } };
     const std::vector<const ggml_tensor *> writes = { result };
     const auto * saved = ctx->dispatch_writes;
     ctx->dispatch_writes = &writes;
@@ -742,7 +746,7 @@ int ggml_hrx_fuse_qsa_index_score(ggml_backend_hrx_context * ctx, const ggml_cgr
     const int64_t nx = ggml_nelements(x);
     const int64_t nd = ggml_nelements(result);
     const bool ok = ggml_hrx_dispatch(ctx, ggml_hrx_get_kernel(ctx->device, desc), { blocks, x->ne[1], 1 },
-        { 128, blocks, x->ne[1], 1, 1, 1, 128, nw, nw, nw, 1, 128, nx, nx, nx, blocks, nd, nd, nd, 1, 128, 0 },
+        { 128, blocks, x->ne[1], 1, 1, 1, 128, nw, nw, nw, 1, 128, nx, nx, nx, blocks, nd, nd, nd, 1, 128, clip_arg },
         { w, x, result });
     ctx->dispatch_writes = saved;
     return ok ? last : -1;

@@ -13,7 +13,7 @@ config.decl @ggml.mul_mat.vec_xs_depth : %value: index where [range(%value, 1, 4
 // 1: the last superblock is partial. Only for weight types with 32-value blocks.
 config.decl @ggml.mul_mat.vec_k_tail : %value: index where [range(%value, 0, 1)]
 
-config.decl @ggml.mul_mat.index_score : %value: index where [range(%value, 0, 1)]
+config.decl @ggml.mul_mat.index_score : %value: index where [range(%value, 0, 2)]
 
 target.decl @ggml_wave64
 
@@ -1090,6 +1090,15 @@ func.def inline @ggml_hrx_mtf_stage_x(%stage: view<64x36xf32>, %pos: index, %k4:
 // The next K step is loaded to registers while the lanes compute the current step.
 // With n_split > 1, dst gets the partial sums of each K range at split * split_stride, as for ggml_mul_mat_tiled_split.
 // The caller makes sure that K is a multiple of 4, that chunk is a multiple of 32 and that x is contiguous along K.
+func.def inline @ggml_qsa_f32_tile_finite(%v: vector<4xf32>) -> (i1) {
+  %limit = vector.splatf 4294967296.0 : vector<4xf32>
+  %yes = scalar.constant true : i1
+  %abs = vector.absf %v : vector<4xf32>
+  %bounded = vector.cmpf ole, %abs, %limit : vector<4xf32> -> vector<4xi1>
+  %ok = vector.reduce<andi> %bounded, %yes : vector<4xi1>, i1
+  func.return %ok : i1
+}
+
 kernel.def target(@ggml_wave32) export("ggml_mul_mat_tiled_f") @ggml_mul_mat_tiled_f(%n_rows: index, %n_cols: index, %n_z: index) {
   %one = index.constant 1 : index
   %wg_size = index.constant 256 : index
@@ -1198,64 +1207,127 @@ kernel.def target(@ggml_wave32) export("ggml_mul_mat_tiled_f") @ggml_mul_mat_til
   %o_c2 = index.add %o_c0, %c2 : index
   %o_c3 = index.add %o_c0, %c3 : index
 
-  %p_w0 = func.call @ggml_hrx_mtf_fetch(%wtype, %weight_noalias, %w_span, %l_w_base, %l_k0) : (index, buffer, index, index, index) -> (vector<4xf32>)
-  %p_w1 = func.call @ggml_hrx_mtf_fetch(%wtype, %weight_noalias, %w_span, %l_w_base, %l_k1) : (index, buffer, index, index, index) -> (vector<4xf32>)
-  %p_x0 = func.call @ggml_hrx_mtf_fetch(%f32_id, %input_noalias, %x_span, %lx_base0, %lx_k) : (index, buffer, index, index, index) -> (vector<4xf32>)
-  %p_x1 = func.call @ggml_hrx_mtf_fetch(%f32_id, %input_noalias, %x_span, %lx_base1, %lx_k) : (index, buffer, index, index, index) -> (vector<4xf32>)
-  %acc0, %acc1, %acc2, %acc3, %e_w0, %e_w1, %e_x0, %e_x1 = scf.for %ks = [%c0 to %k_len step %c32](%a0 = %zero4 : vector<4xf32>, %a1 = %zero4 : vector<4xf32>, %a2 = %zero4 : vector<4xf32>, %a3 = %zero4 : vector<4xf32>, %cw0 = %p_w0 : vector<4xf32>, %cw1 = %p_w1 : vector<4xf32>, %cx0 = %p_x0 : vector<4xf32>, %cx1 = %p_x1 : vector<4xf32>) -> (vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>) {
-    %kc0 = index.add %ks, %l_k0 : index
-    %kc1 = index.add %ks, %l_k1 : index
-    func.call @ggml_hrx_mtf_stage(%w_s, %l_k0, %l_pos, %l_row_in, %kc0, %k_len, %cw0) : (view<32x64xf32>, index, index, i1, index, index, vector<4xf32>)
-    func.call @ggml_hrx_mtf_stage(%w_s, %l_k1, %l_pos, %l_row_in, %kc1, %k_len, %cw1) : (view<32x64xf32>, index, index, i1, index, index, vector<4xf32>)
-    %kcx = index.add %ks, %lx_k : index
-    func.call @ggml_hrx_mtf_stage_x(%x_s, %lx_c0, %lx_k, %lx_in0, %kcx, %k_len, %cx0) : (view<64x36xf32>, index, index, i1, index, index, vector<4xf32>)
-    func.call @ggml_hrx_mtf_stage_x(%x_s, %lx_c1, %lx_k, %lx_in1, %kcx, %k_len, %cx1) : (view<64x36xf32>, index, index, i1, index, index, vector<4xf32>)
-    kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
-    %kn = index.add %ks, %c32 : index
-    %kn0 = index.add %kn, %l_k0 : index
-    %kn1 = index.add %kn, %l_k1 : index
-    %n_w0 = func.call @ggml_hrx_mtf_fetch(%wtype, %weight_noalias, %w_span, %l_w_base, %kn0) : (index, buffer, index, index, index) -> (vector<4xf32>)
-    %n_w1 = func.call @ggml_hrx_mtf_fetch(%wtype, %weight_noalias, %w_span, %l_w_base, %kn1) : (index, buffer, index, index, index) -> (vector<4xf32>)
-    %knx = index.add %kn, %lx_k : index
-    %n_x0 = func.call @ggml_hrx_mtf_fetch(%f32_id, %input_noalias, %x_span, %lx_base0, %knx) : (index, buffer, index, index, index) -> (vector<4xf32>)
-    %n_x1 = func.call @ggml_hrx_mtf_fetch(%f32_id, %input_noalias, %x_span, %lx_base1, %knx) : (index, buffer, index, index, index) -> (vector<4xf32>)
-    %r0, %r1, %r2v, %r3v = scf.for %kk = [%c0 to %c32 step %c1](%b0v = %a0 : vector<4xf32>, %b1v = %a1 : vector<4xf32>, %b2v = %a2 : vector<4xf32>, %b3v = %a3 : vector<4xf32>) -> (vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>) unroll(%c4) {
-      %wv = vector.load %w_s[%kk, %o_r0] : view<32x64xf32> -> vector<4xf32>
-      %x0 = view.load %x_s[%o_c0, %kk] : view<64x36xf32> -> f32
-      %x1 = view.load %x_s[%o_c1, %kk] : view<64x36xf32> -> f32
-      %x2 = view.load %x_s[%o_c2, %kk] : view<64x36xf32> -> f32
-      %x3 = view.load %x_s[%o_c3, %kk] : view<64x36xf32> -> f32
-      %x0v = vector.splat %x0 : vector<4xf32>
-      %x1v = vector.splat %x1 : vector<4xf32>
-      %x2v = vector.splat %x2 : vector<4xf32>
-      %x3v = vector.splat %x3 : vector<4xf32>
-      %n0 = vector.fmaf %wv, %x0v, %b0v : vector<4xf32>
-      %n1 = vector.fmaf %wv, %x1v, %b1v : vector<4xf32>
-      %n2 = vector.fmaf %wv, %x2v, %b2v : vector<4xf32>
-      %n3 = vector.fmaf %wv, %x3v, %b3v : vector<4xf32>
-      scf.yield %n0, %n1, %n2, %n3 : vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>
+  %clip_mode = config.get @ggml.mul_mat.index_score : index
+  %clip = index.cmp eq, %clip_mode, %c2 : index
+  %keep = scf.if %clip -> (i1) {
+    %c65536 = index.constant 65536 : index
+    %start1 = index.rem %split_stride, %c65536 : index
+    %spare = index.div %split_stride, %c65536 : index
+    %next_col = index.add %tile_col0, %c64 : index
+    %end_col = index.min %n_cols, %next_col : index
+    %end_query = index.div %end_col, %c4 : index
+    %end1 = index.add %start1, %end_query : index
+    %first_pos = index.mul %tile_row0, %c4 : index
+    %first_pos1 = index.add %first_pos, %c1 : index
+    %past = index.cmp uge, %first_pos1, %end1 : index
+    %unused = index.cmp ugt, %tile_row0, %spare : index
+    %next_row = index.add %tile_row0, %c64 : index
+    %before_spare = index.cmp ule, %next_row, %spare : index
+    %future = scalar.andi %past, %before_spare : i1
+    %run = scf.if %unused -> (i1) {
+      %no = scalar.constant false : i1
+      scf.yield %no : i1
+    } else {
+      %maybe = scf.if %future -> (i1) {
+        %yes = scalar.constant true : i1
+        %finite = scf.for %ks = [%c0 to %k_len step %c32](%ok = %yes : i1) -> (i1) {
+          %kw0 = index.add %ks, %l_k0 : index
+          %kw1 = index.add %ks, %l_k1 : index
+          %kx = index.add %ks, %lx_k : index
+          %w0 = func.call @ggml_hrx_mtf_fetch(%wtype, %weight_noalias, %w_span, %l_w_base, %kw0) : (index, buffer, index, index, index) -> (vector<4xf32>)
+          %w1 = func.call @ggml_hrx_mtf_fetch(%wtype, %weight_noalias, %w_span, %l_w_base, %kw1) : (index, buffer, index, index, index) -> (vector<4xf32>)
+          %x0 = func.call @ggml_hrx_mtf_fetch(%f32_id, %input_noalias, %x_span, %lx_base0, %kx) : (index, buffer, index, index, index) -> (vector<4xf32>)
+          %x1 = func.call @ggml_hrx_mtf_fetch(%f32_id, %input_noalias, %x_span, %lx_base1, %kx) : (index, buffer, index, index, index) -> (vector<4xf32>)
+          %a = func.call @ggml_qsa_f32_tile_finite(%w0) : (vector<4xf32>) -> (i1)
+          %b = func.call @ggml_qsa_f32_tile_finite(%w1) : (vector<4xf32>) -> (i1)
+          %c = func.call @ggml_qsa_f32_tile_finite(%x0) : (vector<4xf32>) -> (i1)
+          %d = func.call @ggml_qsa_f32_tile_finite(%x1) : (vector<4xf32>) -> (i1)
+          %wa = scalar.andi %a, %b : i1
+          %xa = scalar.andi %c, %d : i1
+          %both = scalar.andi %wa, %xa : i1
+          %all = scalar.andi %ok, %both : i1
+          scf.yield %all : i1
+        }
+        %zi = scalar.constant 0 : i32
+        %oi = scalar.constant 1 : i32
+        %bad = scf.select %finite, %zi, %oi : i32
+        %sum = kernel.workgroup.reduce<addi> %bad : i32
+        %uncertain = scalar.cmpi ne, %sum, %zi : i32
+        scf.yield %uncertain : i1
+      } else {
+        %yes1 = scalar.constant true : i1
+        scf.yield %yes1 : i1
+      }
+      scf.yield %maybe : i1
     }
-    // The next K step overwrites the stages.
-    kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
-    scf.yield %r0, %r1, %r2v, %r3v, %n_w0, %n_w1, %n_x0, %n_x1 : vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>
+    scf.yield %run : i1
+  } else {
+    %yes2 = scalar.constant true : i1
+    scf.yield %yes2 : i1
+  }
+  %tile0, %tile1, %tile2, %tile3 = scf.if %keep -> (vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>) {
+    %p_w0 = func.call @ggml_hrx_mtf_fetch(%wtype, %weight_noalias, %w_span, %l_w_base, %l_k0) : (index, buffer, index, index, index) -> (vector<4xf32>)
+    %p_w1 = func.call @ggml_hrx_mtf_fetch(%wtype, %weight_noalias, %w_span, %l_w_base, %l_k1) : (index, buffer, index, index, index) -> (vector<4xf32>)
+    %p_x0 = func.call @ggml_hrx_mtf_fetch(%f32_id, %input_noalias, %x_span, %lx_base0, %lx_k) : (index, buffer, index, index, index) -> (vector<4xf32>)
+    %p_x1 = func.call @ggml_hrx_mtf_fetch(%f32_id, %input_noalias, %x_span, %lx_base1, %lx_k) : (index, buffer, index, index, index) -> (vector<4xf32>)
+    %acc0, %acc1, %acc2, %acc3, %e_w0, %e_w1, %e_x0, %e_x1 = scf.for %ks = [%c0 to %k_len step %c32](%a0 = %zero4 : vector<4xf32>, %a1 = %zero4 : vector<4xf32>, %a2 = %zero4 : vector<4xf32>, %a3 = %zero4 : vector<4xf32>, %cw0 = %p_w0 : vector<4xf32>, %cw1 = %p_w1 : vector<4xf32>, %cx0 = %p_x0 : vector<4xf32>, %cx1 = %p_x1 : vector<4xf32>) -> (vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>) {
+      %kc0 = index.add %ks, %l_k0 : index
+      %kc1 = index.add %ks, %l_k1 : index
+      func.call @ggml_hrx_mtf_stage(%w_s, %l_k0, %l_pos, %l_row_in, %kc0, %k_len, %cw0) : (view<32x64xf32>, index, index, i1, index, index, vector<4xf32>)
+      func.call @ggml_hrx_mtf_stage(%w_s, %l_k1, %l_pos, %l_row_in, %kc1, %k_len, %cw1) : (view<32x64xf32>, index, index, i1, index, index, vector<4xf32>)
+      %kcx = index.add %ks, %lx_k : index
+      func.call @ggml_hrx_mtf_stage_x(%x_s, %lx_c0, %lx_k, %lx_in0, %kcx, %k_len, %cx0) : (view<64x36xf32>, index, index, i1, index, index, vector<4xf32>)
+      func.call @ggml_hrx_mtf_stage_x(%x_s, %lx_c1, %lx_k, %lx_in1, %kcx, %k_len, %cx1) : (view<64x36xf32>, index, index, i1, index, index, vector<4xf32>)
+      kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+      %kn = index.add %ks, %c32 : index
+      %kn0 = index.add %kn, %l_k0 : index
+      %kn1 = index.add %kn, %l_k1 : index
+      %n_w0 = func.call @ggml_hrx_mtf_fetch(%wtype, %weight_noalias, %w_span, %l_w_base, %kn0) : (index, buffer, index, index, index) -> (vector<4xf32>)
+      %n_w1 = func.call @ggml_hrx_mtf_fetch(%wtype, %weight_noalias, %w_span, %l_w_base, %kn1) : (index, buffer, index, index, index) -> (vector<4xf32>)
+      %knx = index.add %kn, %lx_k : index
+      %n_x0 = func.call @ggml_hrx_mtf_fetch(%f32_id, %input_noalias, %x_span, %lx_base0, %knx) : (index, buffer, index, index, index) -> (vector<4xf32>)
+      %n_x1 = func.call @ggml_hrx_mtf_fetch(%f32_id, %input_noalias, %x_span, %lx_base1, %knx) : (index, buffer, index, index, index) -> (vector<4xf32>)
+      %r0, %r1, %r2v, %r3v = scf.for %kk = [%c0 to %c32 step %c1](%b0v = %a0 : vector<4xf32>, %b1v = %a1 : vector<4xf32>, %b2v = %a2 : vector<4xf32>, %b3v = %a3 : vector<4xf32>) -> (vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>) unroll(%c4) {
+        %wv = vector.load %w_s[%kk, %o_r0] : view<32x64xf32> -> vector<4xf32>
+        %x0 = view.load %x_s[%o_c0, %kk] : view<64x36xf32> -> f32
+        %x1 = view.load %x_s[%o_c1, %kk] : view<64x36xf32> -> f32
+        %x2 = view.load %x_s[%o_c2, %kk] : view<64x36xf32> -> f32
+        %x3 = view.load %x_s[%o_c3, %kk] : view<64x36xf32> -> f32
+        %x0v = vector.splat %x0 : vector<4xf32>
+        %x1v = vector.splat %x1 : vector<4xf32>
+        %x2v = vector.splat %x2 : vector<4xf32>
+        %x3v = vector.splat %x3 : vector<4xf32>
+        %n0 = vector.fmaf %wv, %x0v, %b0v : vector<4xf32>
+        %n1 = vector.fmaf %wv, %x1v, %b1v : vector<4xf32>
+        %n2 = vector.fmaf %wv, %x2v, %b2v : vector<4xf32>
+        %n3 = vector.fmaf %wv, %x3v, %b3v : vector<4xf32>
+        scf.yield %n0, %n1, %n2, %n3 : vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>
+      }
+      // The next K step overwrites the stages.
+      kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+      scf.yield %r0, %r1, %r2v, %r3v, %n_w0, %n_w1, %n_x0, %n_x1 : vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>
+    }
+    scf.yield %acc0, %acc1, %acc2, %acc3 : vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>
+  } else {
+    scf.yield %zero4, %zero4, %zero4, %zero4 : vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>
   }
 
   %score_mode = config.get @ggml.mul_mat.index_score : index
-  %is_score = index.cmp eq, %score_mode, %c1 : index
+  %is_score = index.cmp ne, %score_mode, %c0 : index
   scf.if %is_score {
     %out_row = index.add %tile_row0, %o_r0 : index
     %out_col = index.add %tile_col0, %o_c0 : index
     %out_valid = index.cmp ult, %out_col, %n_cols : index
     %query = index.div %out_col, %c4 : index
     %base = index.madd %query, %d_s1, %d_batch : index
-    %positive0 = vector.cmpf ogt, %acc0, %zero4 : vector<4xf32> -> vector<4xi1>
-    %head0 = vector.select %positive0, %acc0, %zero4 : vector<4xf32>
-    %positive1 = vector.cmpf ogt, %acc1, %zero4 : vector<4xf32> -> vector<4xi1>
-    %head1 = vector.select %positive1, %acc1, %zero4 : vector<4xf32>
-    %positive2 = vector.cmpf ogt, %acc2, %zero4 : vector<4xf32> -> vector<4xi1>
-    %head2 = vector.select %positive2, %acc2, %zero4 : vector<4xf32>
-    %positive3 = vector.cmpf ogt, %acc3, %zero4 : vector<4xf32> -> vector<4xi1>
-    %head3 = vector.select %positive3, %acc3, %zero4 : vector<4xf32>
+    %positive0 = vector.cmpf ogt, %tile0, %zero4 : vector<4xf32> -> vector<4xi1>
+    %head0 = vector.select %positive0, %tile0, %zero4 : vector<4xf32>
+    %positive1 = vector.cmpf ogt, %tile1, %zero4 : vector<4xf32> -> vector<4xi1>
+    %head1 = vector.select %positive1, %tile1, %zero4 : vector<4xf32>
+    %positive2 = vector.cmpf ogt, %tile2, %zero4 : vector<4xf32> -> vector<4xi1>
+    %head2 = vector.select %positive2, %tile2, %zero4 : vector<4xf32>
+    %positive3 = vector.cmpf ogt, %tile3, %zero4 : vector<4xf32> -> vector<4xi1>
+    %head3 = vector.select %positive3, %tile3, %zero4 : vector<4xf32>
     %sum01 = vector.addf %head0, %head1 : vector<4xf32>
     %sum012 = vector.addf %sum01, %head2 : vector<4xf32>
     %sum = vector.addf %sum012, %head3 : vector<4xf32>
@@ -1278,10 +1350,10 @@ kernel.def target(@ggml_wave32) export("ggml_mul_mat_tiled_f") @ggml_mul_mat_til
     %d_base1 = index.add %d_batch, %d_offset1 : index
     %d_base2 = index.add %d_batch, %d_offset2 : index
     %d_base3 = index.add %d_batch, %d_offset3 : index
-    func.call @ggml_hrx_mm_store4(%dst_noalias, %d_span, %d_base0, %out_row, %n_rows, %out_valid0, %acc0) : (buffer, index, index, index, index, i1, vector<4xf32>)
-    func.call @ggml_hrx_mm_store4(%dst_noalias, %d_span, %d_base1, %out_row, %n_rows, %out_valid1, %acc1) : (buffer, index, index, index, index, i1, vector<4xf32>)
-    func.call @ggml_hrx_mm_store4(%dst_noalias, %d_span, %d_base2, %out_row, %n_rows, %out_valid2, %acc2) : (buffer, index, index, index, index, i1, vector<4xf32>)
-    func.call @ggml_hrx_mm_store4(%dst_noalias, %d_span, %d_base3, %out_row, %n_rows, %out_valid3, %acc3) : (buffer, index, index, index, index, i1, vector<4xf32>)
+    func.call @ggml_hrx_mm_store4(%dst_noalias, %d_span, %d_base0, %out_row, %n_rows, %out_valid0, %tile0) : (buffer, index, index, index, index, i1, vector<4xf32>)
+    func.call @ggml_hrx_mm_store4(%dst_noalias, %d_span, %d_base1, %out_row, %n_rows, %out_valid1, %tile1) : (buffer, index, index, index, index, i1, vector<4xf32>)
+    func.call @ggml_hrx_mm_store4(%dst_noalias, %d_span, %d_base2, %out_row, %n_rows, %out_valid2, %tile2) : (buffer, index, index, index, index, i1, vector<4xf32>)
+    func.call @ggml_hrx_mm_store4(%dst_noalias, %d_span, %d_base3, %out_row, %n_rows, %out_valid3, %tile3) : (buffer, index, index, index, index, i1, vector<4xf32>)
   }
   kernel.return
 }

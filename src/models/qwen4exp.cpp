@@ -1462,6 +1462,17 @@ static std::pair<uint32_t, uint32_t> qwen4exp_qsa_padding_split(const llama_memo
     return attn ? attn->get_query_padding_split(ubatch) : std::pair<uint32_t, uint32_t>{};
 }
 
+static int32_t qsa_score_clip_begin(const llama_memory_hybrid_idx_context * mctx,
+        const llama_ubatch & ubatch, bool masked_causal) {
+    static const char * mode = std::getenv("GGML_HRX_QSA_SCORE_CLIP");
+    if (!masked_causal || !mode || std::strcmp(mode, "1") != 0 ||
+            ubatch.n_tokens < 128 || ubatch.n_tokens > 32768 || mctx->get_n_stream() != 1) {
+        return -1;
+    }
+    const uint32_t n_kv = mctx->get_idx()->get_n_kv();
+    return n_kv >= 8192 && n_kv <= 49152 && mctx->qsa_score_clip_prefix(ubatch) ? ubatch.pos[0] : -1;
+}
+
 class llama_model_qwen4exp::llm_graph_input_qsa : public llm_graph_input_i {
 public:
     llm_graph_input_qsa(const llama_memory_hybrid_idx_context * mctx, uint32_t ratio, bool blk_bias, bool causal_attn) :
@@ -1519,6 +1530,7 @@ public:
                 params.hparams.indexer_top_k/ratio, compact && n_stream == 1);
         res &= score_strip == next_strip;
         res &= score_key_limits == next_limits;
+        res &= clip_begin == qsa_score_clip_begin(mctx, params.ubatch, blk_bias && causal_attn && ratio == 4);
         res &= padding_split == qwen4exp_qsa_padding_split(mctx, params.ubatch, params.cparams);
 
         return res;
@@ -1540,6 +1552,7 @@ public:
     bool maskless = false;               // attention drops the mask: the selected rows carry the visibility
     std::vector<ggml_tensor *> bias_strips;
     std::vector<ggml_tensor *> mask_strips;
+    int32_t clip_begin = -1;
     int64_t score_strip = 0;
     std::vector<int64_t> score_key_limits;   // per strip, empty = no bound
 
@@ -1697,6 +1710,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_top_k(
         qsa->maskless = scalar;
         qsa->padding_split = qwen4exp_qsa_padding_split(mctx_hyb, ubatch, cparams);
         qsa->score_strip = qwen4exp_score_strip(n_tps, n_stream, n_blocks, hparams.indexer_n_head);
+        qsa->clip_begin = qsa_score_clip_begin(mctx_hyb, ubatch, blk_bias && cparams.causal_attn && r == 4);
         qsa->score_key_limits = qwen4exp_score_key_limits(mctx_hyb, ubatch, n_blocks, qsa->score_strip, r,
                 hparams.indexer_top_k/r, qsa->compact && n_stream == 1);
         qsa->bias = !qsa->compact ? ggml_new_tensor_3d(ctx0, GGML_TYPE_F32, blk_bias ? n_blocks : n_kv, n_tps, n_stream) :
@@ -1918,6 +1932,12 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_top_k(
         ggml_tensor * score = ggml_mul_mat(ctx0, score_keys, batch_queries ? q :
                 whole ? ggml_reshape_3d(ctx0, q, idx_dim, n_idx_h*n_tps, n_stream) :
                 ggml_view_3d(ctx0, q, idx_dim, n_idx_h*n_query, n_stream, q->nb[1], q->nb[2]*(n_tps - q_first), (first - q_first)*q->nb[2]));
+        if (rank_bitmap && inp->clip_begin >= 0 && n_idx_h == 4 && idx_dim == 128 && hparams.n_swa == 0) {
+            const int32_t start = inp->clip_begin + first;
+            const int32_t spare = std::min<int64_t>((inp->clip_begin + n_tps)/4, n_blocks - 1);
+            score->op_params[GGML_MUL_MAT_HRX_QSA_CLIP_BEGIN] = start + 1;
+            score->op_params[GGML_MUL_MAT_HRX_QSA_CLIP_SPARE] = spare + 1;
+        }
         score = ggml_reshape_4d(ctx0, score, score_blocks, n_idx_h, n_query, n_stream);
         score = ggml_relu(ctx0, score);
 
