@@ -796,6 +796,7 @@ bool llama_model_qwen4exp::load_tensors(llama_model_loader & ml) {
     }
     if (!ml.no_alloc) {
         load_bf16_twins();
+        load_ple_conv_f32();
     }
     return true;
 }
@@ -866,6 +867,72 @@ void llama_model_qwen4exp::load_bf16_twins() {
 ggml_tensor * llama_model_qwen4exp::bf16_twin(const ggml_tensor * w) const {
     auto it = bf16_twins.find(w);
     return it == bf16_twins.end() ? nullptr : it->second;
+}
+
+// Decode reads conv taps one at a time. A transposed f32 twin makes each tap a contiguous row, so the
+// strided cont and the f16-to-f32 cast copies can be dropped from the graph.
+void llama_model_qwen4exp::load_ple_conv_f32() {
+    std::map<ggml_backend_buffer_type_t, std::vector<ggml_tensor *>> by_buft;
+    for (const auto & layer : layers) {
+        ggml_tensor * t = layer.ple_conv1d;
+        if (t == nullptr || t->buffer == nullptr || t->data == nullptr || t->ne[2] != 1 || t->ne[3] != 1 ||
+            t->ne[0] <= 0 || t->ne[1] <= 0 || !ggml_is_contiguous(t) ||
+            (t->type != GGML_TYPE_F16 && t->type != GGML_TYPE_F32)) {
+            continue;
+        }
+        by_buft[ggml_backend_buffer_get_type(t->buffer)].push_back(t);
+    }
+
+    size_t n_twins = 0, bytes = 0;
+    std::vector<ggml_fp16_t> src16;
+    std::vector<float> src32, dst;
+    for (auto & kv : by_buft) {
+        ggml_init_params ip = { ggml_tensor_overhead() * (kv.second.size() + 1), nullptr, true };
+        ggml_context_ptr ctx { ggml_init(ip) };
+        std::vector<std::pair<ggml_tensor *, ggml_tensor *>> pairs;
+        for (ggml_tensor * t : kv.second) {
+            ggml_tensor * tw = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F32, t->ne[1], t->ne[0]);
+            ggml_format_name(tw, "%s.f32", ggml_get_name(t));
+            pairs.emplace_back(t, tw);
+        }
+        ggml_backend_buffer_ptr buf { ggml_backend_alloc_ctx_tensors_from_buft(ctx.get(), kv.first) };
+        if (!buf) {
+            LLAMA_LOG_WARN("%s: ple conv f32 twins: allocation on %s failed, keeping original weights\n",
+                    __func__, ggml_backend_buft_name(kv.first));
+            continue;
+        }
+        for (auto & p : pairs) {
+            const int64_t kern = p.first->ne[0];
+            const int64_t hc_dim = p.first->ne[1];
+            const int64_t n = kern * hc_dim;
+            src32.resize(n);
+            dst.resize(n);
+            if (p.first->type == GGML_TYPE_F16) {
+                src16.resize(n);
+                ggml_backend_tensor_get(p.first, src16.data(), 0, n * sizeof(ggml_fp16_t));
+                ggml_fp16_to_fp32_row(src16.data(), src32.data(), n);
+            } else {
+                ggml_backend_tensor_get(p.first, src32.data(), 0, n * sizeof(float));
+            }
+            for (int64_t c = 0; c < hc_dim; ++c) {
+                for (int64_t k = 0; k < kern; ++k) {
+                    dst[k * hc_dim + c] = src32[c * kern + k];
+                }
+            }
+            ggml_backend_tensor_set(p.second, dst.data(), 0, n * sizeof(float));
+            ple_conv_f32_twins[p.first] = p.second;
+            n_twins++;
+            bytes += ggml_nbytes(p.second);
+        }
+        ple_conv_f32_bufs.emplace_back(std::move(ctx), std::move(buf));
+    }
+    LLAMA_LOG_INFO("%s: ple conv f32 twins: %zu weights copied (%.1f MiB)\n",
+            __func__, n_twins, bytes / (1024.0 * 1024.0));
+}
+
+ggml_tensor * llama_model_qwen4exp::ple_conv_f32(const ggml_tensor * w) const {
+    auto it = ple_conv_f32_twins.find(w);
+    return it == ple_conv_f32_twins.end() ? nullptr : it->second;
 }
 
 // decode-sized batches (<= 8 tokens take the mat-vec path): the bf16 twin of a weight where it exists, else the weight
@@ -3349,6 +3416,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_ple(
             hist, hc_dim, il);
 
     ggml_tensor * conv_out = nullptr;
+    ggml_tensor * conv_w32 = static_cast<const llama_model_qwen4exp &>(model).ple_conv_f32(model.layers[il].ple_conv1d);
     for (int64_t k = 0; k < kern; ++k) {
         // tap k reads (kern-1-k)*dilation positions back
         const int64_t start = hist - (kern - 1 - k) * dil;
@@ -3359,15 +3427,20 @@ ggml_tensor * llama_model_qwen4exp::graph::build_ple(
                                 padded->nb[1], padded->nb[2],
                                 ggml_row_size(padded->type, start))));
 
-        // column k of the [kern, hc_dim] kernel is one weight per channel
-        ggml_tensor * wk = ggml_cont(ctx0,
-                ggml_view_2d(ctx0, model.layers[il].ple_conv1d, 1, hc_dim,
-                        model.layers[il].ple_conv1d->nb[1],
-                        k * model.layers[il].ple_conv1d->nb[0]));
-        // this kernel keeps the file type, so cast it before it multiplies an f32 activation
-        wk = ggml_reshape_1d(ctx0, wk, hc_dim);
-        if (wk->type != GGML_TYPE_F32) {
-            wk = ggml_cast(ctx0, wk, GGML_TYPE_F32);
+        ggml_tensor * wk;
+        if (conv_w32 != nullptr) {
+            // row k of the [hc_dim, kern] twin is column k of the [kern, hc_dim] weight
+            wk = ggml_view_2d(ctx0, conv_w32, hc_dim, 1, hc_dim * sizeof(float), k * hc_dim * sizeof(float));
+            wk = ggml_reshape_1d(ctx0, wk, hc_dim);
+        } else {
+            wk = ggml_cont(ctx0,
+                    ggml_view_2d(ctx0, model.layers[il].ple_conv1d, 1, hc_dim,
+                            model.layers[il].ple_conv1d->nb[1],
+                            k * model.layers[il].ple_conv1d->nb[0]));
+            wk = ggml_reshape_1d(ctx0, wk, hc_dim);
+            if (wk->type != GGML_TYPE_F32) {
+                wk = ggml_cast(ctx0, wk, GGML_TYPE_F32);
+            }
         }
 
         ggml_tensor * term = ggml_mul(ctx0, shifted, wk);

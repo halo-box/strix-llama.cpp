@@ -2918,6 +2918,12 @@ struct llama_model_qwen4exp : public llama_model_base {
     std::map<const ggml_tensor *, ggml_tensor *> bf16_twins;
     std::vector<std::pair<ggml_context_ptr, ggml_backend_buffer_ptr>> bf16_twin_bufs;
 
+    // f32 twins of the f16 PLE conv weights, laid out [hc_dim, kern] so each tap is one contiguous row
+    void load_ple_conv_f32();
+    ggml_tensor * ple_conv_f32(const ggml_tensor * w) const;
+    std::map<const ggml_tensor *, ggml_tensor *> ple_conv_f32_twins;
+    std::vector<std::pair<ggml_context_ptr, ggml_backend_buffer_ptr>> ple_conv_f32_bufs;
+
     // the PLE rows of the batch gathered one ubatch ahead on a worker thread (LLAMA_PLE_ASYNC=0: page-cache advice only)
     void prefetch_begin(std::unique_ptr<llama_model_prefetch> & state, const llama_batch & batch, uint32_t n_ubatch) const override;
     void prefetch_end(llama_model_prefetch * state) const override;
