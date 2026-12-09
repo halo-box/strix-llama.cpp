@@ -1,7 +1,7 @@
 target.decl @ggml_wave64
 
 config.decl @ggml.rope.mrope : %value: index where [range(%value, 2, 2)]
-config.decl @ggml.qsa.norm_rope.cache : %value: index where [range(%value, 0, 1)]
+config.decl @ggml.qsa.norm_rope.cache : %value: index where [range(%value, 0, 2)]
 template.decl @ggml.reduce.sum_f32(%value: f32, %lanes: index) -> (f32)
 func.def inline @ggml_hrx_rms_norm_sq(%acc: f32, %v: vector<4xf32>) -> (f32) {
   %sq = vector.mulf %v, %v : vector<4xf32>
@@ -177,7 +177,7 @@ kernel.def target(@ggml_wave64) export("ggml_qsa_norm_rotate") @ggml_qsa_norm_ro
   %one = index.constant 1 : index
   %wg = index.constant 256 : index
   kernel.launch.config workgroups(%groups, %one, %one) workgroup_size(%wg, %one, %one) : index
-} launch(%rows_in: index, %heads_in: index, %tokens_in: index, %head_stride_in: index, %token_stride_in: index, %span_in: index, %dst_span_in: index, %dst_rows_in: index, %pos_span_in: index, %eps_bits: index, %log2_theta_scale_bits: index, %freq_scale_bits: index, %ext_factor_bits: index, %corr0_bits: index, %corr1_bits: index, %mscale_bits: index, %sec0: index, %sec1: index, %sec2: index, %sec3: index, %src: buffer, %weight: buffer, %pos: buffer, %slots: buffer, %dst: buffer) {
+} launch(%rows_in: index, %heads_in: index, %tokens_in: index, %head_stride_in: index, %token_stride_in: index, %span_in: index, %dst_span_in: index, %dst_rows_in: index, %rope_span_in: index, %pos_span_in: index, %eps_bits: index, %log2_theta_scale_bits: index, %freq_scale_bits: index, %ext_factor_bits: index, %corr0_bits: index, %corr1_bits: index, %mscale_bits: index, %sec0: index, %sec1: index, %sec2: index, %sec3: index, %src: buffer, %weight: buffer, %pos: buffer, %slots: buffer, %dst: buffer, %rope: buffer) {
   %rows = index.assume %rows_in [range(%rows_in, 2, 524288)] : index
   %heads = index.assume %heads_in [range(%heads_in, 2, 16)] : index
   %tokens = index.assume %tokens_in [range(%tokens_in, 1, 32768)] : index
@@ -186,9 +186,11 @@ kernel.def target(@ggml_wave64) export("ggml_qsa_norm_rotate") @ggml_qsa_norm_ro
   %span = index.assume %span_in [range(%span_in, 512, 268435456)] : index
   %dst_span = index.assume %dst_span_in [range(%dst_span_in, 512, 2147483640)] : index
   %dst_rows = index.assume %dst_rows_in [range(%dst_rows_in, 1, 4194303)] : index
+  %rope_span = index.assume %rope_span_in [range(%rope_span_in, 512, 2147483640)] : index
   %pos_span = index.assume %pos_span_in [range(%pos_span_in, 4, 131072)] : index
   %zero = index.constant 0 : offset
   %c0 = index.constant 0 : index
+  %c2 = index.constant 2 : index
   %c4 = index.constant 4 : index
   %c32 = index.constant 32 : index
   %c64 = index.constant 64 : index
@@ -300,6 +302,14 @@ kernel.def target(@ggml_wave64) export("ggml_qsa_norm_rotate") @ggml_qsa_norm_ro
         %dv = buffer.view %dst[%zero] : buffer -> view<[%dst_span]xf16>
         %v = vector.fptrunc %out : vector<4xf32> to vector<4xf16>
         vector.store %v, %dv[%d] : vector<4xf16>, view<[%dst_span]xf16>
+      }
+      %dual = index.cmp eq, %cache, %c2 : index
+      scf.if %dual {
+        %r0 = index.madd %row, %c256, %feature : index
+        %rope_last = index.sub %rope_span, %c4 : index
+        %r = index.assume %r0 [range(%r0, 0, 2147483636), multiple_of(%r0, 4), le(%r0, %rope_last)] : index
+        %rv = buffer.view %rope[%zero] : buffer -> view<[%rope_span]xf32>
+        vector.store %out, %rv[%r] : vector<4xf32>, view<[%rope_span]xf32>
       }
     } else {
       %d0 = index.madd %row, %c256, %feature : index

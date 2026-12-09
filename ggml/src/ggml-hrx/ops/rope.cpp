@@ -177,18 +177,21 @@ int ggml_hrx_fuse_qsa_norm_rotate(ggml_backend_hrx_context * ctx, const ggml_cgr
     const ggml_tensor * dst = rope;
     const ggml_tensor * ids = pos;
     int last = k;
-    const bool cache = heads == 2;
-    if (cache) {
+    int cache = 0;
+    if (heads == 2) {
         const int n = ggml_hrx_next_node(g, k);
         if (n < 0 || n-k > 3 || !ggml_hrx_only_used_by(g, rope, 1)) {
             return -1;
         }
         dst = g->nodes[n];
-        if (dst->op != GGML_OP_SET_ROWS || ggml_get_op_params_i32(dst, GGML_SET_ROWS_HRX_Q8_CACHE_PARAM) != 2 ||
+        const int marker = ggml_get_op_params_i32(dst, GGML_SET_ROWS_HRX_Q8_CACHE_PARAM);
+        // QSA marks its K store 2; the dense full-attention K store is unmarked.
+        if (dst->op != GGML_OP_SET_ROWS || (marker != 2 && marker != 0) ||
             dst->type != GGML_TYPE_F16 || dst->ne[0] != 512 || dst->ne[2] != 1 || dst->ne[3] != 1 ||
             !ggml_is_contiguous(dst) || ggml_nbytes(dst) / 2 >= INT_MAX) {
             return -1;
         }
+        cache = marker == 2 ? 1 : 2;
         const ggml_tensor * flat = dst->src[0];
         ids = dst->src[1];
         if (flat->view_src != rope || flat->view_offs != 0 || flat->ne[0] != 512 || flat->ne[1] != tokens ||
@@ -227,23 +230,26 @@ int ggml_hrx_fuse_qsa_norm_rotate(ggml_backend_hrx_context * ctx, const ggml_cgr
     desc.file   = "rope/qsa_norm_rotate.loom";
     desc.symbol = "ggml_qsa_norm_rotate";
     desc.libs   = { "motifs/reduce.loom" };
-    desc.config = { { "ggml.rope.mrope", "2" }, { "ggml.qsa.norm_rope.cache", cache ? "1" : "0" } };
+    desc.config = { { "ggml.rope.mrope", "2" }, { "ggml.qsa.norm_rope.cache", std::to_string(cache) } };
     ggml_hrx_kernel * kernel = ggml_hrx_get_kernel(ctx->device, desc);
     if (!kernel) {
         return -1;
     }
-    const std::vector<const ggml_tensor *> writes = { dst };
+    std::vector<const ggml_tensor *> writes = { dst };
+    if (cache == 2) {
+        writes.insert(writes.begin(), rope);
+    }
     const auto * old_writes = ctx->dispatch_writes;
     ctx->dispatch_writes = &writes;
     const int64_t rows = heads * tokens;
     const bool ok = ggml_hrx_dispatch(ctx, kernel, { (rows+3)/4 },
         { rows, heads, tokens, xs[1], xs[2], (int64_t) (ggml_nbytes(src) / sizeof(float)),
           (int64_t) (ggml_nbytes(dst) / (cache ? sizeof(ggml_fp16_t) : sizeof(float))), cache ? dst->ne[1] : 1,
-          ggml_nelements(pos), ggml_hrx_rope_float_bits(eps),
+          (int64_t) (ggml_nbytes(rope) / sizeof(float)), ggml_nelements(pos), ggml_hrx_rope_float_bits(eps),
           ggml_hrx_rope_float_bits(log2_theta_scale), ggml_hrx_rope_float_bits(freq_scale),
           ggml_hrx_rope_float_bits(ext_factor), ggml_hrx_rope_float_bits(corr_dims[0]),
           ggml_hrx_rope_float_bits(corr_dims[1]), ggml_hrx_rope_float_bits(mscale), p[11], p[12], p[13], p[14] },
-        { src, weight, pos, ids, dst });
+        { src, weight, pos, ids, dst, rope });
     ctx->dispatch_writes = old_writes;
     return ok ? last : -1;
 }
