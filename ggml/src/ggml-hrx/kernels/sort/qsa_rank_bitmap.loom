@@ -38,16 +38,15 @@ func.def inline @ggml_top_k_weight_digit(%key: i32, %weight: i32, %mask: i32, %p
 
 func.def inline @ggml_qsa_read_score(%scores: view<[%span]xf32>, %span: index, %base: index, %blocks: index, %bid: i32) -> (f32) {
   %zero = scalar.constant 0.0 : f32
+  %c1 = index.constant 1 : index
   %b = index.cast %bid : i32 to index
   %valid = index.cmp ult, %b, %blocks : index
-  %value = scf.if %valid -> (f32) {
-    %i0 = index.add %base, %b : index
-    %i = index.assume %i0 [range(%i0, 0, 8388607), lt(%i0, %span)] : index
-    %x = view.load %scores[%i] : view<[%span]xf32> -> f32
-    scf.yield %x : f32
-  } else {
-    scf.yield %zero : f32
-  }
+  %top = index.sub %span, %c1 : index
+  %i0 = index.add %base, %b : index
+  %ic = index.min %i0, %top : index
+  %i = index.assume %ic [range(%ic, 0, 8388607), lt(%ic, %span)] : index
+  %x = view.load %scores[%i] : view<[%span]xf32> -> f32
+  %value = scf.select %valid, %x, %zero : f32
   func.return %value : f32
 }
 
