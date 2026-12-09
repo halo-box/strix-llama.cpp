@@ -337,10 +337,42 @@ static int64_t ggml_hrx_flash_attn_ext_waves(const ggml_hrx_tune * tune, int64_t
     return n_sub >= tune->fa_mid_kv_subblocks ? 8 : 4;
 }
 
+// Recompute the split decision of the WMMA path so a fusion cannot plan a gated reduce that the run path declines.
+bool ggml_hrx_flash_attn_ext_gate_ok(const ggml_hrx_device_context * dev, const ggml_tensor * node) {
+    if (node == nullptr || node->op != GGML_OP_FLASH_ATTN_EXT) {
+        return false;
+    }
+    const ggml_tensor * q = node->src[0];
+    const ggml_tensor * k = node->src[1];
+    const ggml_tensor * v = node->src[2];
+    if (q == nullptr || k == nullptr || v == nullptr || k->ne[2] < 1 || !ggml_hrx_flash_attn_ext_use_wmma(dev, k, v) ||
+        ggml_hrx_flash_attn_ext_tile_ok(dev, node)) {
+        return false;
+    }
+    const ggml_hrx_tune * tune = dev->tune;
+    const int64_t n_q    = q->ne[1];
+    const int64_t n_head = q->ne[2];
+    const int64_t n_seq  = q->ne[3];
+    const int64_t n_kv   = k->ne[1];
+    const int64_t ratio  = n_head / k->ne[2];
+    const int64_t n_sub  = (n_kv + 15) / 16;
+    int64_t       hg;
+    int64_t       chunk;
+    if (n_q <= tune->fa_small_batch) {
+        hg    = ggml_hrx_flash_attn_ext_largest_divisor(ratio, 16);
+        chunk = std::max(tune->fa_min_split_subblocks, (n_sub + tune->fa_max_splits - 1) / tune->fa_max_splits);
+    } else {
+        hg    = ggml_hrx_flash_attn_ext_heads_per_tile(tune, n_q, n_head, ratio, n_seq);
+        chunk = n_sub;
+    }
+    return (n_sub + chunk - 1) / chunk > 1;
+}
+
 // sub: see ggml_hrx_fa_bias_args. Only the WMMA kernel takes it. s_copy: the FA output shares memory with the SUB value s,
 // so some workgroups would write it while others still read s. The kernel then reads a copy of s in the scratch.
 static bool ggml_hrx_flash_attn_ext_run(ggml_backend_hrx_context * ctx, const ggml_tensor * node, const ggml_tensor * sub, bool s_copy,
-                                        const ggml_tensor * mm = nullptr, const ggml_tensor * base_mask = nullptr) {
+                                        const ggml_tensor * mm = nullptr, const ggml_tensor * base_mask = nullptr,
+                                        const ggml_tensor * gate = nullptr, const ggml_tensor * gate_out = nullptr) {
     const ggml_tensor * q    = node->src[0];
     const ggml_tensor * k    = node->src[1];
     const ggml_tensor * v    = node->src[2];
@@ -814,11 +846,21 @@ static bool ggml_hrx_flash_attn_ext_run(ggml_backend_hrx_context * ctx, const gg
             return true;
         }
 
+        const int64_t n_rows = ggml_nelements(node) / v->ne[0];
+        if (gate != nullptr && gate_out != nullptr) {
+            ggml_hrx_kernel_desc gdesc;
+            gdesc.file   = "flash_attn/flash_attn_ext_reduce_f32.loom";
+            gdesc.symbol = "ggml_flash_attn_ext_reduce_gate_f32";
+            ggml_hrx_kernel * gated = ggml_hrx_get_kernel(ctx->device, gdesc);
+            const int64_t gate_s1 = (int64_t) (gate->nb[1] / sizeof(float));
+            return ggml_hrx_dispatch(ctx, gated, { n_rows },
+                { n_split, v->ne[0], ggml_nelements(node), part_span, gate_s1 }, { part, gate_out, gate });
+        }
         ggml_hrx_kernel_desc rdesc;
         rdesc.file   = "flash_attn/flash_attn_ext_reduce_f32.loom";
         rdesc.symbol = "ggml_flash_attn_ext_reduce_f32";
         ggml_hrx_kernel * reduce = ggml_hrx_get_kernel(ctx->device, rdesc);
-        return ggml_hrx_dispatch(ctx, reduce, { ggml_nelements(node) / v->ne[0] },
+        return ggml_hrx_dispatch(ctx, reduce, { n_rows },
             { n_split, v->ne[0], ggml_nelements(node), part_span }, { part, node });
     }
 
@@ -848,6 +890,19 @@ static bool ggml_hrx_flash_attn_ext_run(ggml_backend_hrx_context * ctx, const gg
             bias.n_bins, bias.i_s1, bias.t_span, bias.i_span,
         },
         { q, k, v, mask != nullptr ? mask : q, sinks != nullptr ? sinks : q, node, bias.table, bias.indices });
+}
+
+bool ggml_hrx_flash_attn_ext_run_gated(ggml_backend_hrx_context * ctx, const ggml_tensor * node,
+                                       const ggml_tensor * gate, const ggml_tensor * out) {
+    const ggml_tensor * old_node = ctx->cur_node;
+    const std::vector<const ggml_tensor *> * old_writes = ctx->dispatch_writes;
+    const std::vector<const ggml_tensor *> writes = { out };
+    ctx->cur_node = node;
+    ctx->dispatch_writes = &writes;
+    const bool ok = ggml_hrx_flash_attn_ext_run(ctx, node, nullptr, false, nullptr, nullptr, gate, out);
+    ctx->cur_node = old_node;
+    ctx->dispatch_writes = old_writes;
+    return ok;
 }
 
 bool ggml_hrx_op_flash_attn_ext(ggml_backend_hrx_context * ctx, const ggml_tensor * node) {

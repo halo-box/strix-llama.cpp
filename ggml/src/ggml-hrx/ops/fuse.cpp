@@ -28,6 +28,7 @@ static const ggml_hrx_fusion ggml_hrx_fusions[] = {
     { "fa_bias_mm",        ggml_hrx_fuse_flash_attn_bias_mm },
     { "fa_bias_sub",       ggml_hrx_fuse_flash_attn_bias_sub },
     { "gated_update",      ggml_hrx_fuse_gated_update },
+    { "attn_gate_fa_reduce", ggml_hrx_fuse_attn_gate_fa_reduce },
     { "attn_gate_sigmoid_mul", ggml_hrx_fuse_attn_gate_sigmoid_mul },
     { "mul_mat_hc_q8_pair", ggml_hrx_fuse_mul_mat_hc_q8_pair },
     { "qsa_norm_rotate",   ggml_hrx_fuse_qsa_norm_rotate },
@@ -99,6 +100,10 @@ void ggml_hrx_fuse_plan(ggml_backend_hrx_context * ctx, const ggml_cgraph * cgra
 
 bool ggml_hrx_fuse_absorbed(const ggml_backend_hrx_context * ctx, int i) {
     return ctx->fuse != nullptr && i < (int) ctx->fuse->state.size() && ctx->fuse->state[i] == GGML_HRX_FUSE_ABSORBED;
+}
+
+bool ggml_hrx_fuse_node_free(const ggml_backend_hrx_context * ctx, int i) {
+    return ctx->fuse == nullptr || (i >= 0 && i < (int) ctx->fuse->state.size() && ctx->fuse->state[i] == 0);
 }
 
 int ggml_hrx_fuse_next(const ggml_backend_hrx_context * ctx, int i) {

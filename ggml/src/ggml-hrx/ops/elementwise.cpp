@@ -242,6 +242,67 @@ static bool ggml_hrx_attn_gate_run(ggml_backend_hrx_context * ctx, const ggml_hr
     return ok;
 }
 
+// The FA split reduce can apply the gate in its epilogue. This needs the FA output to be a plain F32 row tensor that only the
+// MUL reads, and the same gate view as the standalone fusion. The FA node is absorbed, so the SIGMOID starts the fusion.
+int ggml_hrx_fuse_attn_gate_fa_reduce(ggml_backend_hrx_context * ctx, const ggml_cgraph * cgraph, int i,
+                                      std::vector<int> * absorbed) {
+    std::vector<int>     own;
+    ggml_hrx_attn_gate_match mt;
+    if (!ggml_hrx_attn_gate_match_at(cgraph, i, own, mt)) {
+        return -1;
+    }
+    const ggml_tensor * fa = mt.x;
+    while (fa->view_src != nullptr) {
+        fa = fa->view_src;
+    }
+    const int fi = ggml_hrx_node_index(cgraph, fa, own[0] - 1, GGML_HRX_ATTN_GATE_MAX_DIST);
+    if (fi < 0) {
+        return -1;
+    }
+    const ggml_tensor * fa_node = cgraph->nodes[fi];
+    if (fa_node->op != GGML_OP_FLASH_ATTN_EXT || fa_node != fa || fa_node->src[2] == nullptr) {
+        return -1;
+    }
+    const int64_t d_v = fa_node->ne[0];
+    if (d_v != 256 || mt.gate_s1 != 2 * d_v || mt.gate->ne[0] != d_v || mt.e != 16 * d_v ||
+        fa_node->src[2]->ne[0] != d_v || mt.x_s1 != mt.e || mt.y_s1 != mt.e ||
+        !ggml_is_contiguous(mt.x) || !ggml_is_contiguous(mt.y) || ggml_hrx_overlap(fa, mt.gate)) {
+        return -1;
+    }
+    int reads = 0;
+    for (int k = fi + 1; k < cgraph->n_nodes; ++k) {
+        const ggml_tensor * n = cgraph->nodes[k];
+        if (ggml_is_empty(n) || ggml_op_is_empty(n->op) || (n->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) {
+            continue;
+        }
+        for (int s = 0; s < GGML_MAX_SRC; ++s) {
+            const ggml_tensor * src = n->src[s];
+            reads += src != nullptr && (src == fa || src->view_src == fa);
+        }
+    }
+    if (reads != 1) {
+        return -1;
+    }
+    std::vector<int> own_all = own;
+    own_all.push_back(fi);
+    if (ggml_hrx_attn_gate_clobbered(cgraph, fi, i, fa, own_all) ||
+        !ggml_hrx_flash_attn_ext_gate_ok(ctx->device, fa_node)) {
+        return -1;
+    }
+    if (absorbed != nullptr) {
+        if (!ggml_hrx_fuse_node_free(ctx, fi)) {
+            return -1;
+        }
+        absorbed->push_back(fi);
+        absorbed->insert(absorbed->end(), own.begin(), own.end());
+        return mt.last;
+    }
+    if (!ggml_hrx_flash_attn_ext_run_gated(ctx, fa_node, mt.gate, mt.y)) {
+        GGML_ABORT("%s: failed to run node %d (%s)", __func__, i, cgraph->nodes[i]->name);
+    }
+    return mt.last;
+}
+
 int ggml_hrx_fuse_attn_gate_sigmoid_mul(ggml_backend_hrx_context * ctx, const ggml_cgraph * cgraph, int i,
                                         std::vector<int> * absorbed) {
     std::vector<int>     own;

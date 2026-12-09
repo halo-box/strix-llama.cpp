@@ -24,6 +24,8 @@ bool ggml_hrx_supports_glu(const ggml_hrx_device_context * dev, const ggml_tenso
 bool ggml_hrx_op_glu(ggml_backend_hrx_context * ctx, const ggml_tensor * node);
 // SIGMOID of the strided QKV gate view and the following MUL with the attention output, as one dispatch.
 int  ggml_hrx_fuse_attn_gate_sigmoid_mul(ggml_backend_hrx_context * ctx, const ggml_cgraph * cgraph, int i, std::vector<int> * absorbed);
+// The same gate with the preceding FLASH_ATTN_EXT split reduce: the reduce epilogue writes the MUL output.
+int  ggml_hrx_fuse_attn_gate_fa_reduce(ggml_backend_hrx_context * ctx, const ggml_cgraph * cgraph, int i, std::vector<int> * absorbed);
 
 bool ggml_hrx_supports_cpy(const ggml_hrx_device_context * dev, const ggml_tensor * op); // CPY DUP CONT
 bool ggml_hrx_op_cpy(ggml_backend_hrx_context * ctx, const ggml_tensor * node);
@@ -162,6 +164,11 @@ void                         ggml_hrx_npu_replay_free(struct ggml_hrx_npu_replay
 
 bool ggml_hrx_supports_flash_attn_ext(const ggml_hrx_device_context * dev, const ggml_tensor * op);
 bool ggml_hrx_op_flash_attn_ext(ggml_backend_hrx_context * ctx, const ggml_tensor * node);
+// True when the WMMA split path with more than one split will run for this node.
+bool ggml_hrx_flash_attn_ext_gate_ok(const ggml_hrx_device_context * dev, const ggml_tensor * node);
+// Runs the node with its reduce epilogue applying the gate and writing out instead of node.
+bool ggml_hrx_flash_attn_ext_run_gated(ggml_backend_hrx_context * ctx, const ggml_tensor * node,
+                                       const ggml_tensor * gate, const ggml_tensor * out);
 int  ggml_hrx_fuse_flash_attn_bias_sub(ggml_backend_hrx_context * ctx, const ggml_cgraph * cgraph, int i, std::vector<int> * absorbed);
 int  ggml_hrx_fuse_flash_attn_bias_mm(ggml_backend_hrx_context * ctx, const ggml_cgraph * cgraph, int i, std::vector<int> * absorbed);
 // ops/gated-update.cpp: x - tanh(Wf z) * x + tanh(Wg z) * m with z = Wd [rms_norm(x); rms_norm(m)].
@@ -180,6 +187,8 @@ void ggml_hrx_fuse_plan(ggml_backend_hrx_context * ctx, const ggml_cgraph * cgra
 int  ggml_hrx_fuse(ggml_backend_hrx_context * ctx, const ggml_cgraph * cgraph, int i, const char ** name);
 // True if a later fusion computes node i. Then node i does not run.
 bool ggml_hrx_fuse_absorbed(const ggml_backend_hrx_context * ctx, int i);
+// True while the plan is built if no fusion has claimed node i yet.
+bool ggml_hrx_fuse_node_free(const ggml_backend_hrx_context * ctx, int i);
 // The first node from i on that a fusion runs or absorbs.
 int  ggml_hrx_fuse_next(const ggml_backend_hrx_context * ctx, int i);
 void ggml_hrx_fuse_free(struct ggml_hrx_fusion_plan * plan);
