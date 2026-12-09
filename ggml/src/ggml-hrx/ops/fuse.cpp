@@ -16,6 +16,7 @@ static const ggml_hrx_fusion ggml_hrx_fusions[] = {
     { "dsv4_hc_expert8",   ggml_hrx_fuse_dsv4_hc_expert8 },
     { "dsv4_hc_post_norm", ggml_hrx_fuse_dsv4_hc_post_norm },
     { "dsv4_hc_post_gate", ggml_hrx_fuse_dsv4_hc_post_gate },
+    { "dsv4_hc_q4_down_silu", ggml_hrx_fuse_dsv4_hc_q4_down_silu },
     { "dsv4_hc_mix",       ggml_hrx_fuse_dsv4_hc_mix },
     { "dsv4_hc_q8_decode_up", ggml_hrx_fuse_dsv4_hc_q8_decode_up },
     { "dsv4_hc_q8_up",     ggml_hrx_fuse_dsv4_hc_q8_up },

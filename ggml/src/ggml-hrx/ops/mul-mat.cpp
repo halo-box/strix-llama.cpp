@@ -193,17 +193,48 @@ static bool ggml_hrx_mul_mat_split(ggml_backend_hrx_context * ctx, const ggml_te
     rdesc.file   = "matmul/mul_mat.loom";
     rdesc.symbol = "ggml_mul_mat_split_reduce";
     rdesc.libs   = ggml_hrx_mul_mat_libs;
+    rdesc.config = { { "ggml.mul_mat.reduce_silu", "0" } };
     ggml_hrx_kernel * reduce = ggml_hrx_get_kernel(ctx->device, rdesc);
     return ggml_hrx_dispatch(ctx, reduce, { n_rows * n_cols, n_batch },
-        { n_rows, n_cols, x->ne[2], n_split, split_stride, part_span, ds[1], ds[2], ds[3], (int64_t) (ggml_nbytes(node) / sizeof(float)) },
+        { n_rows, n_cols, x->ne[2], n_split, split_stride, part_span, ds[1], ds[2], ds[3],
+          (int64_t) (ggml_nbytes(node) / sizeof(float)), 0 },
         { part, node });
+}
+
+// Returns the K split that ggml_mul_mat_vec_xs uses for a quantized weight with few columns.
+// False when the node does not take the split path.
+bool ggml_hrx_mul_mat_vec_split_plan(const ggml_hrx_device_context * dev, const ggml_tensor * node,
+                                     int64_t * chunk, int64_t * n_split) {
+    const ggml_tensor * w = node->src[0];
+    const ggml_tensor * x = node->src[1];
+    const ggml_hrx_mul_mat_vec_tune & mv = dev->tune->mul_mat_vec[w->type];
+    int64_t ws[GGML_MAX_DIMS];
+    int64_t xs[GGML_MAX_DIMS];
+    if (!ggml_hrx_supports_mul_mat(dev, node) || ggml_is_empty(w) || ggml_is_empty(x) || ggml_is_empty(node) ||
+        !ggml_hrx_mul_mat_weight_strides(w, ws) || !ggml_hrx_elem_strides(x, xs) ||
+        x->type != GGML_TYPE_F32 || node->type != GGML_TYPE_F32 || x->ne[1] > mv.max_cols || xs[0] != 1 ||
+        w->ne[0] <= mv.xs_max_k) {
+        return false;
+    }
+    const int64_t blck    = std::max<int64_t>(256, ggml_blck_size(w->type));
+    const int64_t split   = (w->ne[0] + mv.xs_max_k - 1) / mv.xs_max_k;
+    const int64_t part    = ((w->ne[0] + split - 1) / split + blck - 1) / blck * blck;
+    const int64_t last    = w->ne[0] - (split - 1) * part;
+    if (part > mv.xs_max_k || last <= 0 || last % ggml_blck_size(w->type) != 0 ||
+        (last % 256 != 0 && ggml_blck_size(w->type) != 32)) {
+        return false;
+    }
+    *chunk   = part;
+    *n_split = split;
+    return true;
 }
 
 // ggml_mul_mat_vec_xs keeps at most xs_max_k values of K. A longer K of a quantized weight runs as equal K ranges of whole
 // superblocks into scratch, and the split reduce adds them in range order. Each column still has its own sums.
 // gfx1151, Q8_0 [9216,2304] x [9216,6] in a model graph (device time): about 150 us for 3 ranges + reduce, 689 us for the tiled kernel.
-static bool ggml_hrx_mul_mat_vec_split(ggml_backend_hrx_context * ctx, const ggml_tensor * node, int64_t chunk, int64_t n_split,
-                                       const int64_t ds[GGML_MAX_DIMS]) {
+static bool ggml_hrx_mul_mat_vec_split_impl(ggml_backend_hrx_context * ctx, const ggml_tensor * node, const ggml_tensor * dst,
+                                            int64_t chunk, int64_t n_split, const int64_t ds[GGML_MAX_DIMS],
+                                            bool silu, int64_t scale_bits) {
     const ggml_tensor * w = node->src[0];
     const ggml_tensor * x = node->src[1];
 
@@ -251,10 +282,23 @@ static bool ggml_hrx_mul_mat_vec_split(ggml_backend_hrx_context * ctx, const ggm
     rdesc.file   = "matmul/mul_mat.loom";
     rdesc.symbol = "ggml_mul_mat_split_reduce";
     rdesc.libs   = ggml_hrx_mul_mat_libs;
+    rdesc.config = { { "ggml.mul_mat.reduce_silu", silu ? "1" : "0" } };
     ggml_hrx_kernel * reduce = ggml_hrx_get_kernel(ctx->device, rdesc);
     return ggml_hrx_dispatch(ctx, reduce, { n_rows * n_cols, x->ne[2] * x->ne[3] },
-        { n_rows, n_cols, x->ne[2], n_split, split_stride, part_span, ds[1], ds[2], ds[3], (int64_t) (ggml_nbytes(node) / sizeof(float)) },
-        { part, node });
+        { n_rows, n_cols, x->ne[2], n_split, split_stride, part_span, ds[1], ds[2], ds[3],
+          (int64_t) (ggml_nbytes(dst) / sizeof(float)), scale_bits },
+        { part, dst });
+}
+
+static bool ggml_hrx_mul_mat_vec_split(ggml_backend_hrx_context * ctx, const ggml_tensor * node, int64_t chunk, int64_t n_split,
+                                       const int64_t ds[GGML_MAX_DIMS]) {
+    return ggml_hrx_mul_mat_vec_split_impl(ctx, node, node, chunk, n_split, ds, false, 0);
+}
+
+// The HC down reduce writes silu(scale * sum) into dst instead of the sum into node.
+bool ggml_hrx_mul_mat_vec_split_silu(ggml_backend_hrx_context * ctx, const ggml_tensor * node, const ggml_tensor * dst,
+                                     int64_t chunk, int64_t n_split, const int64_t ds[GGML_MAX_DIMS], int64_t scale_bits) {
+    return ggml_hrx_mul_mat_vec_split_impl(ctx, node, dst, chunk, n_split, ds, true, scale_bits);
 }
 
 // ggml_mul_mat_small_k serves plain weight types up to this K. Its stage holds 32 K values of 8 input columns.

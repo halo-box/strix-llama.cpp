@@ -78,6 +78,8 @@ int  ggml_hrx_fuse_dsv4_hc_expert8(ggml_backend_hrx_context * ctx, const ggml_cg
 int  ggml_hrx_fuse_dsv4_hc_deferred(ggml_backend_hrx_context * ctx, const ggml_cgraph * g, int i, std::vector<int> * absorbed);
 int  ggml_hrx_fuse_dsv4_hc_deferred_census(ggml_backend_hrx_context * ctx, const ggml_cgraph * g, int i, std::vector<int> * absorbed);
 int  ggml_hrx_fuse_dsv4_hc_post_norm(ggml_backend_hrx_context * ctx, const ggml_cgraph * cgraph, int i, std::vector<int> * absorbed);
+// Quantized HC down matvec with SCALE and SILU in the split reduce. Up and PRE stay normal nodes.
+int  ggml_hrx_fuse_dsv4_hc_q4_down_silu(ggml_backend_hrx_context * ctx, const ggml_cgraph * cgraph, int i, std::vector<int> * absorbed);
 // The decode hc mix (at most 8 tokens): MUL_MAT inject + MUL_MAT down + SCALE + SILU + MUL_MAT up + DSV4_HC_PRE as two dispatches.
 int  ggml_hrx_fuse_dsv4_hc_mix(ggml_backend_hrx_context * ctx, const ggml_cgraph * cgraph, int i, std::vector<int> * absorbed);
 int  ggml_hrx_fuse_dsv4_hc_q8_decode_up(ggml_backend_hrx_context * ctx, const ggml_cgraph * cgraph, int i, std::vector<int> * absorbed);
@@ -108,6 +110,12 @@ bool ggml_hrx_gdn_panel_mul_mat(ggml_backend_hrx_context * ctx, ggml_hrx_kernel 
 
 bool ggml_hrx_supports_mul_mat(const ggml_hrx_device_context * dev, const ggml_tensor * op);
 bool ggml_hrx_op_mul_mat(ggml_backend_hrx_context * ctx, const ggml_tensor * node);
+// K split of a quantized matvec with few columns. False when the node does not take ggml_mul_mat_vec_xs.
+bool ggml_hrx_mul_mat_vec_split_plan(const ggml_hrx_device_context * dev, const ggml_tensor * node,
+                                     int64_t * chunk, int64_t * n_split);
+// Same split dispatches, with F32 scale and SILU in the reduce writing dst.
+bool ggml_hrx_mul_mat_vec_split_silu(ggml_backend_hrx_context * ctx, const ggml_tensor * node, const ggml_tensor * dst,
+                                     int64_t chunk, int64_t n_split, const int64_t ds[GGML_MAX_DIMS], int64_t scale_bits);
 int  ggml_hrx_fuse_mul_mat_hc_q8_pair(ggml_backend_hrx_context * ctx, const ggml_cgraph * cgraph, int i, std::vector<int> * absorbed);
 int  ggml_hrx_fuse_qsa_norm_rotate(ggml_backend_hrx_context * ctx, const ggml_cgraph * cgraph, int i, std::vector<int> * absorbed);
 int  ggml_hrx_fuse_qsa_v_append(ggml_backend_hrx_context * ctx, const ggml_cgraph * cgraph, int i, std::vector<int> * absorbed);

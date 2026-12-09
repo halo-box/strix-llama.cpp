@@ -632,6 +632,12 @@ static bool ggml_hrx_hc_mix_weight(const ggml_tensor * w, int64_t k, int64_t row
            ggml_hrx_tensor_on_device(w) && ggml_hrx_hc_strides(w, s) && s[0] == 1 && w->view_offs % 2 == 0 && ggml_nbytes(w) <= INT_MAX;
 }
 
+// The quantized weights of the HC down and up matvecs. Their strides are checked by ggml_hrx_supports_mul_mat.
+static bool ggml_hrx_hc_quant_weight(const ggml_tensor * w, int64_t k, int64_t rows) {
+    return w != nullptr && ggml_is_quantized(w->type) && w->ne[0] == k && w->ne[1] == rows && w->ne[2] == 1 && w->ne[3] == 1 &&
+           ggml_hrx_tensor_on_device(w) && ggml_nbytes(w) <= INT_MAX;
+}
+
 static bool ggml_hrx_hc_q8_decode_up_on(const ggml_hrx_device_context * dev) {
     static const char * mode = std::getenv("GGML_HRX_HC_Q8_DECODE_UP");
     return mode && std::strcmp(mode, "1") == 0 && std::strcmp(dev->arch->name, "gfx1151") == 0;
@@ -1080,6 +1086,90 @@ int ggml_hrx_fuse_dsv4_hc_deferred(ggml_backend_hrx_context * ctx, const ggml_cg
         GGML_ABORT("%s: failed at nodes %d..%d", __func__, i, m.last);
     }
     return m.last;
+}
+
+// Quantized HC down matvec with SCALE and SILU in the split reduce. Up and PRE stay normal nodes.
+int ggml_hrx_fuse_dsv4_hc_q4_down_silu(ggml_backend_hrx_context * ctx, const ggml_cgraph * cgraph, int i, std::vector<int> * absorbed) {
+    const ggml_tensor * dn = cgraph->nodes[i];
+    if (dn->op != GGML_OP_MUL_MAT || dn->type != GGML_TYPE_F32 || dn->src[0] == nullptr || dn->src[1] == nullptr ||
+        !ggml_is_quantized(dn->src[0]->type) || dn->src[1]->type != GGML_TYPE_F32 ||
+        dn->ne[0] != GGML_HRX_HC_MIX_LOW_RANK || dn->ne[1] != 1 || dn->ne[2] != 1 || dn->ne[3] != 1 ||
+        !ggml_hrx_only_used_by(cgraph, dn, 1)) {
+        return -1;
+    }
+    const ggml_tensor * xn = dn->src[1];
+    if (xn->ne[1] != 1 || xn->ne[2] != 1 || xn->ne[3] != 1) {
+        return -1;
+    }
+    int64_t chunk = 0;
+    int64_t n_split = 0;
+    if (!ggml_hrx_mul_mat_vec_split_plan(ctx->device, dn, &chunk, &n_split)) {
+        return -1;
+    }
+    const int j = ggml_hrx_next_node(cgraph, i);
+    const ggml_tensor * sc = j >= 0 ? cgraph->nodes[j] : nullptr;
+    if (sc == nullptr || sc->op != GGML_OP_SCALE || sc->src[0] != dn || sc->type != GGML_TYPE_F32 ||
+        ggml_get_op_params_f32(sc, 1) != 0.0f || !ggml_hrx_only_used_by(cgraph, sc, 1)) {
+        return -1;
+    }
+    const int m = ggml_hrx_next_node(cgraph, j);
+    const ggml_tensor * silu = m >= 0 ? cgraph->nodes[m] : nullptr;
+    if (silu == nullptr || silu->op != GGML_OP_UNARY || ggml_get_unary_op(silu) != GGML_UNARY_OP_SILU ||
+        silu->src[0] != sc || silu->type != GGML_TYPE_F32 || !ggml_hrx_only_used_by(cgraph, silu, 1)) {
+        return -1;
+    }
+    const int q = ggml_hrx_next_node(cgraph, m);
+    const ggml_tensor * up = q >= 0 ? cgraph->nodes[q] : nullptr;
+    if (up == nullptr || up->op != GGML_OP_MUL_MAT || up->src[1] != silu || up->type != GGML_TYPE_F32 ||
+        up->ne[1] != 1 || up->ne[0] % (4 * GGML_HRX_HC) != 0 ||
+        !ggml_hrx_hc_quant_weight(up->src[0], GGML_HRX_HC_MIX_LOW_RANK, up->ne[0]) ||
+        !ggml_hrx_supports_mul_mat(ctx->device, up) || !ggml_hrx_only_used_by(cgraph, up, 1)) {
+        return -1;
+    }
+    const int64_t n_embd = up->ne[0] / GGML_HRX_HC;
+    const int r = ggml_hrx_next_node(cgraph, q);
+    const ggml_tensor * post = r >= 0 ? cgraph->nodes[r] : nullptr;
+    const bool pre_chain = post != nullptr && post->op == GGML_OP_DSV4_HC_PRE && ggml_get_op_params_i32(post, 1) != 0 &&
+                           post->type == GGML_TYPE_F32 && ggml_hrx_supports_dsv4_hc(ctx->device, post);
+    // The output head has no PRE: its gate is a plain SIGMOID of the up result.
+    const bool sigmoid_chain = post != nullptr && post->op == GGML_OP_UNARY &&
+                               ggml_get_unary_op(post) == GGML_UNARY_OP_SIGMOID && post->src[0] == up &&
+                               post->type == GGML_TYPE_F32 && ggml_hrx_only_used_by(cgraph, post, 1);
+    if (!pre_chain && !sigmoid_chain) {
+        return -1;
+    }
+    int64_t xs[GGML_MAX_DIMS] = {};
+    int64_t ds[GGML_MAX_DIMS] = {};
+    int64_t ss[GGML_MAX_DIMS];
+    int64_t xcs[GGML_MAX_DIMS];
+    if (pre_chain) {
+        const ggml_tensor * gate = post->src[1];
+        if (gate != nullptr && gate->op == GGML_OP_RESHAPE && gate->src[0] == up && ggml_hrx_only_used_by(cgraph, gate, 1)) {
+            gate = up;
+        }
+        const ggml_tensor * xp = post->src[0];
+        if (gate != up || xp == nullptr || xp->type != GGML_TYPE_F32 || post->ne[0] != n_embd || post->ne[1] != 1 ||
+            xp->ne[0] != n_embd || xp->ne[2] != 1 || !ggml_hrx_hc_strides(xp, xs) || !ggml_hrx_hc_strides(post, ds) ||
+            !ggml_hrx_tensor_on_device(xp) || ggml_hrx_overlap(silu, xp)) {
+            return -1;
+        }
+    }
+    if (!ggml_hrx_hc_strides(silu, ss) || !ggml_hrx_elem_strides(xn, xcs) || xcs[0] != 1 || ss[0] != 1 ||
+        !ggml_hrx_tensor_on_device(xn) || ggml_hrx_overlap(silu, xn) || ggml_hrx_overlap(silu, dn->src[0])) {
+        return -1;
+    }
+    if (absorbed != nullptr) {
+        return m;
+    }
+    const std::vector<const ggml_tensor *> writes = { silu };
+    ctx->dispatch_writes = &writes;
+    const bool ok = ggml_hrx_mul_mat_vec_split_silu(ctx, dn, silu, chunk, n_split, ss,
+                                                    ggml_hrx_hc_bits(ggml_get_op_params_f32(sc, 0)));
+    ctx->dispatch_writes = nullptr;
+    if (!ok) {
+        GGML_ABORT("%s: failed to run nodes %d..%d (%s)", __func__, i, m, silu->name);
+    }
+    return m;
 }
 
 int ggml_hrx_fuse_dsv4_hc_mix(ggml_backend_hrx_context * ctx, const ggml_cgraph * cgraph, int i, std::vector<int> * absorbed) {

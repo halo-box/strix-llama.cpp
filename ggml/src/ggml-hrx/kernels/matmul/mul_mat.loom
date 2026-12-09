@@ -15,6 +15,9 @@ config.decl @ggml.mul_mat.vec_k_tail : %value: index where [range(%value, 0, 1)]
 
 config.decl @ggml.mul_mat.index_score : %value: index where [range(%value, 0, 2)]
 
+// 1: apply F32 scale then SILU to the reduced value before storing it.
+config.decl @ggml.mul_mat.reduce_silu : %value: index where [range(%value, 0, 1)]
+
 target.decl @ggml_wave64
 
 target.decl @ggml_wave32
@@ -704,6 +707,14 @@ kernel.def target(@ggml_wave64) export("ggml_mul_mat_tiled_split") @ggml_mul_mat
   kernel.return
 }
 
+func.def inline @ggml_hrx_mm_param(%bits: index) -> (f32) {
+  %bits_i32 = index.cast %bits : index to i32
+  %vec = vector.from_elements %bits_i32 : vector<1xi32>
+  %fvec = vector.bitcast %vec : vector<1xi32> to vector<1xf32>
+  %value = vector.extract %fvec[0] : vector<1xf32> -> f32
+  func.return %value : f32
+}
+
 // Sums the n_split partial results in split order. part holds n_split blocks of split_stride values in dst order of n_rows x n_cols x n_batch.
 kernel.def target(@ggml_wave32) export("ggml_mul_mat_split_reduce") @ggml_mul_mat_split_reduce(%n_out: index, %n_batch: index) {
   %one = index.constant 1 : index
@@ -712,7 +723,7 @@ kernel.def target(@ggml_wave32) export("ggml_mul_mat_split_reduce") @ggml_mul_ma
   %out_round = index.add %n_out, %c255 : index
   %out_tiles = index.div %out_round, %wg_size : index
   kernel.launch.config workgroups(%out_tiles, %n_batch, %one) workgroup_size(%wg_size, %one, %one) : index
-} launch(%n_rows_in: index, %n_cols_in: index, %ne12_in: index, %n_split_in: index, %split_stride_in: index, %part_span_in: index, %d_s1_in: index, %d_s2_in: index, %d_s3_in: index, %d_span_in: index, %part: buffer, %dst: buffer) {
+} launch(%n_rows_in: index, %n_cols_in: index, %ne12_in: index, %n_split_in: index, %split_stride_in: index, %part_span_in: index, %d_s1_in: index, %d_s2_in: index, %d_s3_in: index, %d_span_in: index, %scale_bits_in: index, %part: buffer, %dst: buffer) {
   // The caller checks these ranges.
   %n_rows = index.assume %n_rows_in [range(%n_rows_in, 1, 2147483647)] : index
   %n_cols = index.assume %n_cols_in [range(%n_cols_in, 1, 2147483647)] : index
@@ -727,6 +738,9 @@ kernel.def target(@ggml_wave32) export("ggml_mul_mat_split_reduce") @ggml_mul_ma
   %c0 = index.constant 0 : index
   %c1 = index.constant 1 : index
   %c256 = index.constant 256 : index
+  %silu = config.get @ggml.mul_mat.reduce_silu : index
+  %do_silu = index.cmp eq, %silu, %c1 : index
+  %scale = func.call @ggml_hrx_mm_param(%scale_bits_in) : (index) -> (f32)
   %b0 = index.constant 0 : offset
   %zero = scalar.constant 0.0 : f32
   %t0 = kernel.workitem.id<x> : index
@@ -766,7 +780,14 @@ kernel.def target(@ggml_wave32) export("ggml_mul_mat_split_reduce") @ggml_mul_ma
     %d_c = index.mul %col, %d_s1 : index
     %d_bc = index.add %d_b, %d_c : index
     %d_index = index.add %d_bc, %row : index
-    func.call @ggml_hrx_mm_store(%dst_noalias, %d_span, %d_index, %sum) : (buffer, index, index, f32)
+    %value = scf.if %do_silu -> (f32) {
+      %scaled = scalar.mulf %sum, %scale : f32
+      %activated = scalar.siluf %scaled : f32
+      scf.yield %activated : f32
+    } else {
+      scf.yield %sum : f32
+    }
+    func.call @ggml_hrx_mm_store(%dst_noalias, %d_span, %d_index, %value) : (buffer, index, index, f32)
   }
   kernel.return
 }
