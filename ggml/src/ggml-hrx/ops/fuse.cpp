@@ -28,6 +28,7 @@ static const ggml_hrx_fusion ggml_hrx_fusions[] = {
     { "fa_bias_mm",        ggml_hrx_fuse_flash_attn_bias_mm },
     { "fa_bias_sub",       ggml_hrx_fuse_flash_attn_bias_sub },
     { "gated_update",      ggml_hrx_fuse_gated_update },
+    { "attn_gate_sigmoid_mul", ggml_hrx_fuse_attn_gate_sigmoid_mul },
     { "mul_mat_hc_q8_pair", ggml_hrx_fuse_mul_mat_hc_q8_pair },
     { "qsa_norm_rotate",   ggml_hrx_fuse_qsa_norm_rotate },
     { "qsa_v_append",      ggml_hrx_fuse_qsa_v_append },

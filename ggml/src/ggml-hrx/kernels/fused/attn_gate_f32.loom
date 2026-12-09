@@ -1,0 +1,60 @@
+// y = x * sigmoid(g), with g from the [head_dim, n_head] QKV gate view and x, y rows of E f32 values.
+// Four values per work item. Strides are in elements; head_dim = gate_s1 / 2.
+
+config.decl @ggml.elementwise.wg_size : %value: index where [range(%value, 64, 1024), multiple_of(%value, 64)]
+
+target.decl @ggml_wave64
+
+kernel.def target(@ggml_wave64) export("ggml_attn_gate_f32") @ggml_attn_gate_f32(%n4: index) {
+  %one = index.constant 1 : index
+  %wg_size = config.get @ggml.elementwise.wg_size : index
+  %round = index.sub %wg_size, %one : index
+  %n_round = index.add %n4, %round : index
+  %groups = index.div %n_round, %wg_size : index
+  kernel.launch.config workgroups(%groups, %one, %one) workgroup_size(%wg_size, %one, %one) : index
+} launch(%e_in: index, %gate_s1_in: index, %x_s1_in: index, %y_s1_in: index, %gate: buffer, %x: buffer, %y: buffer) {
+  // The caller checks these ranges and that E is a multiple of 4.
+  %e = index.assume %e_in [range(%e_in, 4, 2147483647)] : index
+  %gate_s1 = index.assume %gate_s1_in [range(%gate_s1_in, 0, 2147483647)] : index
+  %x_s1 = index.assume %x_s1_in [range(%x_s1_in, 0, 2147483647)] : index
+  %y_s1 = index.assume %y_s1_in [range(%y_s1_in, 0, 2147483647)] : index
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c4 = index.constant 4 : index
+  %two = index.constant 2 : index
+  %four = index.constant 4 : offset
+  %wg_size = config.get @ggml.elementwise.wg_size : index
+  %n4 = index.div %e, %c4 : index
+  %head_dim_raw = index.div %gate_s1, %two : index
+  %head_dim = index.assume %head_dim_raw [range(%head_dim_raw, 1, 1073741823)] : index
+  %group = kernel.workgroup.id<x> : index
+  %item = kernel.workitem.id<x> : index
+  %base = index.mul %group, %wg_size : index
+  %i = index.add %base, %item : index
+  %in_bounds = index.cmp ult, %i, %n4 : index
+  scf.if %in_bounds {
+    %e0 = index.mul %i, %c4 : index
+    scf.for %j = [%c0 to %c4 step %c1] {
+      %k = index.add %e0, %j : index
+      %head = index.div %k, %head_dim : index
+      %d = index.rem %k, %head_dim : index
+      %go = index.madd %head, %gate_s1, %d : index
+      %row = index.div %k, %e : index
+      %col = index.rem %k, %e : index
+      %xo = index.madd %row, %x_s1, %col : index
+      %yo = index.madd %row, %y_s1, %col : index
+      %gb = index.scale %go, %four : index, offset -> offset
+      %xb = index.scale %xo, %four : index, offset -> offset
+      %yb = index.scale %yo, %four : index, offset -> offset
+      %gv = buffer.view %gate[%gb] : buffer -> view<1xf32>
+      %xv = buffer.view %x[%xb] : buffer -> view<1xf32>
+      %yv = buffer.view %y[%yb] : buffer -> view<1xf32>
+      %g = view.load %gv[0] : view<1xf32> -> f32
+      %a = view.load %xv[0] : view<1xf32> -> f32
+      %s = scalar.logisticf %g : f32
+      %prod = scalar.mulf %a, %s : f32
+      view.store %prod, %yv[0] : f32, view<1xf32>
+    }
+  }
+  kernel.return
+}

@@ -22,6 +22,8 @@ bool ggml_hrx_supports_scale(const ggml_hrx_device_context * dev, const ggml_ten
 bool ggml_hrx_op_scale(ggml_backend_hrx_context * ctx, const ggml_tensor * node);
 bool ggml_hrx_supports_glu(const ggml_hrx_device_context * dev, const ggml_tensor * op);
 bool ggml_hrx_op_glu(ggml_backend_hrx_context * ctx, const ggml_tensor * node);
+// SIGMOID of the strided QKV gate view and the following MUL with the attention output, as one dispatch.
+int  ggml_hrx_fuse_attn_gate_sigmoid_mul(ggml_backend_hrx_context * ctx, const ggml_cgraph * cgraph, int i, std::vector<int> * absorbed);
 
 bool ggml_hrx_supports_cpy(const ggml_hrx_device_context * dev, const ggml_tensor * op); // CPY DUP CONT
 bool ggml_hrx_op_cpy(ggml_backend_hrx_context * ctx, const ggml_tensor * node);
