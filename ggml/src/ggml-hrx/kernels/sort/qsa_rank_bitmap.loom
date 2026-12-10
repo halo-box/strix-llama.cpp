@@ -226,6 +226,12 @@ kernel.def target(@ggml_wave32) export("ggml_qsa_rank_bitmap") @ggml_qsa_rank_bi
   %hist = buffer.view %hist_lds[%zero] : buffer -> view<256xi32>
   %state = buffer.view %state_lds[%zero] : buffer -> view<4xi32>
   %zeros = vector.splat %c0_i32 : vector<4xi32>
+  %c24_i32 = scalar.constant 24 : i32
+  %hist_item = index.cmp ult, %item, %c256 : index
+  scf.if %hist_item {
+    view.store %c0_i32, %hist[%item] : i32, view<256xi32>
+  }
+  kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
   scf.for %j0 = [%item to %assert_n step %wg] {
     %j = index.assume %j0 [range(%j0, 0, 12287), lt(%j0, %cap)] : index
     %keys = func.call @ggml_qsa_rank4(%sv, %mv, %bv, %span, %cells, %mask_span, %base, %mask_base, %blocks, %j) : (view<[%span]xf32>, view<[%cells]xi32>, view<[%mask_span]xf16>, index, index, index, index, index, index, index) -> (vector<4xi32>)
@@ -238,10 +244,40 @@ kernel.def target(@ggml_wave32) export("ggml_qsa_rank_bitmap") @ggml_qsa_rank_bi
     %e3 = scalar.cmpi eq, %k0, %k3 : i32
     %e12 = scalar.andi %e1, %e2 : i1
     %all = scalar.andi %e12, %e3 : i1
+    scf.if %all {
+      func.call @ggml_top_k_weight_digit(%k0, %c4_i32, %c0_i32, %c0_i32, %c24_i32, %hist) : (i32, i32, i32, i32, i32, view<256xi32>)
+    } else {
+      func.call @ggml_top_k_weight_digit(%k0, %c1_i32, %c0_i32, %c0_i32, %c24_i32, %hist) : (i32, i32, i32, i32, i32, view<256xi32>)
+      func.call @ggml_top_k_weight_digit(%k1, %c1_i32, %c0_i32, %c0_i32, %c24_i32, %hist) : (i32, i32, i32, i32, i32, view<256xi32>)
+      func.call @ggml_top_k_weight_digit(%k2, %c1_i32, %c0_i32, %c0_i32, %c24_i32, %hist) : (i32, i32, i32, i32, i32, view<256xi32>)
+      func.call @ggml_top_k_weight_digit(%k3, %c1_i32, %c0_i32, %c0_i32, %c24_i32, %hist) : (i32, i32, i32, i32, i32, view<256xi32>)
+    }
     %packed = scf.select %all, %k0, %all_i32 : i32
     view.store %packed, %cache[%j] : i32, view<[%cap]xi32>
   }
   kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+  %h_first = scf.if %hist_item -> (i32) {
+    %hv_first = view.load %hist[%item] : view<256xi32> -> i32
+    scf.yield %hv_first : i32
+  } else {
+    scf.yield %c0_i32 : i32
+  }
+  %before_first = kernel.workgroup.scan<addi> %h_first {direction = forward, mode = exclusive} : i32
+  %upto_first = scalar.addi %before_first, %h_first : i32
+  %lt_rem_first = scalar.cmpi slt, %before_first, %k_eff_i32 : i32
+  %ge_rem_first = scalar.cmpi sge, %upto_first, %k_eff_i32 : i32
+  %hit_first0 = scalar.andi %lt_rem_first, %ge_rem_first : i1
+  %hit_first = scalar.andi %hit_first0, %hist_item : i1
+  scf.if %hit_first {
+    %bin_first = index.cast %item : index to i32
+    view.store %bin_first, %state[0] : i32, view<4xi32>
+    view.store %before_first, %state[1] : i32, view<4xi32>
+  }
+  kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+  %bin_sel_first = view.load %state[0] : view<4xi32> -> i32
+  %before_sel_first = view.load %state[1] : view<4xi32> -> i32
+  %prefix_first = scalar.shli %bin_sel_first, %c24_i32 : i32
+  %k_rem_first = scalar.subi %k_eff_i32, %before_sel_first : i32
   %sample_cfg = config.get @ggml.qsa_rank.sample : index
   %do_sample = index.cmp ne, %sample_cfg, %c0 : index
   %all_rounds = index.div %assert_n, %wg : index
@@ -310,7 +346,7 @@ kernel.def target(@ggml_wave32) export("ggml_qsa_rank_bitmap") @ggml_qsa_rank_bi
   } else {
     scf.yield %all_bits : i32
   }
-  %prefix, %k_rem = scf.for %p = [%c0 to %c4 step %c1](%pre = %c0_i32 : i32, %rem = %k_eff_i32 : i32) -> (i32, i32) {
+  %prefix, %k_rem = scf.for %p = [%c1 to %c4 step %c1](%pre = %prefix_first : i32, %rem = %k_rem_first : i32) -> (i32, i32) {
     %p8 = index.mul %p, %c8 : index
     %shift_ix = index.sub %c24, %p8 : index
     %shift = index.cast %shift_ix : index to i32
