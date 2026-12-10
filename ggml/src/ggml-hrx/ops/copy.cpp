@@ -58,7 +58,9 @@ static bool ggml_hrx_cpy_rows_ok(const ggml_tensor * src, const ggml_tensor * ds
         dst->ne[2] != 1 || dst->ne[3] != 1 || src->ne[0] < 4 || src->ne[1] < 1) {
         return false;
     }
-    if (ss[0] != 1 || ts[0] != 1 || ss[1] < src->ne[0]) {
+    // vector<4xf32> needs 16-byte alignment: SSM_CONV_CONCAT(512,33,1,8,0) on gfx1151
+    // had ne0=7 and t_row=7, and its CPY output was wrong before this guard.
+    if (ss[0] != 1 || ts[0] != 1 || ss[1] < src->ne[0] || src->ne[0] % 4 != 0 || ss[1] % 4 != 0) {
         return false;
     }
     // A flat destination has ne[1] == 1 and its row stride is the source row width.
@@ -67,6 +69,9 @@ static bool ggml_hrx_cpy_rows_ok(const ggml_tensor * src, const ggml_tensor * ds
     } else if (dst->ne[0] == src->ne[0] && dst->ne[1] == src->ne[1] && ts[1] >= src->ne[0]) {
         *t_row = ts[1];
     } else {
+        return false;
+    }
+    if (*t_row % 4 != 0) {
         return false;
     }
     const int64_t s_span = (int64_t) (ggml_nbytes(src) / sizeof(float));
