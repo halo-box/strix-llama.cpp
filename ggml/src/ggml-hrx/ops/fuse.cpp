@@ -20,6 +20,7 @@ static const ggml_hrx_fusion ggml_hrx_fusions[] = {
     { "dsv4_hc_mix",       ggml_hrx_fuse_dsv4_hc_mix },
     { "dsv4_hc_q8_decode_up", ggml_hrx_fuse_dsv4_hc_q8_decode_up },
     { "dsv4_hc_q8_up",     ggml_hrx_fuse_dsv4_hc_q8_up },
+    { "ple_conv_dilated",  ggml_hrx_fuse_ple_conv_dilated },
     { "ssm_conv_tail",     ggml_hrx_fuse_ssm_conv_tail },
     { "ssm_conv_concat",   ggml_hrx_fuse_ssm_conv_concat },
     { "gdn_conv",          ggml_hrx_fuse_gdn_conv },

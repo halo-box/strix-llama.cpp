@@ -1,0 +1,132 @@
+// Decode PLE dilated depthwise conv for T = 1, S = 1. x = CONCAT(past, cur) along dim 0, with
+// past [P, C] and cur [1, C]. One lane per channel c writes x[:, c] from past and cur, then computes
+//   acc = 0; for k = 0..kern-1: acc = acc + x[k * dil, c] * w[k, c]
+//   out[c] = hidden[c % embd] + (gated[c] + siluf(acc))
+// in that order, with scalar F32 ops. w is the [C, kern] f32 twin, so w[k, c] is at k * ws1 + c * ws0.
+// The x writes keep the state-store CPY valid after the CONCAT is absorbed. Strides are in elements.
+
+target.decl @ggml_wave64
+
+config.decl @ggml.elementwise.wg_size : %value: index where [range(%value, 64, 1024), multiple_of(%value, 64)]
+
+kernel.def target(@ggml_wave64) export("ggml_ple_conv_dilated_f32") @ggml_ple_conv_dilated_f32(%lanes: index) {
+  %one = index.constant 1 : index
+  %wg_size = config.get @ggml.elementwise.wg_size : index
+  %round = index.sub %wg_size, %one : index
+  %n_round = index.add %lanes, %round : index
+  %groups = index.div %n_round, %wg_size : index
+  kernel.launch.config workgroups(%groups, %one, %one) workgroup_size(%wg_size, %one, %one) : index
+} launch(%lanes_in: index, %channels_in: index, %p_in: index, %dil_in: index, %kern_in: index, %x_w_in: index,
+         %ps0_in: index, %ps1_in: index, %p_span_in: index,
+         %cs1_in: index, %c_span_in: index,
+         %ws0_in: index, %ws1_in: index, %w_span_in: index,
+         %gs0_in: index, %g_span_in: index,
+         %hs0_in: index, %h_span_in: index,
+         %os0_in: index, %o_span_in: index, %x_span_in: index,
+         %past: buffer, %cur: buffer, %w: buffer, %x: buffer, %gated: buffer, %hidden: buffer, %out: buffer) {
+  %lanes = index.assume %lanes_in [range(%lanes_in, 4, 2147483647)] : index
+  %channels = index.assume %channels_in [range(%channels_in, 4, 2147483647)] : index
+  %p = index.assume %p_in [range(%p_in, 1, 2147483647)] : index
+  %dil = index.assume %dil_in [range(%dil_in, 1, 8)] : index
+  %kern = index.assume %kern_in [range(%kern_in, 2, 8)] : index
+  %x_w = index.assume %x_w_in [range(%x_w_in, 2, 2147483647)] : index
+  %ps0 = index.assume %ps0_in [range(%ps0_in, 0, 2147483647)] : index
+  %ps1 = index.assume %ps1_in [range(%ps1_in, 0, 2147483647)] : index
+  %p_span = index.assume %p_span_in [range(%p_span_in, 4, 2147483647)] : index
+  %cs1 = index.assume %cs1_in [range(%cs1_in, 0, 2147483647)] : index
+  %c_span = index.assume %c_span_in [range(%c_span_in, 4, 2147483647)] : index
+  %ws0 = index.assume %ws0_in [range(%ws0_in, 0, 2147483647)] : index
+  %ws1 = index.assume %ws1_in [range(%ws1_in, 0, 2147483647)] : index
+  %w_span = index.assume %w_span_in [range(%w_span_in, 4, 2147483647)] : index
+  %gs0 = index.assume %gs0_in [range(%gs0_in, 0, 2147483647)] : index
+  %g_span = index.assume %g_span_in [range(%g_span_in, 4, 2147483647)] : index
+  %hs0 = index.assume %hs0_in [range(%hs0_in, 0, 2147483647)] : index
+  %h_span = index.assume %h_span_in [range(%h_span_in, 4, 2147483647)] : index
+  %os0 = index.assume %os0_in [range(%os0_in, 0, 2147483647)] : index
+  %o_span = index.assume %o_span_in [range(%o_span_in, 4, 2147483647)] : index
+  %x_span = index.assume %x_span_in [range(%x_span_in, 4, 2147483647)] : index
+  %wg_size = config.get @ggml.elementwise.wg_size : index
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %zero = index.constant 0 : offset
+  %past_view = buffer.view %past[%zero] : buffer -> view<[%p_span]xf32>
+  %cur_view = buffer.view %cur[%zero] : buffer -> view<[%c_span]xf32>
+  %w_view = buffer.view %w[%zero] : buffer -> view<[%w_span]xf32>
+  %x_view = buffer.view %x[%zero] : buffer -> view<[%x_span]xf32>
+  %g_view = buffer.view %gated[%zero] : buffer -> view<[%g_span]xf32>
+  %h_view = buffer.view %hidden[%zero] : buffer -> view<[%h_span]xf32>
+  %o_view = buffer.view %out[%zero] : buffer -> view<[%o_span]xf32>
+  %group = kernel.workgroup.id<x> : index
+  %item = kernel.workitem.id<x> : index
+  %base = index.mul %group, %wg_size : index
+  %j_raw = index.add %base, %item : index
+  %j = index.assume %j_raw [range(%j_raw, 0, 2147483646)] : index
+  %in_bounds = index.cmp ult, %j, %lanes : index
+  scf.if %in_bounds {
+    %ch = index.add %j, %c0 : index
+    // CONCAT history: x[col, ch] = past[col, ch].
+    scf.for %col = [%c0 to %p step %c1] {
+      %po0 = index.mul %col, %ps0 : index
+      %po = index.madd %ch, %ps1, %po0 : index
+      %poi = index.assume %po [range(%po, 0, 2147483640), lt(%po, %p_span)] : index
+      %pv = view.load %past_view[%poi] : view<[%p_span]xf32> -> f32
+      %xo0 = index.mul %ch, %x_w : index
+      %xo = index.add %xo0, %col : index
+      %xoi = index.assume %xo [range(%xo, 0, 2147483640), lt(%xo, %x_span)] : index
+      view.store %pv, %x_view[%xoi] : f32, view<[%x_span]xf32>
+    }
+    // CONCAT tail: x[p, ch] = cur[0, ch], read by the state-store CPY.
+    %ci = index.mul %ch, %cs1 : index
+    %cii = index.assume %ci [range(%ci, 0, 2147483640), lt(%ci, %c_span)] : index
+    %cv = view.load %cur_view[%cii] : view<[%c_span]xf32> -> f32
+    %xt0 = index.mul %ch, %x_w : index
+    %xt = index.add %xt0, %p : index
+    %xti = index.assume %xt [range(%xt, 0, 2147483640), lt(%xt, %x_span)] : index
+    view.store %cv, %x_view[%xti] : f32, view<[%x_span]xf32>
+    // Taps in increasing k: scalar mulf then addf, no FMA. The first term is the sum itself.
+    %p0 = index.mul %ch, %ps1 : index
+    %p0i = index.assume %p0 [range(%p0, 0, 2147483640), lt(%p0, %p_span)] : index
+    %xv0 = view.load %past_view[%p0i] : view<[%p_span]xf32> -> f32
+    %w0i = index.mul %ch, %ws0 : index
+    %w0ii = index.assume %w0i [range(%w0i, 0, 2147483640), lt(%w0i, %w_span)] : index
+    %wv0 = view.load %w_view[%w0ii] : view<[%w_span]xf32> -> f32
+    %pr0 = scalar.mulf %xv0, %wv0 : f32
+    %acc = scf.for %k = [%c1 to %kern step %c1](%a = %pr0 : f32) -> (f32) {
+      %last = index.sub %kern, %c1 : index
+      %is_last = index.cmp eq, %k, %last : index
+      %xv = scf.if %is_last -> (f32) {
+        %ci = index.mul %ch, %cs1 : index
+        %cii = index.assume %ci [range(%ci, 0, 2147483640), lt(%ci, %c_span)] : index
+        %cv = view.load %cur_view[%cii] : view<[%c_span]xf32> -> f32
+        scf.yield %cv : f32
+      } else {
+        %col = index.mul %k, %dil : index
+        %po0 = index.mul %col, %ps0 : index
+        %po = index.madd %ch, %ps1, %po0 : index
+        %poi = index.assume %po [range(%po, 0, 2147483640), lt(%po, %p_span)] : index
+        %pv = view.load %past_view[%poi] : view<[%p_span]xf32> -> f32
+        scf.yield %pv : f32
+      }
+      %wi0 = index.mul %k, %ws1 : index
+      %wi = index.madd %ch, %ws0, %wi0 : index
+      %wii = index.assume %wi [range(%wi, 0, 2147483640), lt(%wi, %w_span)] : index
+      %wv = view.load %w_view[%wii] : view<[%w_span]xf32> -> f32
+      %pr = scalar.mulf %xv, %wv : f32
+      %a_next = scalar.addf %a, %pr : f32
+      scf.yield %a_next : f32
+    }
+    %silu = scalar.siluf %acc : f32
+    %gi = index.mul %ch, %gs0 : index
+    %gii = index.assume %gi [range(%gi, 0, 2147483640), lt(%gi, %g_span)] : index
+    %gv = view.load %g_view[%gii] : view<[%g_span]xf32> -> f32
+    %sum = scalar.addf %gv, %silu : f32
+    %hi = index.mul %ch, %hs0 : index
+    %hii = index.assume %hi [range(%hi, 0, 2147483640), lt(%hi, %h_span)] : index
+    %hv = view.load %h_view[%hii] : view<[%h_span]xf32> -> f32
+    %y = scalar.addf %hv, %sum : f32
+    %oi = index.mul %ch, %os0 : index
+    %oii = index.assume %oi [range(%oi, 0, 2147483640), lt(%oi, %o_span)] : index
+    view.store %y, %o_view[%oii] : f32, view<[%o_span]xf32>
+  }
+  kernel.return
+}

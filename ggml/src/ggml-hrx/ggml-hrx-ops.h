@@ -99,6 +99,8 @@ bool ggml_hrx_supports_gated_delta_net(const ggml_hrx_device_context * dev, cons
 bool ggml_hrx_op_gated_delta_net(ggml_backend_hrx_context * ctx, const ggml_tensor * node);
 // GATED_DELTA_NET and the CPY of its state slots into the recurrent cache: the kernel writes the cache.
 int  ggml_hrx_fuse_gated_delta_net_cache(ggml_backend_hrx_context * ctx, const ggml_cgraph * cgraph, int i, std::vector<int> * absorbed);
+// Qwen4 decode PLE dilated conv: CONCAT, transposed tap copies, F32 twin weights, ADD/SILU and the two residual ADDs.
+int  ggml_hrx_fuse_ple_conv_dilated(ggml_backend_hrx_context * ctx, const ggml_cgraph * cgraph, int i, std::vector<int> * absorbed);
 // SSM_CONV of CONCAT(past, transposed cur), optionally with SCALE(ADD(cur, .)): the CONCAT writes only the columns of
 // x that are read later, the SSM_CONV reads cur instead of x.
 int  ggml_hrx_fuse_ssm_conv_tail(ggml_backend_hrx_context * ctx, const ggml_cgraph * cgraph, int i, std::vector<int> * absorbed);
