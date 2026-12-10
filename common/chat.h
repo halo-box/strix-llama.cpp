@@ -199,6 +199,19 @@ struct common_chat_msg_spans {
         }
         return -1;
     }
+
+    // position of the first assistant message after a user message, 0 if there is none
+    int32_t first_reply_pos() const {
+        bool has_user = false;
+        for (const auto & span : spans) {
+            if (span.role == COMMON_CHAT_ROLE_USER) {
+                has_user = true;
+            } else if (has_user && span.role == COMMON_CHAT_ROLE_ASSISTANT) {
+                return (int32_t) span.pos;
+            }
+        }
+        return 0;
+    }
 };
 
 struct common_chat_msg_delimiter {

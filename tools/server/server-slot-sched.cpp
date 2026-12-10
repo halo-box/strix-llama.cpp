@@ -57,6 +57,15 @@ server_prompt_reuse server_prompt::get_reuse(int32_t n_prefix, bool has_new_toke
     return res;
 }
 
+int32_t server_prompt::n_reuse(const server_tokens & tokens_new, int32_t n_swa, llama_pos pos_min) const {
+    const int32_t n_prefix = tokens.get_common_prefix(tokens_new);
+    if (n_prefix == 0) {
+        return 0;
+    }
+
+    return get_reuse(n_prefix, n_prefix < (int32_t) tokens_new.size(), n_swa, pos_min).n_past;
+}
+
 //
 // server_prompt_cache
 //
@@ -88,6 +97,8 @@ server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & pro
 
         if (cur_lcp_len == (int) prompt.tokens.size()) {
             SRV_TRC("%s", " - prompt is already in the cache, skipping\n");
+            // still in use, so the last one to be evicted
+            states.splice(states.end(), states, it);
             return nullptr;
         }
     }
@@ -151,55 +162,81 @@ server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & pro
     }
 
     states.push_back({
-        /*.prompt =*/ {
-            /*.tokens      =*/ prompt.tokens.clone(),
-            /*.checkpoints =*/ prompt.checkpoints,
-        },
+        /*.prompt =*/ prompt.clone(),
         /*.data   =*/ {
             /*.main =*/ std::move(state_data_tgt),
             /*.drft =*/ std::move(state_data_dft),
         },
-        /*.id     =*/ ++id_last,
+        /*.id      =*/ ++id_last,
+        /*.pos_min =*/ -1,
     });
 
     return &states.back();
 }
 
-bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tokens_new, llama_context * ctx_tgt, llama_context * ctx_dft, int32_t id_slot) {
-    int lcp_best = prompt.tokens.get_common_prefix(tokens_new);
-
-    float f_keep_best = prompt.tokens.size() > 0 ? float(lcp_best) / prompt.tokens.size() : -1.0f; // empty slot: any cache entry wins
-    float f_sim_best  = float(lcp_best) / tokens_new.size();
-
-    SRV_TRC(" - looking for better prompt, base f_keep = %.3f, f_sim = %.3f\n", f_keep_best, f_sim_best);
-
+std::list<server_prompt_cache_state>::iterator server_prompt_cache::find(const server_tokens & tokens_new, int32_t n_swa, int32_t n_reuse_min, int32_t lcp_min) {
     auto it_best = states.end();
 
-    // find the most similar cached prompt, that would also preserve the most context
+    int32_t n_reuse_best = n_reuse_min;
+    int32_t lcp_best     = lcp_min;
+
+    bool is_copy_best = false;
+
     for (auto it = states.begin(); it != states.end(); ++it) {
         const int lcp_cur = it->prompt.tokens.get_common_prefix(tokens_new);
 
         const float f_keep_cur = float(lcp_cur) / it->prompt.tokens.size();
         const float f_sim_cur  = float(lcp_cur) / tokens_new.size();
 
-        SRV_TRC("   - prompt with length %7zu, lcp = %7d, f_keep = %.3f, f_sim = %.3f\n", it->prompt.tokens.size(), lcp_cur, f_keep_cur, f_sim_cur);
+        const int32_t n_reuse_cur = it->prompt.n_reuse(tokens_new, n_swa, it->pos_min);
 
-        // don't trash large prompts
-        if (f_keep_cur < 0.25f) {
+        SRV_TRC("   - prompt with length %7zu, lcp = %7d, f_keep = %.3f, f_sim = %.3f, n_reuse = %d\n", it->prompt.tokens.size(), lcp_cur, f_keep_cur, f_sim_cur, n_reuse_cur);
+
+        // don't load a large prompt for a few tokens
+        if (f_keep_cur < 0.25f && f_sim_cur < 0.1f) {
             continue;
         }
 
-        if (f_keep_best < f_keep_cur && f_sim_best < f_sim_cur) {
-            f_keep_best = f_keep_cur;
-            f_sim_best  = f_sim_cur;
-            lcp_best    = lcp_cur;
+        const bool is_copy = !it->prompt.is_same_chat(lcp_cur);
+
+        bool is_better = n_reuse_cur > n_reuse_best;
+        if (n_reuse_cur == n_reuse_best) {
+            if (!is_copy) {
+                // the chat's own state comes back even if it does not save anything
+                is_better = lcp_cur > lcp_best;
+            } else if (is_copy_best) {
+                // the shortest of the other chats is the cheapest to copy
+                is_better = it->prompt.tokens.size() < it_best->prompt.tokens.size();
+            }
+        }
+
+        if (is_better) {
+            n_reuse_best = n_reuse_cur;
+            lcp_best     = lcp_cur;
+            is_copy_best = is_copy;
 
             it_best = it;
         }
     }
 
+    return it_best;
+}
+
+bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tokens_new, llama_context * ctx_tgt, llama_context * ctx_dft, int32_t id_slot, int32_t n_swa) {
+    const int32_t n_reuse_slot = prompt.n_reuse(tokens_new, n_swa, llama_memory_seq_pos_min(llama_get_memory(ctx_tgt), id_slot));
+
+    SRV_TRC(" - looking for better prompt, base n_reuse = %d\n", n_reuse_slot);
+
+    const auto it_best = find(tokens_new, n_swa, n_reuse_slot, prompt.tokens.get_common_prefix(tokens_new));
+
     if (it_best != states.end()) {
-        SRV_TRC(" - found better prompt with f_keep = %.3f, f_sim = %.3f\n", f_keep_best, f_sim_best);
+        const int   lcp_best    = it_best->prompt.tokens.get_common_prefix(tokens_new);
+        const float f_keep_best = float(lcp_best) / it_best->prompt.tokens.size();
+
+        // don't trash the prompt of another chat, or a large prompt that is mostly not used
+        const bool is_move = it_best->prompt.is_same_chat(lcp_best) && f_keep_best >= 0.25f;
+
+        SRV_TRC(" - found better prompt with f_keep = %.3f, n_tokens = %d, %s\n", f_keep_best, it_best->prompt.n_tokens(), is_move ? "moving" : "copying");
 
         {
             auto & data = it_best->data.main;
@@ -230,9 +267,6 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
 
                     return false;
                 }
-
-                data.clear();
-                data.shrink_to_fit();
             }
         }
 
@@ -243,9 +277,13 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
             SRV_DBG("%s", "__TEST_TAG_PROMPT_CACHE_FULL_RESTORE__\n");
         }
 
-        prompt = std::move(it_best->prompt);
+        if (is_move) {
+            prompt = std::move(it_best->prompt);
 
-        states.erase(it_best);
+            states.erase(it_best);
+        } else {
+            prompt = it_best->prompt.clone();
+        }
     }
 
     return true;
@@ -343,7 +381,7 @@ server_slot_plan server_slot_sched::select(const std::vector<server_slot_info> &
         if (ret) {
             // a busy slot is returned untouched, the caller defers the task
             if (ret->is_processing) {
-                return { ret->id, false };
+                return { ret->id, false, -1 };
             }
 
             SLT_INF(*ret, "selected slot by id (%d)\n", task.id_slot);
@@ -388,15 +426,29 @@ server_slot_plan server_slot_sched::select(const std::vector<server_slot_info> &
         }
 
         if (ret != nullptr) {
+            const bool is_same_chat = !has_prompt_cache || ret->prompt->is_same_chat(ret->prompt->tokens.get_common_prefix(task.tokens));
+
             const float f_keep = (f_sim_best*task.tokens.size()) / ret->prompt->tokens.size();
+
+            // another chat with the same beginning: leave it alone if there is a second slot
+            if (task.id_slot == -1 && !is_same_chat && !task.is_stateless()) {
+                const auto * free_slot = get_free_slot_infos(slots, 1, -1)[0];
+
+                if (free_slot != ret) {
+                    SLT_INF(*free_slot, "selected slot by LRU, the chat in slot %d has the same beginning, f_sim_best = %.3f, f_keep = %.3f\n",
+                            ret->id, f_sim_best, f_keep);
+
+                    return { free_slot->id, true, ret->id };
+                }
+            }
 
             if (task.id_slot == -1) {
                 SLT_INF(*ret, "selected slot by LCP similarity, f_sim_best = %.3f (> %.3f thold), f_keep = %.3f\n",
                         f_sim_best, slot_prompt_similarity, f_keep);
             }
 
-            // if we are about to lose a large portion of the existing context - save it in the prompt cache
-            if (f_keep < 0.5f) {
+            // if we are about to lose another chat or a large portion of the existing context - save it in the prompt cache
+            if (!is_same_chat || f_keep < 0.5f) {
                 update_cache = true;
             }
         }
@@ -422,5 +474,5 @@ server_slot_plan server_slot_sched::select(const std::vector<server_slot_info> &
     // cache prompts only for the tasks that reuse them
     update_cache = update_cache && !task.is_stateless();
 
-    return { ret->id, update_cache };
+    return { ret->id, update_cache, -1 };
 }
