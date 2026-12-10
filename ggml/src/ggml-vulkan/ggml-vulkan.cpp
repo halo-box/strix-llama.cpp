@@ -3780,6 +3780,21 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
             }
         }
     }
+    // full-F32 f32 x f32 GEMM for MUL_MATs whose sources are marked GGML_PREC_F32 (ggml_vk_mm_wants_fp32): the scalar shader with
+    // F32 shared memory, never the f16-staging subgroup or cooperative-matrix GEMMs. Scalar warptiles of the non-coopmat path,
+    // because the coopmat path sets TM/TN/TK to the matrix shape. Without fp16 the plain f32 GEMM is already this shader.
+    if (device->fp16 && !device->coopmat2) {
+        vk_matmul_pipeline_key kf{GGML_TYPE_F32, GGML_TYPE_F32, false, false};
+        kf.fp32 = true;
+        const std::vector<vk_tile_config> tc_fp32 = {
+            {{ subgroup_size_32, 32,  32, 16, s_warptile_wm_8, 32, 2, 2, 2, 1, subgroup_size_8 }, { 32,  32, 1 },  32},
+            {{ 128,              64,  64, 16, mm_warp_8,       32, 2, 4, 2, 1, mm_warp_8 },       { 64,  64, 1 },  64},
+            {{ 128,             128, 128, 16, mm_warp_8 * 2,   64, 2, 4, 4, 1, mm_warp_8 },       { 128, 128, 1 }, 128},
+        };
+        create_mm_pipelines(kf, tc_fp32, "matmul_f32_f32_full", matmul_f32_f32_fp32_len, matmul_f32_f32_fp32_data,
+            sizeof(vk_mat_mat_push_constants), 3,
+            [](const std::vector<uint32_t>& wt, bool a) { std::vector<uint32_t> spec = wt; spec.push_back(a ? 1u : 0u); return spec; });
+    }
 #undef FOR_EACH_LUT_TYPE
 #undef FOR_EACH_LUT_TYPE_NONFP4
 #undef FOR_EACH_ROCMFPX_TYPE
@@ -7742,6 +7757,21 @@ static bool ggml_vk_get_mul_mat_mat_f16acc(ggml_backend_vk_context * ctx, ggml_t
     return ctx->device->fp16 && prec_allows_f16;
 }
 
+// ggml_prec_set_src(dst, GGML_PREC_F32, 1) on an f32 x f32 MUL_MAT: B may not be converted below F32, which rules out the
+// f16-staging subgroup GEMMs and the cooperative-matrix GEMMs (f16 operands); the full-F32 GEMM runs instead.
+static bool ggml_vk_mm_wants_fp32(const ggml_tensor * dst) {
+    return dst->op == GGML_OP_MUL_MAT && dst->src[0]->type == GGML_TYPE_F32 && dst->src[1]->type == GGML_TYPE_F32 &&
+           ggml_prec_get_src(dst, 1) == GGML_PREC_F32;
+}
+
+// whether the backend can honor an F32 mark on src1 of op (supports_op): a dense f32 x f32 MUL_MAT whose A every route reads in
+// place or copies as F32. The mat-vec routes copy a strided A or B as F32; the GEMM stages a strided B as F32 but dequantizes a
+// strided A to F16, so a non-dim01-contiguous A is refused. coopmat2 devices build no full-F32 GEMM.
+static bool ggml_vk_mm_fp32_ok(const vk_device & device, const ggml_tensor * op) {
+    return op->op == GGML_OP_MUL_MAT && ggml_prec_get_src(op, 1) == GGML_PREC_F32 && op->src[0]->type == GGML_TYPE_F32 &&
+           op->src[1]->type == GGML_TYPE_F32 && !device->coopmat2 && ggml_vk_dim01_contiguous(op->src[0]);
+}
+
 static const std::vector<vk_matmul_pipeline_pair>* ggml_vk_get_mul_mat_mat_pipeline_map(
         ggml_backend_vk_context * ctx, ggml_type src0_type, ggml_type src1_type, ggml_prec prec, bool mul_mat_id = false, bool d16 = false, bool glu = false,
         bool hcmix = false) {
@@ -8348,7 +8378,11 @@ static void ggml_vk_mul_mat_q_f16(ggml_backend_vk_context * ctx, vk_context& sub
     // coopmat shaders are fast enough that memory bandwidth reduction from f16 activations helps
     const bool prefer_f16_b = is_coopmat && ggml_is_quantized(src0->type) && src1->type == GGML_TYPE_F32;
 
-    const ggml_type y_kernel_type = ggml_vk_mul_mat_b_type(ctx, src0->type, src1, f16_type,
+    // an F32-marked f32 x f32 MUL_MAT (ggml_vk_mm_wants_fp32) keeps B in F32 whatever its strides: a non-contiguous B is staged
+    // as F32, never as F16, so the full-F32 GEMM below takes it
+    const bool fp32_marked = !d16 && !hcm && ggml_vk_mm_wants_fp32(dst);
+    const ggml_type y_kernel_type = fp32_marked ? GGML_TYPE_F32 :
+                                    ggml_vk_mul_mat_b_type(ctx, src0->type, src1, f16_type,
                                         ggml_prec_get_acc(dst), false, can_quantize_y, prefer_f16_b);
     // an f16 output and the HC_UP_MIX epilogue exist only on the int8 MMQ path; every fallback below would write f32 into the f16 buffer
     GGML_ASSERT(!(d16 || hcm) || y_kernel_type == GGML_TYPE_Q8_1 || (hc_dq8 && y_kernel_type == GGML_TYPE_F16));
@@ -8370,6 +8404,22 @@ static void ggml_vk_mul_mat_q_f16(ggml_backend_vk_context * ctx, vk_context& sub
     }
 
     GGML_ASSERT(mmp_map != nullptr);
+
+    if (fp32_marked) {
+        // supports_op admits the mark only with a dim01-contiguous A (ggml_vk_mm_fp32_ok), so A is read in place; without fp16
+        // every f32 GEMM is the full-F32 shader and no fp32 key is built
+        bool full = !ctx->device->fp16;
+        vk_matmul_pipeline_key kf{GGML_TYPE_F32, GGML_TYPE_F32, false, false};
+        kf.fp32 = true;
+        auto itf = ctx->device->pipeline_matmul.find(kf);
+        if (!qx_needs_dequant && itf != ctx->device->pipeline_matmul.end() && !itf->second.empty()) {
+            mmp_map = &itf->second;
+            full = true;
+        }
+        GGML_ASSERT(full && "an F32-marked MUL_MAT reached a GEMM that stages its operands below F32");
+        ggml_vk_path_census_add("MUL_MAT_F32_FULL");
+        ggml_vk_path_census_add(y_needs_reformat ? "MUL_MAT_F32_GEMM_B_STAGED" : "MUL_MAT_F32_GEMM_B_DIRECT");
+    }
 
     const uint32_t kalign = quantize_y ? 1 : ggml_vk_guess_matmul_pipeline_align_map(ctx, *mmp_map, ne01, ne11, false);
     const uint32_t kpad = quantize_y ? 0 : ggml_vk_align_size(ne10, kalign);
@@ -8842,6 +8892,10 @@ static void ggml_vk_mul_mat_vec_q_f16_cols(ggml_backend_vk_context * ctx, vk_con
 
     const bool qx_needs_dequant = x_non_contig;
     const bool qy_needs_dequant = !quantize_y && ((src1->type != GGML_TYPE_F16 && !f16_f32_kernel) || y_non_contig);
+    if (ggml_vk_mm_wants_fp32(dst)) {
+        // F32-marked f32 x f32 (ggml_vk_mm_wants_fp32): the F32 mat-vec, a strided A or B copied as F32
+        ggml_vk_path_census_add(!quantize_y && y_kernel_type == GGML_TYPE_F32 && src0->type == GGML_TYPE_F32 ? "MUL_MAT_F32_VEC" : "MUL_MAT_F32_VEC_LOW");
+    }
 
     // Not implemented
     GGML_ASSERT(y_non_contig || !qy_needs_dequant);  // NOLINT
@@ -9707,7 +9761,8 @@ static int ggml_vk_match_qsa_score(const ggml_backend_vk_context * ctx, const st
         return 0;
     }
     const ggml_tensor * mm = cgraph->nodes[node_idx];
-    if (mm->op != GGML_OP_MUL_MAT || mm->type != GGML_TYPE_F32 || !ggml_is_contiguous(mm)) {
+    // the scorer is a KHR coopmat GEMM (f16 operands): an F32-marked score stays on the full-F32 GEMM
+    if (mm->op != GGML_OP_MUL_MAT || mm->type != GGML_TYPE_F32 || !ggml_is_contiguous(mm) || ggml_vk_mm_wants_fp32(mm)) {
         return 0;
     }
     const ggml_tensor * k = mm->src[0];
@@ -23692,7 +23747,11 @@ static bool ggml_backend_vk_device_supports_op(ggml_backend_dev_t dev, const ggm
 #endif
                 }
                 if (ggml_prec_get_src(op, 1) == GGML_PREC_BF16 || ggml_prec_get_src(op, 1) == GGML_PREC_F32) {
-                    return false;
+                    // an F32 mark on a dense f32 x f32 MUL_MAT runs the full-F32 GEMM (ggml_vk_mm_wants_fp32; without fp16 every
+                    // f32 GEMM is full F32); coopmat2 devices have no such pipeline
+                    if (!ggml_vk_mm_fp32_ok(device, op)) {
+                        return false;
+                    }
                 }
                 switch (src0_type) {
                     case GGML_TYPE_F32:

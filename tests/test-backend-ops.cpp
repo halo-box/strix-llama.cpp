@@ -1442,6 +1442,7 @@ struct test_case {
     virtual bool use_weight_context() { return false; }
 
     ggml_cgraph * gf = nullptr;
+    ggml_backend_t eval_backend = nullptr; // backend1 of the running eval (test mode), for graphs that depend on it
     ggml_cgraph * gb = nullptr;
 
     static const int sentinel_size = 1024;
@@ -1534,6 +1535,7 @@ struct test_case {
                        const char *   op_names_filter,
                        printer *      output_printer) {
         mode = MODE_TEST;
+        eval_backend = backend1;
 
         ggml_init_params params = {
             /* .mem_size = */ ggml_tensor_overhead()*128 + ggml_graph_overhead(),
@@ -6936,6 +6938,15 @@ struct test_rms_norm_mix : public test_case {
         return VARS_TO_STR5(ne0, n_rows, nq, n_tokens, extra_read);
     }
 
+    void mark_f32_if_supported(ggml_tensor * t) {
+        ggml_prec_set_acc(t, GGML_PREC_F32);
+        ggml_prec_set_src(t, GGML_PREC_F32, 1);
+        if (eval_backend != nullptr && !ggml_backend_supports_op(eval_backend, t)) {
+            ggml_prec_set_acc(t, GGML_PREC_UNDEFINED);
+            ggml_prec_set_src(t, GGML_PREC_UNDEFINED, 1);
+        }
+    }
+
     test_rms_norm_mix(int64_t ne0 = 2304, int n_rows = 3, int64_t nq = 1, int64_t n_tokens = 1, bool extra_read = false)
         : ne0(ne0), n_rows(n_rows), nq(nq), n_tokens(n_tokens), extra_read(extra_read) {}
 
@@ -6955,12 +6966,112 @@ struct test_rms_norm_mix : public test_case {
         }
         ggml_tensor * query   = nq == 1 ? ggml_new_tensor_1d(ctx, GGML_TYPE_F32, ne0) : ggml_new_tensor_2d(ctx, GGML_TYPE_F32, ne0, nq);
         ggml_tensor * queries = ggml_repeat(ctx, query, ggml_new_tensor_3d(ctx, GGML_TYPE_F32, ne0, nq, n_tokens));
+        // F32 end to end where the backend supports the mark, as llama_model_inkling2::graph::mix_stacked marks it
         ggml_tensor * scores  = ggml_mul_mat(ctx, states, queries);
+        mark_f32_if_supported(scores);
         scores = ggml_soft_max_ext(ctx, scores, nullptr, 1.0f/sqrtf((float) ne0), 0.0f);
         ggml_tensor * out = ggml_mul_mat(ctx, ggml_cont(ctx, ggml_transpose(ctx, states)), scores);
+        mark_f32_if_supported(out);
         ggml_set_name(out, "out");
         outs.push_back(out);
         return out;
+    }
+};
+
+// f32 x f32 MUL_MAT marked ggml_prec_set_src(F32, 1): B may not be rounded below F32. A is +-1 along k and B is 1 +- t * 2^-12, so
+// every product sum is +-k * t * 2^-12 in F32 and exactly 0 once B is rounded to F16: any F16 staging fails with NMSE ~1.
+// b_mode 0 contiguous B, 1 permuted 3-D B ([k, 2, n] leaf seen as [k, n, 2], non-contiguous in dims 1/2), 2 row-padded B
+// (non-contiguous, padding 1000); a_mode 1 row-padded A
+// (the Vulkan backend refuses the mark there). GGML_VK_TEST_REQUIRE_MM_FP32=1 also checks the route in the dispatch census.
+struct test_mul_mat_f32_prec : public test_case {
+    const int64_t m, n, k;
+    const int     b_mode, a_mode;
+
+    std::string vars() override {
+        return VARS_TO_STR5(m, n, k, b_mode, a_mode);
+    }
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "MUL_MAT_F32_PREC";
+    }
+
+    test_mul_mat_f32_prec(int64_t m = 128, int64_t n = 64, int64_t k = 256, int b_mode = 0, int a_mode = 0)
+        : m(m), n(n), k(k), b_mode(b_mode), a_mode(a_mode) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * a_leaf = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, a_mode == 1 ? k + 32 : k, m);
+        ggml_set_name(a_leaf, "a_leaf");
+        ggml_tensor * a = a_mode == 1 ? ggml_view_2d(ctx, a_leaf, k, m, a_leaf->nb[1], 0) : a_leaf;
+        ggml_tensor * b_leaf = b_mode == 1 ? ggml_new_tensor_3d(ctx, GGML_TYPE_F32, k, 2, n) :
+                               b_mode == 2 ? ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k + 32, n) :
+                                             ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k, n);
+        ggml_set_name(b_leaf, "b_leaf");
+        ggml_tensor * b = b_mode == 1 ? ggml_permute(ctx, b_leaf, 0, 2, 1, 3) :
+                          b_mode == 2 ? ggml_view_2d(ctx, b_leaf, k, n, b_leaf->nb[1], 0) : b_leaf;
+        ggml_tensor * out = ggml_mul_mat(ctx, a, b);
+        ggml_prec_set_acc(out, GGML_PREC_F32);
+        ggml_prec_set_src(out, GGML_PREC_F32, 1);
+        ggml_set_name(out, "out");
+        return out;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        auto sk = [](int64_t kk) { return (kk & 1) ? -1.0f : 1.0f; };
+        auto sa = [&](int64_t kk, int64_t mm) { return sk(kk) * ((mm % 3 == 0) ? -1.0f : 1.0f); };
+        auto vb = [&](int64_t kk, int64_t nn) {
+            const float t = nn % 3 == 0 ? 1.0f : nn % 3 == 1 ? -1.0f : 0.5f;
+            return 1.0f + sk(kk) * t * (1.0f / 4096.0f);
+        };
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
+            const std::string name = ggml_get_name(t);
+            if (name != "a_leaf" && name != "b_leaf") {
+                continue;
+            }
+            std::vector<float> v(ggml_nelements(t), 1000.0f);
+            for (int64_t i2 = 0; i2 < t->ne[2]; ++i2) {
+                for (int64_t i1 = 0; i1 < t->ne[1]; ++i1) {
+                    for (int64_t i0 = 0; i0 < t->ne[0]; ++i0) {
+                        float & x = v[(i2 * t->ne[1] + i1) * t->ne[0] + i0];
+                        if (name == "a_leaf") {
+                            x = i0 < k ? sa(i0, i1) : 1000.0f;
+                        } else if (b_mode == 1) {
+                            x = vb(i0, i2 + 7 * i1);   // leaf [k, 2, n]: column i2 of batch i1
+                        } else if (i0 < k) {
+                            x = vb(i0, i1);
+                        }
+                    }
+                }
+            }
+            ggml_backend_tensor_set(t, v.data(), 0, ggml_nbytes(t));
+        }
+    }
+
+    // the Vulkan route: the F32 mat-vec for n = 1 (and n <= 4 with a 2-D B), the full-F32 GEMM for m, n >= 64 (B staged as F32
+    // when it is not contiguous), either otherwise; never an F16 or q8_1 B
+    bool checks_engagement() override { return true; }
+    bool verify_engagement(ggml_backend_t backend, std::string & msg) override {
+        if (!engagement_required(backend, "GGML_VK_TEST_REQUIRE_MM_FP32")) {
+            return true;
+        }
+        const bool    vec    = n == 1 || (n <= 4 && b_mode != 1);
+        const bool    gemm   = m >= 64 && n >= 64;
+        const int64_t n_vec  = dispatch_census_count(backend, "path:MUL_MAT_F32_VEC");
+        const int64_t n_low  = dispatch_census_count(backend, "path:MUL_MAT_F32_VEC_LOW");
+        const int64_t n_stg  = dispatch_census_count(backend, "path:MUL_MAT_F32_GEMM_B_STAGED");
+        const int64_t n_dir  = dispatch_census_count(backend, "path:MUL_MAT_F32_GEMM_B_DIRECT");
+        const int64_t n_gemm = n_stg + n_dir;
+        const bool ok = n_low == 0 && n_vec + n_gemm >= 1 &&
+                        (!vec  || (n_vec >= 1 && n_gemm == 0)) &&
+                        (!gemm || (n_gemm >= 1 && n_vec == 0)) &&
+                        (n_gemm == 0 || (b_mode == 0 ? n_stg == 0 : n_dir == 0));
+        if (!ok) {
+            msg = std::string("expected ") + (vec ? "F32 mat-vec" : gemm ? "full-F32 GEMM" : "F32 mat-vec or GEMM") +
+                  ": VEC " + std::to_string(n_vec) + " VEC_LOW " + std::to_string(n_low) + " GEMM_B_STAGED " + std::to_string(n_stg) +
+                  " GEMM_B_DIRECT " + std::to_string(n_dir);
+            printf("[engagement] %s ", msg.c_str());
+        }
+        return ok;
     }
 };
 
@@ -16792,6 +16903,15 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_rms_norm_mix(2304, 3, 1, n, true));
     }
     test_cases.emplace_back(new test_rms_norm_mix(1000, 3, 2, 7));
+    // F32-marked f32 x f32 MUL_MAT: mat-vec (n 1 / 4, swapped m 4) and GEMM routes, contiguous / permuted / row-padded B,
+    // and a row-padded A (refused by the Vulkan backend)
+    for (int b_mode : { 0, 1, 2 }) {
+        for (auto mn : std::vector<std::pair<int64_t, int64_t>>{ { 64, 1 }, { 64, 4 }, { 4, 64 }, { 128, 64 }, { 96, 97 } }) {
+            test_cases.emplace_back(new test_mul_mat_f32_prec(mn.first, mn.second, 256, b_mode, 0));
+        }
+    }
+    test_cases.emplace_back(new test_mul_mat_f32_prec(128, 64, 256, 0, 1));
+    test_cases.emplace_back(new test_mul_mat_f32_prec(128, 64, 256, 1, 1));
     test_cases.emplace_back(new test_autofuse_chain("bcast",  {64, 6, 4, 3}));
     test_cases.emplace_back(new test_autofuse_chain("bcast",  {10, 2, 2, 1}));
     test_cases.emplace_back(new test_autofuse_chain("repeat", {32, 5, 3, 2}));
