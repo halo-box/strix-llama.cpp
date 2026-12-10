@@ -123,7 +123,9 @@ bool ple_match_at(const ggml_cgraph * g, int i, ple_match & m) {
         }
         const ggml_tensor * v = n->src[0];
         if (v->view_offs != (size_t) T * sizeof(float) || v->ne[0] != past->ne[0] || v->ne[1] != C ||
-            v->nb[0] != sizeof(float) || !ple_f32(n) || !ggml_hrx_only_used_by(g, v, 1)) {
+            v->ne[2] != 1 || v->ne[3] != 1 || v->nb[0] != sizeof(float) ||
+            n->ne[0] != past->ne[0] * C || n->ne[1] != 1 || n->ne[2] != 1 || n->ne[3] != 1 ||
+            n->nb[0] != sizeof(float) || !ple_f32(n) || !ggml_hrx_only_used_by(g, v, 1)) {
             return false;
         }
         m.store   = n;
@@ -277,10 +279,19 @@ bool ple_match_at(const ggml_cgraph * g, int i, ple_match & m) {
     const ggml_backend_buffer_t hbuf  = hidden->view_src != nullptr ? hidden->view_src->buffer : hidden->buffer;
     const bool out_is_hidden = a2->data == hidden->data && a2b == hbuf && ggml_are_same_shape(a2, hidden) &&
                                a2->nb[0] == hidden->nb[0] && a2->nb[1] == hidden->nb[1];
+    // The fused kernel reads past and cur before it writes store. An in-place store over past is safe only
+    // when ps[1] == P: each lane then owns one channel and its rolling read of column col+1 cannot touch
+    // another lane's write. A store at any other offset would race with a later lane's tap reads.
+    if (ggml_hrx_overlap(m.store, past) &&
+        (ps[1] != past->ne[0] || m.store->data != past->data)) {
+        return false;
+    }
     if (ggml_hrx_overlap(x, past) || ggml_hrx_overlap(x, cur) || ggml_hrx_overlap(x, gated) ||
         ggml_hrx_overlap(x, hidden) || ggml_hrx_overlap(x, m.store) || ggml_hrx_overlap(x, a2) ||
         ggml_hrx_overlap(a2, past) || ggml_hrx_overlap(a2, cur) || ggml_hrx_overlap(a2, gated) ||
-        (ggml_hrx_overlap(a2, hidden) && !out_is_hidden) || ggml_hrx_overlap(a2, m.store)) {
+        (ggml_hrx_overlap(a2, hidden) && !out_is_hidden) || ggml_hrx_overlap(a2, m.store) ||
+        ggml_hrx_overlap(m.store, cur) || ggml_hrx_overlap(m.store, w) ||
+        ggml_hrx_overlap(m.store, gated) || ggml_hrx_overlap(m.store, hidden)) {
         return false;
     }
     for (const ple_tap & t : m.taps) {
@@ -332,17 +343,17 @@ bool ple_run(ggml_backend_hrx_context * ctx, const ple_match & m) {
         return false;
     }
     const std::vector<int64_t> scalars = {
-        m.C, m.C, m.P, m.dil, (int64_t) m.taps.size(), m.W,
+        m.C, m.C, m.P, m.dil, (int64_t) m.taps.size(),
         ps[0], ps[1], (int64_t) (ggml_nbytes(m.past) / 4),
         cs[1], (int64_t) (ggml_nbytes(m.cur) / 4),
         ws[0], ws[1], (int64_t) (ggml_nbytes(&wfull) / 4),
         gs[0], (int64_t) (ggml_nbytes(m.gated) / 4),
         hs[0], (int64_t) (ggml_nbytes(m.hidden) / 4),
         os[0], (int64_t) (ggml_nbytes(m.out) / 4),
-        (int64_t) (ggml_nbytes(m.x) / 4),
+        (int64_t) (ggml_nbytes(m.store) / 4),
     };
     return ggml_hrx_dispatch(ctx, ple_kernel(ctx), { m.C }, scalars,
-        { m.past, m.cur, &wfull, m.x, m.gated, m.hidden, m.out });
+        { m.past, m.cur, &wfull, m.store, m.gated, m.hidden, m.out });
 }
 
 } // namespace
@@ -356,9 +367,9 @@ int ggml_hrx_fuse_ple_conv_dilated(ggml_backend_hrx_context * ctx, const ggml_cg
         return ple_kernel(ctx) != nullptr ? m.last : -1;
     }
     ctx->cur_node = cgraph->nodes[i];
-    const std::vector<const ggml_tensor *> writes = { m.x, m.store, m.out };
+    const std::vector<const ggml_tensor *> writes = { m.store, m.out };
     ctx->dispatch_writes = &writes;
-    const bool ok = ple_run(ctx, m) && ggml_hrx_op_cpy(ctx, m.store);
+    const bool ok = ple_run(ctx, m);
     ctx->dispatch_writes = nullptr;
     if (!ok) {
         GGML_ABORT("%s: failed to run nodes %d..%d (%s)", __func__, i, m.last, cgraph->nodes[i]->name);
