@@ -12420,7 +12420,11 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
     // Selected-key attention (src[6]) may name any cell, so masked keys must not leak NaN/inf from V; dense
     // attention relies on the KV cache zeroing freed cells. GGML_VK_FA_NAN_SAFE=1 also protects unified multi-sequence caches.
     static const bool fa_nan_safe_all = [] { const char * e = getenv("GGML_VK_FA_NAN_SAFE"); return e && atoi(e) != 0; }();
-    const bool nan_safe_v = mask != nullptr && (dst->src[6] != nullptr || fa_nan_safe_all);
+    // GGML_HINT_EXACT_BATCH (a verify batch, and the one-token decode it must match, which the model hints too) also zeroes V
+    // for the keys a query cannot see: the coopmat1 P x V product does not return the same bits when the hidden V rows differ,
+    // although P is 0 there (gfx1151 / RADV, test-fa-verify-rows), and those slots hold later draft tokens in the batch but
+    // other data in a decode.
+    const bool nan_safe_v = mask != nullptr && (dst->src[6] != nullptr || fa_nan_safe_all || ggml_vk_flash_attn_exact_batch(dst));
 
     const bool radv_rdna3 = ctx->device->driver_id == vk::DriverId::eMesaRadv &&
                             ctx->device->architecture == vk_device_architecture::AMD_RDNA3;
