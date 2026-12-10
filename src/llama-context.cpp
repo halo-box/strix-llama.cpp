@@ -4795,7 +4795,19 @@ size_t llama_context::state_seq_save_file(llama_seq_id seq_id, const char * file
     return res;
 }
 
+// a seq_cp() between streams copies the K/V rows at the next memory update: do it before a state reads or writes them
+void llama_context::state_flush(llama_state_seq_flags flags) {
+    // without SWA a partial state has no K/V rows
+    if ((flags & LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) && model.hparams.swa_type == LLAMA_SWA_TYPE_NONE) {
+        return;
+    }
+
+    memory_update(false);
+}
+
 size_t llama_context::state_write_data(llama_io_write_i & io) {
+    state_flush(0);
+
     LLAMA_LOG_DEBUG("%s: writing state\n", __func__);
 
     // write model info
@@ -4816,6 +4828,8 @@ size_t llama_context::state_write_data(llama_io_write_i & io) {
 }
 
 size_t llama_context::state_read_data(llama_io_read_i & io) {
+    state_flush(0);
+
     LLAMA_LOG_DEBUG("%s: reading state\n", __func__);
 
     // read model info
@@ -4842,6 +4856,8 @@ size_t llama_context::state_read_data(llama_io_read_i & io) {
 }
 
 size_t llama_context::state_seq_write_data(llama_io_write_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) {
+    state_flush(flags);
+
     if (memory) {
         memory->state_write(io, seq_id, flags);
     }
@@ -4850,6 +4866,8 @@ size_t llama_context::state_seq_write_data(llama_io_write_i & io, llama_seq_id s
 }
 
 size_t llama_context::state_seq_read_data(llama_io_read_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) {
+    state_flush(flags);
+
     if (memory) {
         memory->state_read(io, seq_id, flags);
     }

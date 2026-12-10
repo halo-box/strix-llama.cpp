@@ -7,6 +7,11 @@
 #include "llama.h"
 #include "llama-cpp.h"
 #include "../src/llama-ext.h"
+#include "../src/llama-kv-cache.h"
+#include "../src/llama-kv-cache-iswa.h"
+#include "../src/llama-memory-hybrid.h"
+#include "../src/llama-memory-hybrid-idx.h"
+#include "../src/llama-memory-recurrent.h"
 
 #include <algorithm>
 #include <array>
@@ -183,6 +188,7 @@ static void usage(char ** argv) {
     LOG("  --qwen4exp-merged       Test that a Qwen4Exp file with merged shared-input weights gives the logits of the separate weights\n");
     LOG("  --qwen35-merged         The same for a Qwen3.5 file\n");
     LOG("  --kv-shift               Check K-shift against a decode at the shifted positions (CPU only)\n");
+    LOG("  --seq-fork               Check a rollback after seq_cp to another stream against a rollback in place (CPU only)\n");
     LOG("  -h, --help               Show this help message\n\n");
     LOG("Examples:\n");
     LOG("  %s\n", argv[0]);
@@ -2135,6 +2141,250 @@ static int test_kv_shift(const std::string & arch_filter, const size_t seed, con
     return n_failed == 0 ? 0 : 1;
 }
 
+static std::vector<const llama_kv_cache *> get_kv_caches(llama_memory_t mem) {
+    if (const auto * kv = dynamic_cast<const llama_kv_cache *>(mem)) {
+        return { kv };
+    }
+    if (const auto * iswa = dynamic_cast<const llama_kv_cache_iswa *>(mem)) {
+        return { iswa->get_base(), iswa->get_swa() };
+    }
+    if (const auto * hybrid = dynamic_cast<const llama_memory_hybrid *>(mem)) {
+        std::vector<const llama_kv_cache *> res = { hybrid->get_mem_attn() };
+        if (const auto * idx = dynamic_cast<const llama_memory_hybrid_idx *>(mem)) {
+            if (idx->get_mem_idx()) {
+                res.push_back(idx->get_mem_idx());
+            }
+        }
+        return res;
+    }
+    return {};
+}
+
+// a free cell must be zero, see llama_kv_cache::zero_rows()
+static bool free_rows_are_zero(llama_memory_t mem, llama_seq_id seq_id) {
+    for (const auto * kv : get_kv_caches(mem)) {
+        const auto & cells = kv->get_cells(seq_id);
+
+        for (const uint32_t il : kv->get_layer_ids()) {
+            const ggml_tensor * t = kv->get_k_storage(il);
+
+            std::vector<uint8_t> row(t->nb[1]);
+            for (uint32_t i = 0; i < kv->get_size(); i++) {
+                if (!cells.is_empty(i)) {
+                    continue;
+                }
+                ggml_backend_tensor_get(t, row.data(), kv->get_stream(seq_id)*t->nb[2] + i*t->nb[1], row.size());
+                if (!std::all_of(row.begin(), row.end(), [](uint8_t b) { return b == 0; })) {
+                    return false;
+                }
+            }
+        }
+    }
+    return true;
+}
+
+static const llama_memory_recurrent * get_recurrent(llama_memory_t mem) {
+    if (const auto * hybrid = dynamic_cast<const llama_memory_hybrid *>(mem)) {
+        return hybrid->get_mem_recr();
+    }
+    return dynamic_cast<const llama_memory_recurrent *>(mem);
+}
+
+// a copy of a sequence in another stream, rolled back to an earlier position, must continue like the source rolled back in place
+static int test_seq_fork(const std::string & arch_filter, const size_t seed, const float stdev, int verbosity) {
+    struct user_data_t {
+        struct { ggml_log_callback callback; void * user_data; } log_old;
+        int verbosity;
+    } ud;
+    llama_log_get(&ud.log_old.callback, &ud.log_old.user_data);
+    ud.verbosity = verbosity;
+    llama_log_set([](ggml_log_level level, const char * text, void * user_data) {
+        const user_data_t * ud = (const user_data_t *) user_data;
+        if (common_log_get_verbosity_thold() <= ud->verbosity || level == GGML_LOG_LEVEL_ERROR) {
+            ud->log_old.callback(level, text, ud->log_old.user_data);
+        }
+    }, &ud);
+
+    const int n_keep = 21; // the position to go back to
+    const int n_tail = 14;
+
+    size_t n_tests  = 0;
+    size_t n_failed = 0;
+
+    for (const llm_arch & arch : { LLM_ARCH_LLAMA, LLM_ARCH_GEMMA3, LLM_ARCH_MAMBA, LLM_ARCH_QWEN35, LLM_ARCH_QWEN4EXP }) {
+        if (!arch_matches(arch_filter, arch)) {
+            continue;
+        }
+        const bool moe = moe_mandatory(arch);
+
+        gguf_context_ptr gguf_ctx = get_gguf_ctx(arch, moe);
+        llama_model_ptr  model    = get_model(gguf_ctx.get(), nullptr, seed, stdev, {});
+
+        const uint32_t n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(model.get()));
+
+        const auto decode = [&](llama_context * ctx, llama_seq_id seq_id, int p0, int n, int salt) {
+            common_batch batch(ctx);
+            for (int i = 0; i < n; i++) {
+                batch.add((7*(p0 + i) + 13*salt + 1) % n_vocab, p0 + i, seq_id, i == n - 1);
+            }
+            if (llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch.get())) {
+                throw std::runtime_error("failed to decode batch");
+            }
+            const float * logits = llama_get_logits_ith(ctx, -1);
+            return std::vector<float>(logits, logits + n_vocab);
+        };
+
+        const auto get_state = [](llama_context * ctx, llama_seq_id seq_id, llama_state_seq_flags flags) {
+            std::vector<uint8_t> data(llama_state_seq_get_size_ext(ctx, seq_id, flags));
+            GGML_ASSERT(llama_state_seq_get_data_ext(ctx, data.data(), data.size(), seq_id, flags) == data.size());
+            return data;
+        };
+
+        const auto set_state = [](llama_context * ctx, llama_seq_id seq_id, const std::vector<uint8_t> & data, llama_state_seq_flags flags) {
+            GGML_ASSERT(llama_state_seq_set_data_ext(ctx, data.data(), data.size(), seq_id, flags) == data.size());
+        };
+
+        // start sequence 0 as a copy of sequence 3 that leaves its recurrent state in the cell of sequence 3
+        const auto start_moved = [&](llama_context * ctx, int n) {
+            llama_memory_t mem = llama_get_memory(ctx);
+
+            decode(ctx, 3, 0, n, 0);
+            llama_memory_seq_cp(mem, 3, 0, -1, -1);
+            decode(ctx, 3, n, 1, 4);
+
+            const auto * recr = get_recurrent(mem);
+            GGML_ASSERT(!recr || recr->cells[0].tail != 0);
+        };
+
+        for (const bool moved : { false, true }) {
+            if (moved && !llama_model_is_recurrent(model.get()) && !llama_model_is_hybrid(model.get())) {
+                continue;
+            }
+            const char * suffix = moved ? ", moved" : "";
+
+            std::vector<float> ref;
+
+            // what happens between the copy and the next decode
+            for (const char * mode : { "in place", "copy", "copy, source changes", "copy, source restored", "copy, saved" }) {
+                llama_context_params cparams = llama_context_default_params();
+                cparams.n_ctx           = 256;
+                cparams.n_seq_max       = 4;
+                cparams.kv_unified      = false;
+                cparams.n_threads       = 4;
+                cparams.n_threads_batch = 4;
+                llama_context_ptr ctx(llama_init_from_model(model.get(), cparams));
+                GGML_ASSERT(ctx);
+
+                llama_memory_t mem = llama_get_memory(ctx.get());
+
+                const std::string m = mode;
+
+                decode(ctx.get(), 2, 0, 9, 3);
+                const auto other = get_state(ctx.get(), 2, 0);
+
+                // the destination held another sequence before
+                decode(ctx.get(), 1, 0, 40, 2);
+                if (moved) {
+                    start_moved(ctx.get(), 9);
+                    decode(ctx.get(), 0, 9, n_keep - 9, 0);
+                } else {
+                    decode(ctx.get(), 0, 0, n_keep, 0);
+                }
+                const auto ckpt = get_state(ctx.get(), 0, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+                decode(ctx.get(), 0, n_keep, n_tail, 0);
+
+                llama_seq_id seq_id = 0;
+                if (m != "in place") {
+                    seq_id = 1;
+                    GGML_ASSERT(llama_memory_seq_rm(mem, 1, -1, -1));
+                    llama_memory_seq_cp(mem, 0, 1, -1, -1);
+                }
+                if (m == "copy, source changes") {
+                    GGML_ASSERT(llama_memory_seq_rm(mem, 0, -1, -1));
+                }
+                if (m == "copy, source restored") {
+                    set_state(ctx.get(), 0, other, 0);
+                }
+                if (m == "copy, saved") {
+                    const auto data = get_state(ctx.get(), 1, 0);
+                    seq_id = 2;
+                    set_state(ctx.get(), 2, data, 0);
+                }
+                set_state(ctx.get(), seq_id, ckpt, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+                GGML_ASSERT(llama_memory_seq_rm(mem, seq_id, n_keep, -1));
+
+                const auto logits = decode(ctx.get(), seq_id, n_keep, 3, 1);
+
+                bool ok = true;
+                if (m == "in place") {
+                    ref = logits;
+                } else {
+                    ok = logits == ref;
+                }
+
+                ok = ok && free_rows_are_zero(mem, seq_id);
+
+                n_tests++;
+                n_failed += !ok;
+                LOG("%12s | %-35s | %s\n", llama_arch_name(arch), (m + suffix).c_str(), ok ? "\033[1;32mOK\033[0m" : "\033[1;31mFAIL\033[0m");
+            }
+
+            // the source has dropped its last tokens, e.g. a rejected draft, and the recurrent state is not rolled back yet
+            ref.clear();
+            for (const char * mode : { "rollback in place", "rollback, copy", "rollback, copy, source first" }) {
+                llama_context_params cparams = llama_context_default_params();
+                cparams.n_ctx           = 256;
+                cparams.n_seq_max       = 4;
+                cparams.n_rs_seq        = 3;
+                cparams.kv_unified      = false;
+                cparams.n_threads       = 4;
+                cparams.n_threads_batch = 4;
+                llama_context_ptr ctx(llama_init_from_model(model.get(), cparams));
+                GGML_ASSERT(ctx);
+
+                llama_memory_t mem = llama_get_memory(ctx.get());
+
+                const std::string m = mode;
+
+                if (moved) {
+                    start_moved(ctx.get(), n_keep - 1);
+                } else {
+                    decode(ctx.get(), 0, 0, n_keep - 1, 0);
+                }
+                decode(ctx.get(), 0, n_keep - 1, 4, 0);
+                if (!llama_memory_seq_rm(mem, 0, n_keep + 1, -1)) {
+                    break; // no snapshots to roll back to
+                }
+
+                llama_seq_id seq_id = 0;
+                if (m != "rollback in place") {
+                    seq_id = 1;
+                    llama_memory_seq_cp(mem, 0, 1, -1, -1);
+                }
+                if (m == "rollback, copy, source first") {
+                    decode(ctx.get(), 0, n_keep + 1, 2, 2);
+                }
+
+                const auto logits = decode(ctx.get(), seq_id, n_keep + 1, 3, 1);
+
+                const bool ok = ref.empty() || logits == ref;
+                if (ref.empty()) {
+                    ref = logits;
+                }
+
+                n_tests++;
+                n_failed += !ok;
+                LOG("%12s | %-35s | %s\n", llama_arch_name(arch), (m + suffix).c_str(), ok ? "\033[1;32mOK\033[0m" : "\033[1;31mFAIL\033[0m");
+            }
+        }
+    }
+
+    LOG("Summary: %zu test(s) executed, %zu failed\n", n_tests, n_failed);
+
+    llama_log_set(ud.log_old.callback, ud.log_old.user_data);
+    return n_failed == 0 ? 0 : 1;
+}
+
 int main(int argc, char ** argv) {
     // init the logger at max verbosity. filter with a custom callback respecting the user-configure verbosity
     common_log_set_verbosity_thold(LOG_LEVEL_DEBUG);
@@ -2153,6 +2403,7 @@ int main(int argc, char ** argv) {
     bool qwen4exp_merged = false;
     bool qwen35_merged = false;
     bool kv_shift = false;
+    bool seq_fork = false;
 
     int verbosity = LOG_LEVEL_ERROR;
 
@@ -2230,6 +2481,8 @@ int main(int argc, char ** argv) {
             }
         } else if (strcmp(argv[i], "--kv-shift") == 0) {
             kv_shift = true;
+        } else if (strcmp(argv[i], "--seq-fork") == 0) {
+            seq_fork = true;
         } else {
             LOG_ERR("%s: unknown argument: %s\n", __func__, argv[i]);
             usage(argv);
@@ -2263,6 +2516,9 @@ int main(int argc, char ** argv) {
         }
         if (kv_shift) {
             return test_kv_shift(arch_filter, seed, stdev, verbosity);
+        }
+        if (seq_fork) {
+            return test_seq_fork(arch_filter, seed, stdev, verbosity);
         }
         return test_backends(arch_filter, seed, stdev, verbosity, target_backend);
     } catch (const std::exception & err) {
