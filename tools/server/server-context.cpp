@@ -4286,6 +4286,11 @@ private:
             }
         });
 
+        // add the sampled tokens in slot id order: with split streams (no -kvu) a ubatch only takes consecutive rising
+        // seq ids (llama_batch_allocr::split_equal), and iterate() puts parents before children, so e.g. a parent in
+        // slot 1 with children in slots 0, 2, 3 would otherwise decode as two ubatches {1,2,3} + {0} every step
+        std::sort(generating.begin(), generating.end(), [](const server_slot * a, const server_slot * b) { return a->id < b->id; });
+
         // generate the actual drafts (if any)
         if (!drafting.empty()) {
             queue_tasks.yield_to_queue([&]() {
