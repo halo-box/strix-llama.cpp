@@ -1147,6 +1147,27 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
     res->t_logits = cur;
 
     ggml_build_forward_expand(gf, cur);
+
+    // With an MTP head loaded, a batch of 2..16 tokens that all output logits is a draft verification: every row must
+    // equal the one-token result, or the accepted text depends on the draft width. Mark the matrix products and the
+    // attention GGML_HINT_EXACT_BATCH, so a backend that honours it computes each row as it computes one token.
+    // A short prompt tail outputs one row and is left alone, so it computes as it does without the head.
+    // A one-token step with the head loaded hints only its attention: the decode the verify rows must match.
+    if (cparams.embeddings_nextn && n_tokens <= 16 && (int64_t) n_outputs == n_tokens) {
+        for (int i = 0; i < ggml_graph_n_nodes(gf); ++i) {
+            ggml_tensor * node = ggml_graph_node(gf, i);
+            if (n_tokens == 1 && node->op != GGML_OP_FLASH_ATTN_EXT) {
+                continue;
+            }
+            switch (node->op) {
+                // a product that already carries a hint (the Hadamard rotation of a quantized KV cache) keeps its own kernel
+                case GGML_OP_MUL_MAT:        if (node->op_params[1] == GGML_HINT_NONE) { ggml_mul_mat_set_hint(node, GGML_HINT_EXACT_BATCH); } break;
+                case GGML_OP_MUL_MAT_ID:     if (node->op_params[1] == GGML_HINT_NONE) { ggml_mul_mat_id_set_hint(node, GGML_HINT_EXACT_BATCH); } break;
+                case GGML_OP_FLASH_ATTN_EXT: ggml_flash_attn_ext_set_hint(node, GGML_HINT_EXACT_BATCH); break;
+                default: break;
+            }
+        }
+    }
 }
 
 std::pair<ggml_tensor *, ggml_tensor *> llama_model_qwen4exp::graph::build_qkvz(
