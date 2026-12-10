@@ -325,6 +325,7 @@ llama_build_and_test(test-graph-src-type.cpp LINK ggml)
 # Vulkan fused-path exactness: the engagement asserts need the int8 MMQ / f16-output pipelines, which lavapipe and many
 # non-AMD devices lack, so it is not registered as a test (run it manually on a device that has the paths)
 llama_build(test-vk-exact.cpp LINK ggml)
+llama_build(test-fa-verify-rows.cpp LINK ggml)
 llama_build_and_test(test-spec-mtp-pcum.cpp)
 llama_build_and_test(test-draft-vocab.cpp)
 llama_build_and_test(
