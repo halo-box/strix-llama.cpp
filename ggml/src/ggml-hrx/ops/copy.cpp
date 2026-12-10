@@ -1,6 +1,7 @@
 #include "ggml-hrx-ops.h"
 
 #include <climits>
+#include <cstdint>
 #include <cstdlib>
 #include <cstring>
 #include <string>
@@ -46,6 +47,46 @@ static bool ggml_hrx_launch_strides(const ggml_tensor * t, int64_t s[GGML_MAX_DI
     return true;
 }
 
+// The rows kernel copies a strided F32 source row into a flat or strided F32 destination row. It needs unit inner
+// strides, no src/dst overlap and a destination row stride that covers the source row width.
+static bool ggml_hrx_cpy_rows_ok(const ggml_tensor * src, const ggml_tensor * dst,
+                                 const int64_t ss[GGML_MAX_DIMS], const int64_t ts[GGML_MAX_DIMS], int64_t * t_row) {
+    if (src->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32 || !ggml_hrx_fits_i32(src) || !ggml_hrx_fits_i32(dst)) {
+        return false;
+    }
+    if (ggml_nelements(src) != ggml_nelements(dst) || src->ne[2] != 1 || src->ne[3] != 1 ||
+        dst->ne[2] != 1 || dst->ne[3] != 1 || src->ne[0] < 4 || src->ne[1] < 1) {
+        return false;
+    }
+    if (ss[0] != 1 || ts[0] != 1 || ss[1] < src->ne[0]) {
+        return false;
+    }
+    // A flat destination has ne[1] == 1 and its row stride is the source row width.
+    if (dst->ne[1] == 1) {
+        *t_row = src->ne[0];
+    } else if (dst->ne[0] == src->ne[0] && dst->ne[1] == src->ne[1] && ts[1] >= src->ne[0]) {
+        *t_row = ts[1];
+    } else {
+        return false;
+    }
+    const int64_t s_span = (int64_t) (ggml_nbytes(src) / sizeof(float));
+    const int64_t t_span = (int64_t) (ggml_nbytes(dst) / sizeof(float));
+    if ((src->ne[1] - 1) * ss[1] + src->ne[0] > s_span || (src->ne[1] - 1) * *t_row + src->ne[0] > t_span) {
+        return false;
+    }
+    const uintptr_t s_lo = (uintptr_t) src->data;
+    const uintptr_t t_lo = (uintptr_t) dst->data;
+    const uintptr_t s_hi = s_lo + (uintptr_t) ggml_nbytes(src);
+    const uintptr_t t_hi = t_lo + (uintptr_t) ggml_nbytes(dst);
+    if (s_hi < s_lo || t_hi < t_lo) {
+        return false;
+    }
+    if (s_lo < t_hi && t_lo < s_hi) {
+        return s_lo == t_lo && ss[1] == *t_row;
+    }
+    return true;
+}
+
 bool ggml_hrx_supports_cpy(const ggml_hrx_device_context * dev, const ggml_tensor * op) {
     GGML_UNUSED(dev);
     const ggml_tensor * src = op->src[0];
@@ -83,6 +124,24 @@ bool ggml_hrx_op_cpy(ggml_backend_hrx_context * ctx, const ggml_tensor * node) {
     int64_t ts[GGML_MAX_DIMS];
     ggml_hrx_launch_strides(src, ss);
     ggml_hrx_launch_strides(dst, ts);
+
+    int64_t t_row = 0;
+    if (ggml_hrx_cpy_rows_ok(src, dst, ss, ts, &t_row)) {
+        const int64_t wg = ctx->device->tune->elementwise_wg_size;
+        const int64_t rows_groups = (src->ne[1] + wg - 1) / wg;
+        if (rows_groups > 0 && rows_groups <= 65535) {
+            ggml_hrx_kernel_desc desc;
+            desc.file   = "copy/cpy_f32.loom";
+            desc.symbol = "ggml_cpy_f32_rows";
+            desc.config.push_back(ggml_hrx_elementwise_wg_config(ctx->device));
+            return ggml_hrx_dispatch(ctx, ggml_hrx_get_kernel(ctx->device, desc), { rows_groups },
+                {
+                    n, rows_groups, src->ne[1], src->ne[0], ss[1], t_row,
+                    (int64_t) (ggml_nbytes(src) / sizeof(float)), (int64_t) (ggml_nbytes(dst) / sizeof(float)),
+                },
+                { src, dst });
+        }
+    }
 
     ggml_hrx_kernel_desc desc;
     desc.file   = "copy/cpy_f32.loom";

@@ -153,3 +153,69 @@ kernel.def target(@ggml_wave64) export("ggml_cpy_f32_stream") @ggml_cpy_f32_stre
   }
   kernel.return
 }
+
+kernel.def target(@ggml_wave64) export("ggml_cpy_f32_rows") @ggml_cpy_f32_rows(%groups: index) {
+  %one = index.constant 1 : index
+  %wg_size = config.get @ggml.elementwise.wg_size : index
+  kernel.launch.config workgroups(%groups, %one, %one) workgroup_size(%wg_size, %one, %one) : index
+} launch(%n_in: index, %groups_in: index, %rows_in: index, %ne0_in: index, %s1_in: index, %t1_in: index, %s_span_in: index, %t_span_in: index, %src: buffer, %dst: buffer) {
+  // The caller checks these ranges. Each lane walks rows; full groups of four use vector load/store.
+  %n = index.assume %n_in [range(%n_in, 4, 2147483644)] : index
+  %groups = index.assume %groups_in [range(%groups_in, 1, 65535)] : index
+  %rows = index.assume %rows_in [range(%rows_in, 1, 2147483647)] : index
+  %ne0 = index.assume %ne0_in [range(%ne0_in, 4, 2147483644)] : index
+  %s1 = index.assume %s1_in [range(%s1_in, 4, 2147483647)] : index
+  %t1 = index.assume %t1_in [range(%t1_in, 4, 2147483647)] : index
+  %s_span = index.assume %s_span_in [range(%s_span_in, 1, 2147483647)] : index
+  %t_span = index.assume %t_span_in [range(%t_span_in, 1, 2147483647)] : index
+  %c3 = index.constant 3 : index
+  %c4 = index.constant 4 : index
+  %zero_idx = index.constant 0 : index
+  %one = index.constant 1 : index
+  %wg_size = config.get @ggml.elementwise.wg_size : index
+  %group = kernel.workgroup.id<x> : index
+  %item = kernel.workitem.id<x> : index
+  %base = index.mul %group, %wg_size : index
+  %lane = index.add %base, %item : index
+  %lanes = index.mul %groups, %wg_size : index
+  %vecs_per_row = index.div %ne0, %c4 : index
+  %tail = index.rem %ne0, %c4 : index
+  %zero = index.constant 0 : offset
+  %src_view = buffer.view %src[%zero] : buffer -> view<[%s_span]xf32>
+  %dst_view = buffer.view %dst[%zero] : buffer -> view<[%t_span]xf32>
+  scf.for %row_raw = [%lane to %rows step %lanes] {
+    %row = index.assume %row_raw [range(%row_raw, 0, 2147483647)] : index
+    %s_base = index.mul %row, %s1 : index
+    %t_base = index.mul %row, %t1 : index
+    scf.for %k = [%zero_idx to %vecs_per_row step %one] {
+      %col = index.mul %k, %c4 : index
+      %s_off = index.add %s_base, %col : index
+      %t_off = index.add %t_base, %col : index
+      %s_last = index.add %s_off, %c3 : index
+      %t_last = index.add %t_off, %c3 : index
+      %s_ok = index.cmp ult, %s_last, %s_span : index
+      scf.if %s_ok {
+        %t_ok = index.cmp ult, %t_last, %t_span : index
+        scf.if %t_ok {
+          %x = vector.load %src_view[%s_off] : view<[%s_span]xf32> -> vector<4xf32>
+          vector.store %x, %dst_view[%t_off] : vector<4xf32>, view<[%t_span]xf32>
+        }
+      }
+    }
+    %has_tail = index.cmp ult, %zero_idx, %tail : index
+    scf.if %has_tail {
+      %tail_col = index.mul %vecs_per_row, %c4 : index
+      %s_off = index.add %s_base, %tail_col : index
+      %t_off = index.add %t_base, %tail_col : index
+      %s_ok = index.cmp ult, %s_off, %s_span : index
+      scf.if %s_ok {
+        %t_ok = index.cmp ult, %t_off, %t_span : index
+        scf.if %t_ok {
+          %x = view.load %src_view[%s_off] : view<[%s_span]xf32> -> f32
+          view.store %x, %dst_view[%t_off] : f32, view<[%t_span]xf32>
+        }
+      }
+    }
+  }
+  kernel.return
+}
