@@ -502,7 +502,7 @@ bool ggml_hrx_op_mul_mat(ggml_backend_hrx_context * ctx, const ggml_tensor * nod
 
     if (wmma && w->type == GGML_TYPE_Q8_0 && x->type == GGML_TYPE_F32 && n_batch == 1 &&
         std::strcmp(ctx->device->arch->name, "gfx1151") == 0 && w->ne[1] % 128 == 0 && w->ne[1] <= 262144 &&
-        w->ne[0] % 64 == 0 && w->ne[0] <= 65536 && x->ne[1] >= 1024 && x->ne[1] <= 1048576 &&
+        w->ne[0] % 64 == 0 && w->ne[0] <= 65536 && x->ne[1] >= 512 && x->ne[1] <= 1048576 &&
         ggml_is_contiguous(w) && ggml_is_contiguous(x) && ggml_is_contiguous(node) &&
         ggml_get_op_params_i32(node, 1) != GGML_HINT_EXACT_BATCH) {
         const char * mode = std::getenv("GGML_HRX_Q8_PREFILL_STAGE");
@@ -512,7 +512,7 @@ bool ggml_hrx_op_mul_mat(ggml_backend_hrx_context * ctx, const ggml_tensor * nod
         if (mode != nullptr && std::strcmp(mode, "bf16-k32") == 0) {
             return ggml_hrx_mul_mat_q8_staged(ctx, node, true, true);
         }
-        if (mode != nullptr && std::strcmp(mode, "f16") == 0 && x->ne[1] >= 2048 && w->ne[1] >= 2048) {
+        if (mode != nullptr && std::strcmp(mode, "f16") == 0 && x->ne[1] >= 512 && w->ne[1] >= 2048) {
             if (x->ne[1] % 256 == 0) {
                 return ggml_hrx_mul_mat_q8_staged(ctx, node, false);
             }
