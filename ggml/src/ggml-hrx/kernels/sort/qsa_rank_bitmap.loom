@@ -63,11 +63,36 @@ func.def inline @ggml_qsa_rank4(%scores: view<[%span]xf32>, %map: view<[%cells]x
   %mi = index.assume %mask_at [range(%mask_at, 0, 25165820), le(%mask_at, %mask_hi)] : index
   %ids = vector.load %map[%j] : view<[%cells]xi32> -> vector<4xi32>
   %bias = vector.load %mask[%mi] : view<[%mask_span]xf16> -> vector<4xf16>
+  %id0 = vector.extract %ids[0] : vector<4xi32> -> i32
+  %id1 = vector.extract %ids[1] : vector<4xi32> -> i32
+  %id2 = vector.extract %ids[2] : vector<4xi32> -> i32
+  %id3 = vector.extract %ids[3] : vector<4xi32> -> i32
+  %same01 = scalar.cmpi eq, %id0, %id1 : i32
+  %same02 = scalar.cmpi eq, %id0, %id2 : i32
+  %same03 = scalar.cmpi eq, %id0, %id3 : i32
+  %same12 = scalar.andi %same01, %same02 : i1
+  %uniform = scalar.andi %same12, %same03 : i1
+  %scores4 = scf.if %uniform -> (vector<4xf32>) {
+    %su = func.call @ggml_qsa_read_score(%scores, %span, %base, %blocks, %id0) : (view<[%span]xf32>, index, index, index, i32) -> (f32)
+    %vu = vector.splat %su : vector<4xf32>
+    scf.yield %vu : vector<4xf32>
+  } else {
+    %s0 = func.call @ggml_qsa_read_score(%scores, %span, %base, %blocks, %id0) : (view<[%span]xf32>, index, index, index, i32) -> (f32)
+    %s1 = func.call @ggml_qsa_read_score(%scores, %span, %base, %blocks, %id1) : (view<[%span]xf32>, index, index, index, i32) -> (f32)
+    %s2 = func.call @ggml_qsa_read_score(%scores, %span, %base, %blocks, %id2) : (view<[%span]xf32>, index, index, index, i32) -> (f32)
+    %s3 = func.call @ggml_qsa_read_score(%scores, %span, %base, %blocks, %id3) : (view<[%span]xf32>, index, index, index, i32) -> (f32)
+    %z = scalar.constant 0.0 : f32
+    %v0 = vector.splat %z : vector<4xf32>
+    %v1 = vector.insert %s0 into %v0[0] : f32, vector<4xf32>
+    %v2 = vector.insert %s1 into %v1[1] : f32, vector<4xf32>
+    %v3 = vector.insert %s2 into %v2[2] : f32, vector<4xf32>
+    %v4 = vector.insert %s3 into %v3[3] : f32, vector<4xf32>
+    scf.yield %v4 : vector<4xf32>
+  }
   %zi = scalar.constant 0 : i32
   %zeros = vector.splat %zi : vector<4xi32>
   %keys = scf.for %i = [%c0 to %c4 step %c1](%o = %zeros : vector<4xi32>) -> (vector<4xi32>) unroll {
-    %b = vector.extract %ids[%i] : vector<4xi32> -> i32
-    %v = func.call @ggml_qsa_read_score(%scores, %span, %base, %blocks, %b) : (view<[%span]xf32>, index, index, index, i32) -> (f32)
+    %v = vector.extract %scores4[%i] : vector<4xf32> -> f32
     %h = vector.extract %bias[%i] : vector<4xf16> -> f16
     %bf = scalar.extf %h : f16 to f32
     %y = scalar.addf %v, %bf : f32
