@@ -12249,11 +12249,15 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
     // (n_rows >= 64); measured neutral at shallow depth and up to ~2x at long context.
     // The scratch is bound as a single storage buffer holding K and V back to back, so the SUM of
     // the two must fit maxStorageBufferRange, not each half independently.
-    auto is_dense_kv_cache = [](const ggml_tensor * t) {
+    // Each stream (dim 3) has to be dense, the streams can be apart: a KV cache with one stream per sequence has
+    // n_kv < kv_size rows in the view. The streams are copied one by one, from descriptor offsets.
+    const uint64_t ssbo_align = ctx->device->properties.limits.minStorageBufferOffsetAlignment;
+    auto is_dense_kv_cache = [ssbo_align](const ggml_tensor * t) {
+        const uint64_t dst_stream = (uint64_t)(t->ne[0] * t->ne[1] * t->ne[2]) * sizeof(ggml_fp16_t);
         return t->nb[0] == ggml_type_size(t->type) &&
                t->nb[2] == ggml_row_size(t->type, t->ne[0]) &&
                t->nb[1] == t->nb[2] * t->ne[2] &&
-               (t->ne[3] == 1 || t->nb[3] == t->nb[1] * t->ne[1]);
+               (t->ne[3] == 1 || (t->nb[3] % ssbo_align == 0 && dst_stream % ssbo_align == 0));
     };
     const bool k_quant = k->type != GGML_TYPE_F16 && k->type != GGML_TYPE_BF16 && k->type != GGML_TYPE_F32;
     const bool v_quant = v->type != GGML_TYPE_F16 && v->type != GGML_TYPE_BF16 && v->type != GGML_TYPE_F32;
@@ -12734,19 +12738,25 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
         }
         vk_pipeline tr_k = ctx->device->pipeline_dequant_transpose[k->type];
         vk_pipeline tr_v = ctx->device->pipeline_dequant_transpose[v->type];
-        ggml_pipeline_request_descriptor_sets(ctx, tr_k, 1);
-        ggml_pipeline_request_descriptor_sets(ctx, tr_v, 1);
+        ggml_pipeline_request_descriptor_sets(ctx, tr_k, (uint32_t)nek3);
+        ggml_pipeline_request_descriptor_sets(ctx, tr_v, (uint32_t)nev3);
         if (ctx->prealloc_x_need_sync) {
             ggml_vk_sync_buffers(ctx, subctx);
         }
         vk_subbuffer k_dst = vk_subbuffer{ ctx->prealloc_x, 0,        k_f16_sz };
         vk_subbuffer v_dst = vk_subbuffer{ ctx->prealloc_x, k_f16_sz, v_f16_sz };
-        const uint32_t k_nel = (uint32_t)ggml_nelements(k);
-        const uint32_t v_nel = (uint32_t)ggml_nelements(v);
-        { const std::vector<uint32_t> pc = { (uint32_t)HSK, (uint32_t)nek2, (uint32_t)KV, 0, k_nel };
-          ggml_vk_dispatch_pipeline(ctx, subctx, tr_k, { k_buf, k_dst }, pc, { k_nel, 1, 1 }); }
-        { const std::vector<uint32_t> pc = { (uint32_t)HSV, (uint32_t)nev2, (uint32_t)KV, 0, v_nel };
-          ggml_vk_dispatch_pipeline(ctx, subctx, tr_v, { v_buf, v_dst }, pc, { v_nel, 1, 1 }); }
+        auto copy_streams = [&](vk_pipeline & tr, const ggml_tensor * t, const vk_subbuffer & src, const vk_subbuffer & dst) {
+            const uint32_t nel = (uint32_t)(ggml_nelements(t) / t->ne[3]);
+            const uint64_t src_sz = t->ne[3] == 1 ? src.size : src.size - (t->ne[3] - 1) * t->nb[3];
+            const std::vector<uint32_t> pc = { (uint32_t)t->ne[0], (uint32_t)t->ne[2], (uint32_t)KV, 0, nel };
+            for (int64_t s = 0; s < t->ne[3]; ++s) {
+                ggml_vk_dispatch_pipeline(ctx, subctx, tr,
+                    { vk_subbuffer{ src.buffer, src.offset + s * t->nb[3], src_sz }, vk_subbuffer{ dst.buffer, dst.offset + s * nel * fp, nel * fp } },
+                    pc, { nel, 1, 1 });
+            }
+        };
+        copy_streams(tr_k, k, k_buf, k_dst);
+        copy_streams(tr_v, v, v_buf, v_dst);
         ggml_vk_sync_buffers(ctx, subctx);
         k_buf = k_dst;
         v_buf = v_dst;

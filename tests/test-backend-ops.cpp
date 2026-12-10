@@ -14182,6 +14182,41 @@ struct test_flash_attn_ext_mask_bcast : public test_flash_attn_ext {
     }
 };
 
+// K/V views of a cache with one stream per sequence: [hs, nh, n_cells, streams], kv < n_cells rows of every second stream
+struct test_flash_attn_ext_streams : public test_flash_attn_ext {
+    const int64_t n_cells;
+
+    test_flash_attn_ext_streams(int64_t hs, int64_t nh, int64_t gqa, int64_t ns, int64_t kv, int64_t n_cells, int64_t nb, ggml_type type_KV)
+        : test_flash_attn_ext(hs, hs, nh, {gqa, ns}, kv, nb, true, false, 0, 0, GGML_PREC_F32, type_KV, type_KV, {0, 2, 1, 3}), n_cells(n_cells) {}
+
+    std::string vars() override {
+        return test_flash_attn_ext::vars() + ",n_cells=" + std::to_string(n_cells);
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        const int64_t ns = nr23[1];
+
+        ggml_tensor * q = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, hsk, nb, nh*nr23[0], ns);
+        ggml_set_name(q, "q");
+
+        ggml_tensor * kv_cur[2];
+        for (ggml_tensor *& t : kv_cur) {
+            t = ggml_new_tensor_4d(ctx, type_K, hsk, nh, n_cells, 2*ns - 1);
+            t = ggml_view_4d(ctx, t, hsk, nh, kv, ns, t->nb[1], t->nb[2], 2*t->nb[3], 0);
+            t = ggml_permute(ctx, t, 0, 2, 1, 3);
+        }
+
+        ggml_tensor * m = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, kv, nb, 1, ns);
+        ggml_set_name(m, "m");
+
+        ggml_tensor * out = ggml_flash_attn_ext(ctx, q, kv_cur[0], kv_cur[1], m, 1.0f/sqrtf(hsk), 0.0f, 0.0f);
+        ggml_prec_set_acc(out, prec);
+        ggml_set_name(out, "out");
+
+        return out;
+    }
+};
+
 // GGML_OP_FLASH_ATTN_EXT with a top-k sparse selection hint (DeepSeek V4 CSA shape).
 // The kq_mask encodes the same selection as the top_k indices, so a backend that ignores
 // the hint (CPU) computes the identical result densely — this is exactly the contract
@@ -20279,6 +20314,13 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
 
     // asymmetric head_dim (hsk != hsv) with one or both sides not 64-aligned
     test_cases.emplace_back(new test_flash_attn_ext(72, 64, 4, {1, 1}, 256, 2, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
+
+    for (ggml_type type_KV : { GGML_TYPE_F16, GGML_TYPE_Q8_0, GGML_TYPE_IQ4_NL }) {
+        for (int64_t nb : { 1, 64, 256 }) {
+            test_cases.emplace_back(new test_flash_attn_ext_streams(128, 4, 8, 2, 512, 1024, nb, type_KV));
+        }
+        test_cases.emplace_back(new test_flash_attn_ext_streams(128, 4, 1, 3, 256, 768, 75, type_KV));
+    }
     test_cases.emplace_back(new test_flash_attn_ext(64, 72, 4, {1, 1}, 256, 2, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
     test_cases.emplace_back(new test_flash_attn_ext(65, 67, 4, {1, 1}, 113, 75, true, true, 8.0f, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
     test_cases.emplace_back(new test_flash_attn_ext(65, 67, 4, {1, 1}, 17, 75, false, false, 0, 1.0f, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
