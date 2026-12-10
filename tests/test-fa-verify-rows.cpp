@@ -58,6 +58,7 @@ static int g_fail = 0;
 // n rows; row i sees keys [0, last + i]; masked_zero: the one-row runs see zeros in the key/value slots row i cannot see
 // masked: 0 same, 1 zero K and V, 2 zero K only, 3 zero V only, 4 other random K and V
 static void run_case(int64_t KV, int64_t n, int64_t last, int masked) {
+    static const char * const masked_names[] = { "same", "zero", "zeroK", "zeroV", "rand" };
     const bool masked_zero = masked != 0;
     const int64_t D = 256, H = 16, HKV = 2;
     std::mt19937 rng(1234 + (uint32_t) KV + (uint32_t) last);
@@ -96,7 +97,7 @@ static void run_case(int64_t KV, int64_t n, int64_t last, int masked) {
             }
         }
         printf("fa-rows KV %5lld n %lld last %5lld masked-slots %-5s hint %d: rows differing %d/%lld%s%s\n", (long long) KV,
-               (long long) n, (long long) last, (const char *[]){"same","zero","zeroK","zeroV","rand"}[masked], hint, nd, (long long) n, nd ? " :" : "", rows.c_str());
+               (long long) n, (long long) last, masked_names[masked], hint, nd, (long long) n, nd ? " :" : "", rows.c_str());
         if (hint && nd) g_fail++;
     }
 }
