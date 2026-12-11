@@ -2713,6 +2713,15 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_ffn(ggml_tensor * cur, co
         ggml_build_forward_expand(gf, shexp_act);
     }
 
+    // From this layer on, a prefill router may take the split-input matrix-op kernel (GGML_HRX_ROUTER_SPLIT).
+    static const char * router_split_min = std::getenv("LLAMA_HRX_ROUTER_SPLIT_MIN_LAYER");
+    ggml_tensor * router_logits = nullptr;
+    if (router_split_min && il >= std::atoi(router_split_min) && n_tokens > 8 && loras->empty()) {
+        router_logits = build_lora_mm(model.layers[il].ffn_gate_inp, cur);
+        router_logits->op_params[GGML_MUL_MAT_HRX_ROUTER_SPLIT] = 1;
+        cb(router_logits, "ffn_moe_logits", il);
+    }
+
     ggml_tensor * moe_out =
         build_moe_ffn(cur,
             qwen4exp_dec_weight(model, model.layers[il].ffn_gate_inp, n_tokens, loras->empty()),
@@ -2724,7 +2733,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_ffn(ggml_tensor * cur, co
             LLM_FFN_SILU, true,
             hparams.expert_weights_scale,
             LLAMA_EXPERT_GATING_FUNC_TYPE_SOFTMAX, il,
-            nullptr, model.layers[il].ffn_gate_up_exps,
+            router_logits, model.layers[il].ffn_gate_up_exps,
             model.layers[il].ffn_up_exps_s,
             model.layers[il].ffn_gate_exps_s,
             model.layers[il].ffn_down_exps_s);

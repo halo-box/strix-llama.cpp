@@ -9399,6 +9399,44 @@ struct test_mul_mat_pair : public test_case {
     }
 };
 
+// A MoE router marked for the HRX split-input kernel (GGML_MUL_MAT_HRX_ROUTER_SPLIT): F32 weights, F32 inputs.
+struct test_mul_mat_router_split : public test_case {
+    int64_t n;
+
+    test_mul_mat_router_split(int64_t n = 512) : n(n) {}
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "MUL_MAT_ROUTER_SPLIT";
+    }
+
+    std::string vars() override { return VARS_TO_STR1(n); }
+    double max_nmse_err() override { return 1e-8; }
+
+    // BF16-exact weights, as the routers of Qwen4-35B-A3B
+    void initialize_tensors(ggml_context * ctx) override {
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+            init_tensor_uniform(t);
+            if (t->ne[1] == 256) {
+                std::vector<float> v(ggml_nelements(t));
+                ggml_backend_tensor_get(t, v.data(), 0, ggml_nbytes(t));
+                for (float & f : v) {
+                    f = ggml_bf16_to_fp32(ggml_fp32_to_bf16(f * 0.05f));
+                }
+                ggml_backend_tensor_set(t, v.data(), 0, ggml_nbytes(t));
+            }
+        }
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * w = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 2048, 256);
+        ggml_tensor * x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 2048, n);
+        ggml_tensor * out = ggml_mul_mat(ctx, w, x);
+        out->op_params[GGML_MUL_MAT_HRX_ROUTER_SPLIT] = 1;
+        return out;
+    }
+};
+
 // GGML_HINT_SRC0_IS_HADAMARD
 struct test_mul_mat_hadamard : public test_mul_mat {
     test_mul_mat_hadamard(ggml_type type_a = GGML_TYPE_F32, ggml_type type_b = GGML_TYPE_F32,
@@ -19842,6 +19880,8 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_mul_mat_pair());
     test_cases.emplace_back(new test_mul_mat_pair(false, 1040, 2048));
     test_cases.emplace_back(new test_mul_mat_pair(false, 4096, 2048));
+    test_cases.emplace_back(new test_mul_mat_router_split(512));
+    test_cases.emplace_back(new test_mul_mat_router_split(4100));
     test_cases.emplace_back(new test_mul_mat_pair(true, 1024));
     test_cases.emplace_back(new test_mul_mat_pair(true, 1025));
     // routed MUL_MAT_ID at the production MoE shapes and quant types; run with --mmb on and off to compare BF16 WMMA vs MMQ

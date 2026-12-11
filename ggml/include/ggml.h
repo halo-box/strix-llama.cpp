@@ -1621,6 +1621,7 @@ extern "C" {
     // return view(a)
     #define GGML_MUL_MAT_HRX_QSA_CLIP_BEGIN 12
     #define GGML_MUL_MAT_HRX_QSA_CLIP_SPARE 13
+    #define GGML_MUL_MAT_HRX_ROUTER_SPLIT 14
 
     #define GGML_SET_ROWS_HRX_Q8_CACHE_PARAM 0
     #define GGML_SET_ROWS_HRX_PACKED_V_MARKER 3

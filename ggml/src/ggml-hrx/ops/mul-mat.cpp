@@ -478,6 +478,33 @@ bool ggml_hrx_op_mul_mat(ggml_backend_hrx_context * ctx, const ggml_tensor * nod
             { w, x, node });
     }
 
+    // A router the graph marked (GGML_MUL_MAT_HRX_ROUTER_SPLIT), with GGML_HRX_ROUTER_SPLIT=1 on gfx1151: F32 weights and f16 hi +
+    // lo inputs with matrix ops. Not the sums of the F32 kernels. gfx1151, Qwen4-35B-A3B router F32 [2048,256] x 4096 columns, model
+    // graph device timestamps, 2026-12-12: 0.73 ms against 1.38 ms (split tiled F32 + reduce) per call.
+    static const bool router_split = [] {
+        const char * v = std::getenv("GGML_HRX_ROUTER_SPLIT");
+        return v != nullptr && std::strcmp(v, "1") == 0;
+    }();
+    if (router_split && ggml_get_op_params_i32(node, GGML_MUL_MAT_HRX_ROUTER_SPLIT) == 1 && w->type == GGML_TYPE_F32 &&
+        x->type == GGML_TYPE_F32 && node->type == GGML_TYPE_F32 && n_batch == 1 && w->ne[1] == 256 && w->ne[0] % 512 == 0 &&
+        w->ne[0] <= 65536 && x->ne[1] >= 256 && xs[0] == 1 && ggml_is_contiguous(w) && ggml_is_contiguous(x) &&
+        ggml_is_contiguous(node) && std::strcmp(ctx->device->arch->name, "gfx1151") == 0) {
+        ggml_hrx_kernel_desc desc;
+        desc.file   = "matmul/mul_mat_wmma.loom";
+        desc.symbol = "ggml_mul_mat_wmma_split256";
+        desc.libs   = ggml_hrx_mul_mat_libs;
+        desc.libs.push_back("matmul/lib/mm_wmma.loom");
+        desc.libs.push_back("motifs/wmma.loom");
+        return ggml_hrx_dispatch(ctx, ggml_hrx_get_kernel(ctx->device, desc), { w->ne[1], x->ne[1], 1 },
+            {
+                w->ne[0], w->ne[1], x->ne[1], 1, 1, 1,
+                ws[1], ws[2], ws[3], (int64_t) (ggml_nbytes(w) / sizeof(float)),
+                xs[0], xs[1], xs[2], xs[3], (int64_t) (ggml_nbytes(x) / sizeof(float)),
+                ds[1], ds[2], ds[3], (int64_t) (ggml_nbytes(node) / sizeof(float)),
+            },
+            { w, x, node });
+    }
+
     int64_t chunk   = w->ne[0];
     int64_t n_split = 1;
     if (plain && !small_k) {
