@@ -174,6 +174,17 @@ ggml_tensor * llama_model_inkling2::graph::clip(ggml_tensor * cur, ggml_tensor *
     return ggml_mul(ctx0, cur, ggml_clamp(ctx0, factor, 0.0f, 1.0f));
 }
 
+// marks a matmul F32 end to end (acc and src1) only where the device supports the marked op; a device that refuses the
+// mark (CUDA / HIP, coopmat2 Vulkan) keeps the unmarked matmul instead of moving it to another backend
+static void mark_f32_if_supported(ggml_tensor * t, ggml_backend_dev_t dev) {
+    ggml_prec_set_acc(t, GGML_PREC_F32);
+    ggml_prec_set_src(t, GGML_PREC_F32, 1);
+    if (dev == nullptr || !ggml_backend_dev_supports_op(dev, t)) {
+        ggml_prec_set_acc(t, GGML_PREC_UNDEFINED);
+        ggml_prec_set_src(t, GGML_PREC_UNDEFINED, 1);
+    }
+}
+
 // attention over the depth, stacked: [n_embd, nq, n_tokens]; fewer graph nodes, used for small batches (decode)
 ggml_tensor * llama_model_inkling2::graph::mix_stacked(const std::vector<ggml_tensor *> & blocks, ggml_tensor * cur, ggml_tensor * query) {
     ggml_tensor * states = ggml_reshape_3d(ctx0, cur, n_embd, 1, n_tokens);
@@ -184,10 +195,16 @@ ggml_tensor * llama_model_inkling2::graph::mix_stacked(const std::vector<ggml_te
 
     ggml_tensor * queries = ggml_repeat(ctx0, query, ggml_new_tensor_3d(ctx0, GGML_TYPE_F32, n_embd, query->ne[1], n_tokens));
 
+    // both small matmuls stay in F32 end to end where the device honors the mark: F16 operand staging (Vulkan coopmat /
+    // f16 subgroup GEMMs) moved the mixed state by NMSE ~1e-7 against the CPU
+    const auto dev = query->buffer ? ggml_backend_buft_get_device(ggml_backend_buffer_get_type(query->buffer)) : nullptr;
     ggml_tensor * scores = ggml_mul_mat(ctx0, states, queries);
+    mark_f32_if_supported(scores, dev);
     scores = ggml_soft_max_ext(ctx0, scores, nullptr, 1.0f/sqrtf(n_embd), 0.0f);
 
-    return ggml_mul_mat(ctx0, ggml_cont(ctx0, ggml_transpose(ctx0, states)), scores);
+    ggml_tensor * mixed = ggml_mul_mat(ctx0, ggml_cont(ctx0, ggml_transpose(ctx0, states)), scores);
+    mark_f32_if_supported(mixed, dev);
+    return mixed;
 }
 
 static bool prefers_stacked_depth_mix(const ggml_tensor * query) {
