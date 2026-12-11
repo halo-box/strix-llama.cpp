@@ -129,6 +129,7 @@ void ggml_hrx_qsa_expand_alloc_deps(const ggml_hrx_device_context * dev, ggml_cg
 int  ggml_hrx_fuse_qsa_expand_scores(ggml_backend_hrx_context * ctx, const ggml_cgraph * cgraph, int i, std::vector<int> * absorbed);
 int  ggml_hrx_fuse_qsa_index_score(ggml_backend_hrx_context * ctx, const ggml_cgraph * cgraph, int i, std::vector<int> * absorbed);
 int  ggml_hrx_fuse_mul_mat_q8_pair32(ggml_backend_hrx_context * ctx, const ggml_cgraph * cgraph, int i, std::vector<int> * absorbed);
+int  ggml_hrx_fuse_shexp_glu(ggml_backend_hrx_context * ctx, const ggml_cgraph * cgraph, int i, std::vector<int> * absorbed);
 int  ggml_hrx_fuse_mul_mat_vec_group(ggml_backend_hrx_context * ctx, const ggml_cgraph * cgraph, int i, std::vector<int> * absorbed);
 // graph_optimize: moves the MUL_MATs that ggml_hrx_fuse_mul_mat_vec_group can run together next to each other.
 void ggml_hrx_mul_mat_group_order(const ggml_hrx_device_context * dev, ggml_cgraph * cgraph);

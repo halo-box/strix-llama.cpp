@@ -36,6 +36,7 @@ static const ggml_hrx_fusion ggml_hrx_fusions[] = {
     { "qsa_v_append",      ggml_hrx_fuse_qsa_v_append },
     { "qsa_expand_scores", ggml_hrx_fuse_qsa_expand_scores },
     { "qsa_index_score",   ggml_hrx_fuse_qsa_index_score },
+    { "shexp_glu",         ggml_hrx_fuse_shexp_glu },
     { "mul_mat_q8_pair32", ggml_hrx_fuse_mul_mat_q8_pair32 },
     { "mul_mat_vec_group", ggml_hrx_fuse_mul_mat_vec_group },
     { "moe_glu",           ggml_hrx_fuse_moe_glu },
