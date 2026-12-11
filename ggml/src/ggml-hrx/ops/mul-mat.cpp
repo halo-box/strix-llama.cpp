@@ -479,6 +479,24 @@ bool ggml_hrx_op_mul_mat(ggml_backend_hrx_context * ctx, const ggml_tensor * nod
             n_split = 1;
         }
     }
+    // One F32 weight row (the Qwen4-35B-A3B shared-expert gate) with the sums of the split tiled kernel, which fills one of 64 rows.
+    // gfx1151, K 2048 x 4096 columns, in the model graph (device timestamps, 2026-12-11): 0.41 ms against 1.13 ms. GGML_HRX_ROW1_F=1.
+    static const bool row1_on = [] {
+        const char * v = std::getenv("GGML_HRX_ROW1_F");
+        return v != nullptr && std::strcmp(v, "1") == 0;
+    }();
+    if (row1_on && tiled_f && w->type == GGML_TYPE_F32 && w->ne[1] == 1 && n_batch == 1 && n_split <= 8 && chunk % 32 == 0 &&
+        x->type == GGML_TYPE_F32 && node->type == GGML_TYPE_F32 && strcmp(ctx->device->arch->name, "gfx1151") == 0) {
+        ggml_hrx_kernel_desc desc;
+        desc.file   = "matmul/mul_mat.loom";
+        desc.symbol = "ggml_mul_mat_row1_f";
+        desc.libs   = ggml_hrx_mul_mat_libs;
+        desc.config = { { "ggml.mul_mat.weight_type", "0" } };
+        return ggml_hrx_dispatch(ctx, ggml_hrx_get_kernel(ctx->device, desc), { x->ne[1] },
+            { w->ne[0], x->ne[1], n_split, chunk, (int64_t) (ggml_nbytes(w) / sizeof(float)), xs[1], (int64_t) (ggml_nbytes(x) / sizeof(float)),
+              ds[1], (int64_t) (ggml_nbytes(node) / sizeof(float)) },
+            { w, x, node });
+    }
     if (n_split > 1) {
         return ggml_hrx_mul_mat_split(ctx, node, chunk, n_split, tiled_f, ws, xs, ds);
     }

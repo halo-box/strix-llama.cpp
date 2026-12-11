@@ -1120,6 +1120,152 @@ func.def inline @ggml_qsa_f32_tile_finite(%v: vector<4xf32>) -> (i1) {
   func.return %ok : i1
 }
 
+// An F32 weight of one row times many F32 columns, with the sums of ggml_mul_mat_tiled_f and ggml_mul_mat_split_reduce: each of
+// the n_split K ranges of chunk values is a chain of FMAs in K order from 0, and the ranges add up in order from 0. A workgroup
+// has 32 columns. Workitem t has range t % 8 of column t / 8. Each step stages 32 K values of every range of the 32 columns in
+// LDS (pitch 33). n_split <= 8, chunk a multiple of 32, K a multiple of 4.
+kernel.def target(@ggml_wave32) export("ggml_mul_mat_row1_f") @ggml_mul_mat_row1_f(%n_cols: index) {
+  %one = index.constant 1 : index
+  %wg_size = index.constant 256 : index
+  %c31 = index.constant 31 : index
+  %c32 = index.constant 32 : index
+  %round = index.add %n_cols, %c31 : index
+  %groups = index.div %round, %c32 : index
+  kernel.launch.config workgroups(%groups, %one, %one) workgroup_size(%wg_size, %one, %one) : index
+} launch(%k_size_in: index, %n_cols_in: index, %n_split_in: index, %chunk_in: index, %w_span_in: index, %x_s1_in: index, %x_span_in: index, %d_s1_in: index, %d_span_in: index, %weight: buffer, %input: buffer, %dst: buffer) {
+  %k_size = index.assume %k_size_in [range(%k_size_in, 4, 2147483647)] : index
+  %n_cols = index.assume %n_cols_in [range(%n_cols_in, 1, 2147483647)] : index
+  %n_split = index.assume %n_split_in [range(%n_split_in, 1, 8)] : index
+  %chunk = index.assume %chunk_in [range(%chunk_in, 32, 2147483647)] : index
+  %w_span = index.assume %w_span_in [range(%w_span_in, 4, 2147483647)] : index
+  %x_s1 = index.assume %x_s1_in [range(%x_s1_in, 0, 2147483647)] : index
+  %x_span = index.assume %x_span_in [range(%x_span_in, 4, 2147483647)] : index
+  %d_s1 = index.assume %d_s1_in [range(%d_s1_in, 0, 2147483647)] : index
+  %d_span = index.assume %d_span_in [range(%d_span_in, 1, 2147483647)] : index
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c4 = index.constant 4 : index
+  %c8 = index.constant 8 : index
+  %c32 = index.constant 32 : index
+  %c33 = index.constant 33 : index
+  %c256 = index.constant 256 : index
+  %b0 = index.constant 0 : offset
+  %stage_bytes = index.constant 33792 : offset
+  %f32_id = index.constant 0 : index
+  %zero = scalar.constant 0.0 : f32
+  %zero4 = vector.splatf 0.0 : vector<4xf32>
+  %width = scalar.constant 32 : i32
+  %t0 = kernel.workitem.id<x> : index
+  %t = index.assume %t0 [range(%t0, 0, 255)] : index
+  %g = kernel.workgroup.id<x> : index
+  %weight_noalias, %input_noalias, %dst_noalias = buffer.assume.noalias %weight, %input, %dst : buffer, buffer, buffer
+  %stage_buf = buffer.alloca<workgroup> align(16) %stage_bytes : buffer
+  %stage = buffer.view %stage_buf[%b0] : buffer -> view<256x33xf32>
+  %col0 = index.mul %g, %c32 : index
+  %last_col = index.sub %n_cols, %c1 : index
+  // Compute: column t / 8, range t % 8.
+  %t_col = index.div %t, %c8 : index
+  %split = index.rem %t, %c8 : index
+  %col = index.add %col0, %t_col : index
+  %col_in = index.cmp ult, %col, %n_cols : index
+  %split_in = index.cmp ult, %split, %n_split : index
+  %k_begin0 = index.mul %split, %chunk : index
+  %k_begin = index.min %k_begin0, %k_size : index
+  %k_rest = index.sub %k_size, %k_begin : index
+  %k_len0 = index.min %k_rest, %chunk : index
+  %k_len = scf.select %split_in, %k_len0, %c0 : index
+  %steps = index.div %chunk, %c32 : index
+  %part = scf.for %j = [%c0 to %steps step %c1](%acc = %zero : f32) -> (f32) {
+    %j32 = index.mul %j, %c32 : index
+    // Load: 8 rounds of 256 vectors of 4. Vector v is part v % 8 of segment v / 8 (column, range) = (seg / 8, seg % 8).
+    scf.for %r = [%c0 to %c8 step %c1] unroll {
+      %r256 = index.mul %r, %c256 : index
+      %v = index.add %r256, %t : index
+      %q = index.rem %v, %c8 : index
+      %seg = index.div %v, %c8 : index
+      %l_col = index.div %seg, %c8 : index
+      %l_split = index.rem %seg, %c8 : index
+      %g_col0 = index.add %col0, %l_col : index
+      %g_col = index.min %g_col0, %last_col : index
+      %q4 = index.mul %q, %c4 : index
+      %l_kb = index.mul %l_split, %chunk : index
+      %l_k0 = index.add %l_kb, %j32 : index
+      %l_k = index.add %l_k0, %q4 : index
+      %l_in = index.cmp ult, %l_k, %k_size : index
+      %x_base = index.mul %g_col, %x_s1 : index
+      %xv0 = func.call @ggml_hrx_mtf_fetch(%f32_id, %input_noalias, %x_span, %x_base, %l_k) : (index, buffer, index, index, index) -> (vector<4xf32>)
+      %xv = scf.select %l_in, %xv0, %zero4 : vector<4xf32>
+      %row = index.mul %l_col, %c8 : index
+      %srow = index.add %row, %l_split : index
+      %x0 = vector.extract %xv[0] : vector<4xf32> -> f32
+      %x1 = vector.extract %xv[1] : vector<4xf32> -> f32
+      %x2 = vector.extract %xv[2] : vector<4xf32> -> f32
+      %x3 = vector.extract %xv[3] : vector<4xf32> -> f32
+      %q4_1 = index.add %q4, %c1 : index
+      %c2 = index.constant 2 : index
+      %c3 = index.constant 3 : index
+      %q4_2 = index.add %q4, %c2 : index
+      %q4_3 = index.add %q4, %c3 : index
+      view.store %x0, %stage[%srow, %q4] : f32, view<256x33xf32>
+      view.store %x1, %stage[%srow, %q4_1] : f32, view<256x33xf32>
+      view.store %x2, %stage[%srow, %q4_2] : f32, view<256x33xf32>
+      view.store %x3, %stage[%srow, %q4_3] : f32, view<256x33xf32>
+    }
+    kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+    %kb = index.add %k_begin, %j32 : index
+    %next = scf.for %kk = [%c0 to %c32 step %c4](%a = %acc : f32) -> (f32) unroll {
+      %k_rel = index.add %j32, %kk : index
+      %live = index.cmp ult, %k_rel, %k_len : index
+      %kw = index.add %kb, %kk : index
+      %wv = func.call @ggml_hrx_mtf_fetch(%f32_id, %weight_noalias, %w_span, %c0, %kw) : (index, buffer, index, index, index) -> (vector<4xf32>)
+      %w0 = vector.extract %wv[0] : vector<4xf32> -> f32
+      %w1 = vector.extract %wv[1] : vector<4xf32> -> f32
+      %w2 = vector.extract %wv[2] : vector<4xf32> -> f32
+      %w3 = vector.extract %wv[3] : vector<4xf32> -> f32
+      %c2b = index.constant 2 : index
+      %c3b = index.constant 3 : index
+      %kk1 = index.add %kk, %c1 : index
+      %kk2 = index.add %kk, %c2b : index
+      %kk3 = index.add %kk, %c3b : index
+      %x0 = view.load %stage[%t, %kk] : view<256x33xf32> -> f32
+      %x1 = view.load %stage[%t, %kk1] : view<256x33xf32> -> f32
+      %x2 = view.load %stage[%t, %kk2] : view<256x33xf32> -> f32
+      %x3 = view.load %stage[%t, %kk3] : view<256x33xf32> -> f32
+      %a0 = scalar.fmaf %w0, %x0, %a : f32
+      %a1 = scalar.fmaf %w1, %x1, %a0 : f32
+      %a2 = scalar.fmaf %w2, %x2, %a1 : f32
+      %a3 = scalar.fmaf %w3, %x3, %a2 : f32
+      %r = scf.select %live, %a3, %a : f32
+      scf.yield %r : f32
+    }
+    // The next step overwrites the stage.
+    kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+    scf.yield %next : f32
+  }
+  // The ranges of a column add up in order, as in ggml_mul_mat_split_reduce.
+  %lane0 = kernel.subgroup.lane.id : index
+  %lane = index.assume %lane0 [range(%lane0, 0, 31)] : index
+  %first = index.sub %lane, %split : index
+  %sum = scf.for %i = [%c0 to %c8 step %c1](%acc = %zero : f32) -> (f32) unroll {
+    %src_l = index.add %first, %i : index
+    %src = index.cast %src_l : index to i32
+    %p, %ok = kernel.subgroup.shuffle<index> %part, %src, %width : f32, i32, i32
+    %used = index.cmp ult, %i, %n_split : index
+    %add = scalar.addf %acc, %p : f32
+    %r = scf.select %used, %add, %acc : f32
+    scf.yield %r : f32
+  }
+  %lead = index.cmp eq, %split, %c0 : index
+  %store = scalar.andi %lead, %col_in : i1
+  scf.if %store {
+    %d_idx0 = index.mul %col, %d_s1 : index
+    %d_idx = index.assume %d_idx0 [lt(%d_idx0, %d_span)] : index
+    %d_view = buffer.view %dst_noalias[%b0] : buffer -> view<[%d_span]xf32>
+    view.store %sum, %d_view[%d_idx] : f32, view<[%d_span]xf32>
+  }
+  kernel.return
+}
+
 kernel.def target(@ggml_wave32) export("ggml_mul_mat_tiled_f") @ggml_mul_mat_tiled_f(%n_rows: index, %n_cols: index, %n_z: index) {
   %one = index.constant 1 : index
   %wg_size = index.constant 256 : index
