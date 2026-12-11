@@ -85,90 +85,85 @@ kernel.def target(@ggml_wave32) export("ggml_qsa_quad_union") @ggml_qsa_quad_uni
   %mo1 = index.add %mo0, %mq : index
   %t_first = index.cmp eq, %t, %c0 : index
 
-  %_end = scf.for %part = [%c0 to %c1 step %c1](%pbase = %c0_i32 : i32) -> (i32) {
-    %total = scf.for %rd = [%c0 to %rounds step %c1](%base = %pbase : i32) -> (i32) {
-      %wr = index.mul %rd, %c256 : index
-      %w0 = index.add %wr, %t : index
-      %live = index.cmp ult, %w0, %row_words : index
-      %w1 = index.min %w0, %w_last : index
-      %w = index.assume %w1 [range(%w1, 0, 2047), lt(%w1, %row_words)] : index
-      %r0 = func.call @ggml_qsa_quad_row(%row_view, %rows_span, %n_q, %row_words, %tok0, %w, %live) : (view<[%rows_span]xi32>, index, index, index, index, index, i1) -> (i32)
-      %r1 = func.call @ggml_qsa_quad_row(%row_view, %rows_span, %n_q, %row_words, %tok1, %w, %live) : (view<[%rows_span]xi32>, index, index, index, index, index, i1) -> (i32)
-      %r2 = func.call @ggml_qsa_quad_row(%row_view, %rows_span, %n_q, %row_words, %tok2, %w, %live) : (view<[%rows_span]xi32>, index, index, index, index, index, i1) -> (i32)
-      %r3 = func.call @ggml_qsa_quad_row(%row_view, %rows_span, %n_q, %row_words, %tok3, %w, %live) : (view<[%rows_span]xi32>, index, index, index, index, index, i1) -> (i32)
-      %ra = scalar.ori %r0, %r1 : i32
-      %rb = scalar.ori %r2, %r3 : i32
-      %cnt = scf.for %j = [%c0 to %c8 step %c1](%n = %c0_i32 : i32) -> (i32) unroll {
-        %un = scalar.ori %ra, %rb : i32
-        %nu = func.call @ggml_qsa_quad_nib(%un, %j) : (i32, index) -> (i32)
-        %in = scalar.cmpi ne, %nu, %c0_i32 : i32
-        %one = scf.select %in, %c1_i32, %c0_i32 : i32
-        %nn = scalar.addi %n, %one : i32
-        scf.yield %nn : i32
+  %total = scf.for %rd = [%c0 to %rounds step %c1](%base = %c0_i32 : i32) -> (i32) {
+    %wr = index.mul %rd, %c256 : index
+    %w0 = index.add %wr, %t : index
+    %live = index.cmp ult, %w0, %row_words : index
+    %w1 = index.min %w0, %w_last : index
+    %w = index.assume %w1 [range(%w1, 0, 2047), lt(%w1, %row_words)] : index
+    %r0 = func.call @ggml_qsa_quad_row(%row_view, %rows_span, %n_q, %row_words, %tok0, %w, %live) : (view<[%rows_span]xi32>, index, index, index, index, index, i1) -> (i32)
+    %r1 = func.call @ggml_qsa_quad_row(%row_view, %rows_span, %n_q, %row_words, %tok1, %w, %live) : (view<[%rows_span]xi32>, index, index, index, index, index, i1) -> (i32)
+    %r2 = func.call @ggml_qsa_quad_row(%row_view, %rows_span, %n_q, %row_words, %tok2, %w, %live) : (view<[%rows_span]xi32>, index, index, index, index, index, i1) -> (i32)
+    %r3 = func.call @ggml_qsa_quad_row(%row_view, %rows_span, %n_q, %row_words, %tok3, %w, %live) : (view<[%rows_span]xi32>, index, index, index, index, index, i1) -> (i32)
+    %ra = scalar.ori %r0, %r1 : i32
+    %rb = scalar.ori %r2, %r3 : i32
+    %cnt = scf.for %j = [%c0 to %c8 step %c1](%n = %c0_i32 : i32) -> (i32) unroll {
+      %un = scalar.ori %ra, %rb : i32
+      %nu = func.call @ggml_qsa_quad_nib(%un, %j) : (i32, index) -> (i32)
+      %in = scalar.cmpi ne, %nu, %c0_i32 : i32
+      %one = scf.select %in, %c1_i32, %c0_i32 : i32
+      %nn = scalar.addi %n, %one : i32
+      scf.yield %nn : i32
+    }
+    %pre = kernel.workgroup.scan<addi> %cnt {direction = forward, mode = exclusive} : i32
+    %tot = kernel.workgroup.reduce<addi> %cnt : i32
+    %start = scalar.addi %base, %pre : i32
+    %w_i32 = index.cast %w : index to i32
+    %blk0 = scalar.muli %w_i32, %c8_i32 : i32
+    %_unused = scf.for %j = [%c0 to %c8 step %c1](%li = %start : i32) -> (i32) unroll {
+      %un = scalar.ori %ra, %rb : i32
+      %nu = func.call @ggml_qsa_quad_nib(%un, %j) : (i32, index) -> (i32)
+      %in = scalar.cmpi ne, %nu, %c0_i32 : i32
+      %fits = scalar.cmpi ult, %li, %cap_i32 : i32
+      %st = scalar.andi %in, %fits : i1
+      scf.if %st {
+        %n0 = func.call @ggml_qsa_quad_nib(%r0, %j) : (i32, index) -> (i32)
+        %n1 = func.call @ggml_qsa_quad_nib(%r1, %j) : (i32, index) -> (i32)
+        %n2 = func.call @ggml_qsa_quad_nib(%r2, %j) : (i32, index) -> (i32)
+        %n3 = func.call @ggml_qsa_quad_nib(%r3, %j) : (i32, index) -> (i32)
+        %s1 = scalar.shli %n1, %c4_i32 : i32
+        %s2 = scalar.shli %n2, %c8_i32 : i32
+        %s3 = scalar.shli %n3, %c12_i32 : i32
+        %m01 = scalar.ori %n0, %s1 : i32
+        %m23 = scalar.ori %s2, %s3 : i32
+        %m = scalar.ori %m01, %m23 : i32
+        %j32 = index.cast %j : index to i32
+        %blk = scalar.addi %blk0, %j32 : i32
+        %hi = scalar.shli %blk, %c16_i32 : i32
+        %e = scalar.ori %hi, %m : i32
+        %li_x = index.cast %li : i32 to index
+        %li_i = index.assume %li_x [range(%li_x, 0, 16399), lt(%li_x, %cap)] : index
+        %at0 = index.add %u_base, %li_i : index
+        %at = index.assume %at0 [range(%at0, 0, 2147483646), lt(%at0, %u_span)] : index
+        view.store %e, %u_view[%at] : i32, view<[%u_span]xi32>
       }
-      %pre = kernel.workgroup.scan<addi> %cnt {direction = forward, mode = exclusive} : i32
-      %tot = kernel.workgroup.reduce<addi> %cnt : i32
-      %start = scalar.addi %base, %pre : i32
-      %w_i32 = index.cast %w : index to i32
-      %blk0 = scalar.muli %w_i32, %c8_i32 : i32
-      %_unused = scf.for %j = [%c0 to %c8 step %c1](%li = %start : i32) -> (i32) unroll {
-        %un = scalar.ori %ra, %rb : i32
-        %nu = func.call @ggml_qsa_quad_nib(%un, %j) : (i32, index) -> (i32)
-        %in = scalar.cmpi ne, %nu, %c0_i32 : i32
-        %fits = scalar.cmpi ult, %li, %cap_i32 : i32
-        %st = scalar.andi %in, %fits : i1
-        scf.if %st {
-          %n0 = func.call @ggml_qsa_quad_nib(%r0, %j) : (i32, index) -> (i32)
-          %n1 = func.call @ggml_qsa_quad_nib(%r1, %j) : (i32, index) -> (i32)
-          %n2 = func.call @ggml_qsa_quad_nib(%r2, %j) : (i32, index) -> (i32)
-          %n3 = func.call @ggml_qsa_quad_nib(%r3, %j) : (i32, index) -> (i32)
-          %s1 = scalar.shli %n1, %c4_i32 : i32
-          %s2 = scalar.shli %n2, %c8_i32 : i32
-          %s3 = scalar.shli %n3, %c12_i32 : i32
-          %m01 = scalar.ori %n0, %s1 : i32
-          %m23 = scalar.ori %s2, %s3 : i32
-          %m = scalar.ori %m01, %m23 : i32
-          %j32 = index.cast %j : index to i32
-          %blk = scalar.addi %blk0, %j32 : i32
-          %hi = scalar.shli %blk, %c16_i32 : i32
-          %e = scalar.ori %hi, %m : i32
-          %li_x = index.cast %li : i32 to index
-          %li_i = index.assume %li_x [range(%li_x, 0, 16399), lt(%li_x, %cap)] : index
-          %at0 = index.add %u_base, %li_i : index
-          %at = index.assume %at0 [range(%at0, 0, 2147483646), lt(%at0, %u_span)] : index
-          view.store %e, %u_view[%at] : i32, view<[%u_span]xi32>
-        }
-        %one = scf.select %in, %c1_i32, %c0_i32 : i32
-        %nli = scalar.addi %li, %one : i32
-        scf.yield %nli : i32
-      }
-      %nb = scalar.addi %base, %tot : i32
-      scf.yield %nb : i32
+      %one = scf.select %in, %c1_i32, %c0_i32 : i32
+      %nli = scalar.addi %li, %one : i32
+      scf.yield %nli : i32
     }
-    // Pad to whole chunks.
-    %tc_i = scalar.minui %total, %cap_i32 : i32
-    %tc0 = index.cast %tc_i : i32 to index
-    %tc = index.assume %tc0 [range(%tc0, 0, 16400), le(%tc0, %cap)] : index
-    %tc3 = index.add %tc, %c3 : index
-    %n_ch = index.div %tc3, %c4 : index
-    %pad_end0 = index.mul %n_ch, %c4 : index
-    %pad_end = index.min %pad_end0, %cap : index
-    %pad_n = index.sub %pad_end, %tc : index
-    %do_pad = index.cmp ult, %t, %pad_n : index
-    scf.if %do_pad {
-      %p0 = index.add %tc, %t : index
-      %p1 = index.add %u_base, %p0 : index
-      %p = index.assume %p1 [range(%p1, 0, 2147483646), lt(%p1, %u_span)] : index
-      view.store %c0_i32, %u_view[%p] : i32, view<[%u_span]xi32>
-    }
-    scf.if %t_first {
-      %mo2 = index.add %mo1, %part : index
-      %mo = index.assume %mo2 [range(%mo2, 0, 2147483646), lt(%mo2, %u_span)] : index
-      %nc = index.cast %n_ch : index to i32
-      view.store %nc, %u_view[%mo] : i32, view<[%u_span]xi32>
-    }
-    %pe = index.cast %pad_end : index to i32
-    scf.yield %pe : i32
+    %nb = scalar.addi %base, %tot : i32
+    scf.yield %nb : i32
+  }
+  // Pad to whole chunks.
+  %tc_i = scalar.minui %total, %cap_i32 : i32
+  %tc0 = index.cast %tc_i : i32 to index
+  %tc = index.assume %tc0 [range(%tc0, 0, 16400), le(%tc0, %cap)] : index
+  %tc3 = index.add %tc, %c3 : index
+  %n_ch = index.div %tc3, %c4 : index
+  %pad_end0 = index.mul %n_ch, %c4 : index
+  %pad_end = index.min %pad_end0, %cap : index
+  %pad_n = index.sub %pad_end, %tc : index
+  %do_pad = index.cmp ult, %t, %pad_n : index
+  scf.if %do_pad {
+    %p0 = index.add %tc, %t : index
+    %p1 = index.add %u_base, %p0 : index
+    %p = index.assume %p1 [range(%p1, 0, 2147483646), lt(%p1, %u_span)] : index
+    view.store %c0_i32, %u_view[%p] : i32, view<[%u_span]xi32>
+  }
+  scf.if %t_first {
+    %mo = index.assume %mo1 [range(%mo1, 0, 2147483646), lt(%mo1, %u_span)] : index
+    %nc = index.cast %n_ch : index to i32
+    view.store %nc, %u_view[%mo] : i32, view<[%u_span]xi32>
   }
   kernel.return
 }
