@@ -355,7 +355,23 @@ static ggml_cuda_device_info ggml_cuda_init() {
 
         info.default_tensor_split[id] = total_vram;
         total_vram += device_vram;
-        info.devices[id].integrated = false; // Temporarily disabled due to issues with corrupted output (e.g. #15034)
+        // upstream forces integrated = false (#16308 for Jetson #15034; the HIP restore #24233 was reverted in #28604 until the
+        // scheduler ring buffer #27311 lands). This fork carries that ring (n_copies_uma), so HIP can trust the driver: APUs
+        // (prop.integrated == 1) compute directly on host buffers, discrete cards report 0 and are unchanged. CUDA keeps the
+        // upstream behaviour. GGML_CUDA_INTEGRATED=0|1 overrides the result on either backend (A/B runs, debugging).
+        {
+#if defined(GGML_USE_HIP)
+            bool integrated = prop.integrated != 0;
+#else
+            bool integrated = false;
+#endif // defined(GGML_USE_HIP)
+            static const char * env_integrated = getenv("GGML_CUDA_INTEGRATED");
+            if (env_integrated != nullptr) {
+                integrated = atoi(env_integrated) != 0;
+            }
+            info.devices[id].integrated = integrated;
+            GGML_LOG_INFO("  Device %d: integrated: %s (device property %d)\n", id, integrated ? "yes" : "no", (int) prop.integrated);
+        }
         info.devices[id].nsm        = prop.multiProcessorCount;
         info.devices[id].smpb       = prop.sharedMemPerBlock;
         info.devices[id].warp_size  = prop.warpSize;
