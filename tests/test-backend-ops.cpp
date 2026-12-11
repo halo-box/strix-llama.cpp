@@ -18902,6 +18902,11 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     }
     test_cases.emplace_back(new test_moe_swiglu(GGML_TYPE_Q4_K, GGML_TYPE_Q6_K, 256, 8, 2048, 512, 16));
     test_cases.emplace_back(new test_moe_swiglu(GGML_TYPE_Q4_K, GGML_TYPE_Q6_K, 256, 8, 2048, 512, 1));
+    // Q5_K down or gate/up (Qwen4-35B-A3B layers 0-15 and 24-39)
+    for (int n : {64, 512, 4096}) {
+        test_cases.emplace_back(new test_moe_swiglu(GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, 256, 8, 2048, 512, n));
+        test_cases.emplace_back(new test_moe_swiglu(GGML_TYPE_Q5_K, GGML_TYPE_Q6_K, 256, 8, 2048, 512, n));
+    }
 
     // 128 experts, 8 used: merged gate/up (one input row per token) and down (one input row per route), also the 4 to 8
     // tokens of a speculative verify batch

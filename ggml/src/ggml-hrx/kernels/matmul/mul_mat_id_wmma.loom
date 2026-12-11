@@ -3,7 +3,7 @@
 // Weight strides and span are in halves. Input and dst strides and spans are in elements. x_s0 is 1.
 
 // Weight types: 1 = F16, 4 = Q8_0, 40 = NVFP4. K is a multiple of 32 (64 for NVFP4). The 128-route kernel also takes 12 = Q4_K
-// and 14 = Q6_K (K is a multiple of 256).
+// 13 = Q5_K, and 14 = Q6_K (K is a multiple of 256).
 config.decl @ggml.mul_mat_id.weight_type : %value: index where [range(%value, 1, 40)]
 
 // 1: gate and up rows of one weight tensor and the SITU activation. 2: gate and up in two weight tensors and SwiGLU.
@@ -15,6 +15,9 @@ config.decl @ggml.mul_mat_id.d_f16 : %value: index where [range(%value, 0, 1)]
 // 1: the 128-route kernel puts its f16 results in LDS and stores 8 halves at a time. The caller checks that each tile is
 // whole (n_ff % 64 == 0 with glu, else n_rows % 128 == 0) and that dst offset and strides are multiples of 8 halves.
 config.decl @ggml.mul_mat_id.epi_lds : %value: index where [range(%value, 0, 1)]
+
+// 1: the GLU mode stores f32 activations without the LDS epilogue (dst offset, strides and span in floats). The caller sets epi_lds 0.
+config.decl @ggml.mul_mat_id.act_f32 : %value: index where [range(%value, 0, 1)]
 
 target.decl @ggml_wave32
 
@@ -319,6 +322,149 @@ kernel.def export("ggml_mul_mat_id_x16") @ggml_mul_mat_id_x16(%n_items: index) {
   kernel.return
 }
 
+// One value of quantize_row_q8_K_ref: min(127, nearest_int(x * iscale)) times d, as f16.
+func.def inline @ggml_hrx_mmid_q8k_value(%x: f32, %iscale: f32, %d: f32) -> (f16) {
+  %magic = scalar.constant 12582912.0 : f32
+  %fraction = scalar.constant 8388607 : i32
+  %bias = scalar.constant 4194304 : i32
+  %max = scalar.constant 127 : i32
+  %scaled = scalar.mulf %x, %iscale : f32
+  %shifted = scalar.addf %scaled, %magic : f32
+  %bits = scalar.bitcast %shifted : f32 to i32
+  %frac = scalar.andi %bits, %fraction : i32
+  %q0 = scalar.subi %frac, %bias : i32
+  %q = scalar.minsi %q0, %max : i32
+  %qv = vector.from_elements %q : vector<1xi32>
+  %qf = vector.sitofp %qv : vector<1xi32> to vector<1xf32>
+  %qs = vector.extract %qf[0] : vector<1xf32> -> f32
+  %y = scalar.mulf %qs, %d : f32
+  %h = scalar.fptrunc %y : f32 to f16
+  func.return %h : f16
+}
+
+// ggml_mul_mat_id_x16 for a Q5_K weight: each block of 256 f32 values of a row goes to its Q8_K values (quantize_row_q8_K_ref)
+// as f16, one subgroup for each block. The Q5_K matrix ops then see the inputs of the exact Q5_K path. k is a multiple of 256.
+kernel.def target(@ggml_wave32) export("ggml_mul_mat_id_x16_q8k") @ggml_mul_mat_id_x16_q8k(%n_blocks: index) {
+  %one = index.constant 1 : index
+  %wg_size = index.constant 256 : index
+  %c7 = index.constant 7 : index
+  %c8 = index.constant 8 : index
+  %round = index.add %n_blocks, %c7 : index
+  %groups = index.div %round, %c8 : index
+  kernel.launch.config workgroups(%groups, %one, %one) workgroup_size(%wg_size, %one, %one) : index
+} launch(%n_blocks_in: index, %k_in: index, %ne11_in: index, %x_off_in: index, %x_s1_in: index, %x_s2_in: index, %x_span_in: index, %xh_off_in: index, %xh_span_in: index, %input: buffer, %xh: buffer) {
+  %n_blocks = index.assume %n_blocks_in [range(%n_blocks_in, 1, 2147483647)] : index
+  %k = index.assume %k_in [range(%k_in, 256, 2147483647)] : index
+  %ne11 = index.assume %ne11_in [range(%ne11_in, 1, 2147483647)] : index
+  %x_off = index.assume %x_off_in [range(%x_off_in, 0, 2147483647)] : index
+  %x_s1 = index.assume %x_s1_in [range(%x_s1_in, 0, 2147483647)] : index
+  %x_s2 = index.assume %x_s2_in [range(%x_s2_in, 0, 2147483647)] : index
+  %x_span = index.assume %x_span_in [range(%x_span_in, 256, 2147483647)] : index
+  %xh_off = index.assume %xh_off_in [range(%xh_off_in, 0, 2147483647)] : index
+  %xh_span = index.assume %xh_span_in [range(%xh_span_in, 256, 2147483647)] : index
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c7 = index.constant 7 : index
+  %c8 = index.constant 8 : index
+  %c255 = index.constant 255 : index
+  %c256 = index.constant 256 : index
+  %c0_offset = index.constant 0 : offset
+  %z = scalar.constant 0.0 : f32
+  %one_f = scalar.constant 1.0 : f32
+  %max_code = scalar.constant -127.0 : f32
+  %sentinel = scalar.constant 256 : i32
+  %s0 = kernel.subgroup.id : index
+  %s = index.assume %s0 [range(%s0, 0, 7)] : index
+  %lane0 = kernel.subgroup.lane.id : index
+  %lane = index.assume %lane0 [range(%lane0, 0, 31)] : index
+  %g = kernel.workgroup.id<x> : index
+  %g8 = index.mul %g, %c8 : index
+  %blk0 = index.add %g8, %s : index
+  %blk = index.assume %blk0 [range(%blk0, 0, 8388607)] : index
+  %kb = index.div %k, %c256 : index
+  %row = index.div %blk, %kb : index
+  %j = index.rem %blk, %kb : index
+  %slot = index.rem %row, %ne11 : index
+  %token = index.div %row, %ne11 : index
+  %j256 = index.mul %j, %c256 : index
+  %src_slot = index.mul %slot, %x_s1 : index
+  %src_token = index.mul %token, %x_s2 : index
+  %src_row = index.add %src_slot, %src_token : index
+  %src_row_off = index.add %x_off, %src_row : index
+  %src0 = index.add %src_row_off, %j256 : index
+  %src = index.assume %src0 [range(%src0, 0, 2147483390)] : index
+  %dst_row = index.mul %row, %k : index
+  %dst_row_off = index.add %xh_off, %dst_row : index
+  %dst0 = index.add %dst_row_off, %j256 : index
+  %dst = index.assume %dst0 [range(%dst0, 0, 2147483390)] : index
+  %src_end = index.add %src, %c255 : index
+  %dst_end = index.add %dst, %c255 : index
+  // Uniform in the subgroup: the reductions below need all lanes.
+  %blk_in = index.cmp ult, %blk, %n_blocks : index
+  %src_in = index.cmp ult, %src_end, %x_span : index
+  %dst_in = index.cmp ult, %dst_end, %xh_span : index
+  %io_in = scalar.andi %src_in, %dst_in : i1
+  %ok = scalar.andi %blk_in, %io_in : i1
+  scf.if %ok {
+    %first_i = index.mul %lane, %c8 : index
+    %pos = index.add %src, %first_i : index
+    %x_view = buffer.view %input[%c0_offset] : buffer -> view<[%x_span]xf32>
+    %v = vector.load %x_view[%pos] : view<[%x_span]xf32> -> vector<8xf32>
+    %av = vector.absf %v : vector<8xf32>
+    %amax_lane = vector.reduce<maxnumf> %av, %z : vector<8xf32>, f32
+    %amax = kernel.subgroup.reduce<maxnumf> %amax_lane : f32
+    // The first value with the largest magnitude gives the sign of the scale.
+    %first = scf.for %i = [%c0 to %c8 step %c1](%best = %sentinel : i32) -> (i32) unroll {
+      %abs = vector.extract %av[%i] : vector<8xf32> -> f32
+      %eq = scalar.cmpf oeq, %abs, %amax : f32
+      %p = index.add %first_i, %i : index
+      %p32 = index.cast %p : index to i32
+      %cand = scf.select %eq, %p32, %sentinel : i32
+      %next = scalar.minsi %cand, %best : i32
+      scf.yield %next : i32
+    }
+    %fi = kernel.subgroup.reduce<minsi> %first : i32
+    %mine = scf.for %i = [%c0 to %c8 step %c1](%acc = %z : f32) -> (f32) unroll {
+      %x = vector.extract %v[%i] : vector<8xf32> -> f32
+      %p = index.add %first_i, %i : index
+      %p32 = index.cast %p : index to i32
+      %hit = scalar.cmpi eq, %p32, %fi : i32
+      %sel = scf.select %hit, %x, %acc : f32
+      scf.yield %sel : f32
+    }
+    %signed_max = kernel.subgroup.reduce<addf> %mine : f32
+    %nonzero = scalar.cmpf ogt, %amax, %z : f32
+    %iscale, %d = scf.if %nonzero -> (f32, f32) {
+      %sc = scalar.divf %max_code, %signed_max : f32
+      %ds = scalar.divf %one_f, %sc : f32
+      scf.yield %sc, %ds : f32, f32
+    } else {
+      scf.yield %z, %z : f32, f32
+    }
+    %x0 = vector.extract %v[0] : vector<8xf32> -> f32
+    %x1 = vector.extract %v[1] : vector<8xf32> -> f32
+    %x2 = vector.extract %v[2] : vector<8xf32> -> f32
+    %x3 = vector.extract %v[3] : vector<8xf32> -> f32
+    %x4 = vector.extract %v[4] : vector<8xf32> -> f32
+    %x5 = vector.extract %v[5] : vector<8xf32> -> f32
+    %x6 = vector.extract %v[6] : vector<8xf32> -> f32
+    %x7 = vector.extract %v[7] : vector<8xf32> -> f32
+    %y0 = func.call @ggml_hrx_mmid_q8k_value(%x0, %iscale, %d) : (f32, f32, f32) -> (f16)
+    %y1 = func.call @ggml_hrx_mmid_q8k_value(%x1, %iscale, %d) : (f32, f32, f32) -> (f16)
+    %y2 = func.call @ggml_hrx_mmid_q8k_value(%x2, %iscale, %d) : (f32, f32, f32) -> (f16)
+    %y3 = func.call @ggml_hrx_mmid_q8k_value(%x3, %iscale, %d) : (f32, f32, f32) -> (f16)
+    %y4 = func.call @ggml_hrx_mmid_q8k_value(%x4, %iscale, %d) : (f32, f32, f32) -> (f16)
+    %y5 = func.call @ggml_hrx_mmid_q8k_value(%x5, %iscale, %d) : (f32, f32, f32) -> (f16)
+    %y6 = func.call @ggml_hrx_mmid_q8k_value(%x6, %iscale, %d) : (f32, f32, f32) -> (f16)
+    %y7 = func.call @ggml_hrx_mmid_q8k_value(%x7, %iscale, %d) : (f32, f32, f32) -> (f16)
+    %y = vector.from_elements %y0, %y1, %y2, %y3, %y4, %y5, %y6, %y7 : vector<8xf16>
+    %out = index.add %dst, %first_i : index
+    %xh_view = buffer.view %xh[%c0_offset] : buffer -> view<[%xh_span]xf16>
+    vector.store %y, %xh_view[%out] : vector<8xf16>, view<[%xh_span]xf16>
+  }
+  kernel.return
+}
+
 template.decl @ggml.mma.k64_2x4(%x_stage: buffer, %w_stage: buffer, %col0: index, %row0: index, %acc00: vector<8xf32>, %acc01: vector<8xf32>, %acc02: vector<8xf32>, %acc03: vector<8xf32>, %acc10: vector<8xf32>, %acc11: vector<8xf32>, %acc12: vector<8xf32>, %acc13: vector<8xf32>) -> (vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>)
 
 template.decl @ggml.mma.k64_1x4(%x_stage: buffer, %w_stage: buffer, %col0: index, %row0: index, %acc00: vector<8xf32>, %acc01: vector<8xf32>, %acc02: vector<8xf32>, %acc03: vector<8xf32>) -> (vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>)
@@ -461,9 +607,9 @@ func.def inline @ggml_hrx_mmid128_wfetch(%wtype: index, %weight: buffer, %w_span
   %c12 = index.constant 12 : index
   %c14 = index.constant 14 : index
   %c32 = index.constant 32 : index
-  %is_q4k = index.cmp eq, %wtype, %c12 : index
-  %is_q6k = index.cmp eq, %wtype, %c14 : index
-  %is_kq = scalar.ori %is_q4k, %is_q6k : i1
+  %is_kq_min = index.cmp uge, %wtype, %c12 : index
+  %is_kq_max = index.cmp ule, %wtype, %c14 : index
+  %is_kq = scalar.andi %is_kq_min, %is_kq_max : i1
   %zero9 = vector.splati 0 : vector<9xi32>
   %zero16 = vector.splati 0 : vector<16xi32>
   %raw, %raw_kq = scf.if %is_kq -> (vector<9xi32>, vector<16xi32>) {
@@ -490,9 +636,9 @@ func.def inline @ggml_hrx_mmid128_wput(%wtype: index, %raw: vector<9xi32>, %raw_
   %c40 = index.constant 40 : index
   %origin = index.constant 0 : offset
   %w_view = buffer.view %w_stage[%origin] : buffer -> view<128x72xf16>
-  %is_q4k = index.cmp eq, %wtype, %c12 : index
-  %is_q6k = index.cmp eq, %wtype, %c14 : index
-  %is_kq = scalar.ori %is_q4k, %is_q6k : i1
+  %is_kq_min = index.cmp uge, %wtype, %c12 : index
+  %is_kq_max = index.cmp ule, %wtype, %c14 : index
+  %is_kq = scalar.andi %is_kq_min, %is_kq_max : i1
   %p16 = index.mul %part, %c16 : index
   %p32 = index.mul %part, %c32 : index
   %p16_8 = index.add %p16, %c8 : index
@@ -660,7 +806,8 @@ func.def inline @ggml_hrx_mmid_situ(%acc_g: f32, %acc_u: f32, %es: f32, %p: vect
   func.return %r : f32
 }
 
-// GLU mode store: the activations of a gate tile and its up tile as f16 at the column bases (in halves) of d_cols.
+// GLU mode store: the activations of a gate tile and its up tile as f16 at the column bases (in halves) of d_cols, with act_f32 as f32
+// (in floats).
 func.def inline @ggml_hrx_mmid128_store_act(%dst: buffer, %d_span: index, %d_cols: buffer, %col0: index, %row0: index, %n_rows: index, %gate: vector<8xf32>, %up: vector<8xf32>, %es: f32, %p: vector<8xf32>) {
   %lane0 = kernel.subgroup.lane.id : index
   %lane = index.assume %lane0 [range(%lane0, 0, 31)] : index
@@ -678,6 +825,8 @@ func.def inline @ggml_hrx_mmid128_store_act(%dst: buffer, %d_span: index, %d_col
   %c0 = index.constant 0 : index
   %c1 = index.constant 1 : index
   %c8 = index.constant 8 : index
+  %act_cfg = config.get @ggml.mul_mat_id.act_f32 : index
+  %act_f32 = index.cmp eq, %act_cfg, %c1 : index
   scf.for %e = [%c0 to %c8 step %c1] unroll {
     %col_off = index.mul %e, %c2 : index
     %col0e = index.add %col_first, %col_off : index
@@ -695,7 +844,12 @@ func.def inline @ggml_hrx_mmid128_store_act(%dst: buffer, %d_span: index, %d_col
       %index = index.assume %index0 [range(%index0, 0, 2147483646)] : index
       %in_span = index.cmp ult, %index, %d_span : index
       scf.if %in_span {
-        view.store %h, %dst_view[%index] : f16, view<[%d_span]xf16>
+        scf.if %act_f32 {
+          %dst32_view = buffer.view %dst[%c0_offset] : buffer -> view<[%d_span]xf32>
+          view.store %v, %dst32_view[%index] : f32, view<[%d_span]xf32>
+        } else {
+          view.store %h, %dst_view[%index] : f16, view<[%d_span]xf16>
+        }
       }
     }
   }

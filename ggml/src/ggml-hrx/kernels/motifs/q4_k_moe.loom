@@ -116,7 +116,60 @@ template.def<@ggml.mmid.kload> device @ggml_mmid_kload_q4k(%wtype: index, %weigh
   template.return %raw : vector<16xi32>
 }
 
-template.def<@ggml.mmid.kdecode> device @ggml_mmid_kdecode_q4k(%wtype: index, %raw: vector<16xi32>, %k: index, %part: index) -> (vector<8xf16>, vector<8xf16>, vector<8xf16>, vector<8xf16>) where [eq(%wtype, 12)] {
+template.def<@ggml.mmid.kload> device @ggml_mmid_kload_q5k(%wtype: index, %weight: buffer, %w_span: index, %row_base: index, %k: index, %part: index) -> (vector<16xi32>) where [eq(%wtype, 13)] {
+  %c4 = index.constant 4 : index
+  %c8 = index.constant 8 : index
+  %c16 = index.constant 16 : index
+  %c24 = index.constant 24 : index
+  %c64 = index.constant 64 : index
+  %c87 = index.constant 87 : index
+  %c88 = index.constant 88 : index
+  %c0_offset = index.constant 0 : offset
+  %zero = scalar.constant 0 : i32
+  %span72 = index.assume %w_span [range(%w_span, 88, 2147483647)] : index
+  %span_last = index.sub %span72, %c88 : index
+  %limit0 = index.sub %span72, %c87 : index
+  %k_bounded = index.assume %k [range(%k, 0, 2147483646)] : index
+  %block = index.div %k_bounded, %c64 : index
+  %block4 = index.div %block, %c4 : index
+  %group = index.rem %block, %c4 : index
+  %block_halves = index.mul %block4, %c88 : index
+  %base0 = index.add %row_base, %block_halves : index
+  %base1 = index.assume %base0 [range(%base0, 0, 2147483600)] : index
+  %clamped0 = index.min %base1, %span_last : index
+  %clamped, %limit = index.assume %clamped0, %limit0 [lt(%clamped0, %limit0)] : index, index
+  %extent = index.add %limit, %c87 : index
+  %halves = buffer.view %weight[%c0_offset] : buffer -> view<[%extent]xi16>
+  %g16 = index.mul %group, %c16 : index
+  %p8 = index.mul %part, %c8 : index
+  %qh0 = index.add %clamped, %c8 : index
+  %qh_index = index.add %qh0, %p8 : index
+  %qs0 = index.add %clamped, %c24 : index
+  %qs1 = index.add %qs0, %g16 : index
+  %qs_index = index.add %qs1, %p8 : index
+  %hdr = vector.load %halves[%clamped] : view<[%extent]xi16> -> vector<8xi16>
+  %qs = vector.load %halves[%qs_index] : view<[%extent]xi16> -> vector<8xi16>
+  %hw = vector.bitcast %hdr : vector<8xi16> to vector<4xi32>
+  %qh = vector.load %halves[%qh_index] : view<[%extent]xi16> -> vector<8xi16>
+  %qhw = vector.bitcast %qh : vector<8xi16> to vector<4xi32>
+  %qw = vector.bitcast %qs : vector<8xi16> to vector<4xi32>
+  %h0 = vector.extract %hw[0] : vector<4xi32> -> i32
+  %h1 = vector.extract %hw[1] : vector<4xi32> -> i32
+  %h2 = vector.extract %hw[2] : vector<4xi32> -> i32
+  %h3 = vector.extract %hw[3] : vector<4xi32> -> i32
+  %q0 = vector.extract %qw[0] : vector<4xi32> -> i32
+  %q1 = vector.extract %qw[1] : vector<4xi32> -> i32
+  %q2 = vector.extract %qw[2] : vector<4xi32> -> i32
+  %q3 = vector.extract %qw[3] : vector<4xi32> -> i32
+  %b0 = vector.extract %qhw[0] : vector<4xi32> -> i32
+  %b1 = vector.extract %qhw[1] : vector<4xi32> -> i32
+  %b2 = vector.extract %qhw[2] : vector<4xi32> -> i32
+  %b3 = vector.extract %qhw[3] : vector<4xi32> -> i32
+  %raw = vector.from_elements %h0, %h1, %h2, %h3, %q0, %q1, %q2, %q3, %b0, %b1, %b2, %b3, %zero, %zero, %zero, %zero : vector<16xi32>
+  template.return %raw : vector<16xi32>
+}
+
+func.def inline @ggml_mmid_kdecode_q4q5(%wtype: index, %raw: vector<16xi32>, %k: index, %part: index) -> (vector<8xf16>, vector<8xf16>, vector<8xf16>, vector<8xf16>) {
   %c1 = index.constant 1 : index
   %c2 = index.constant 2 : index
   %c4 = index.constant 4 : index
@@ -140,9 +193,34 @@ template.def<@ggml.mmid.kdecode> device @ggml_mmid_kdecode_q4k(%wtype: index, %r
   %qs = vector.from_elements %q0, %q1, %q2, %q3 : vector<4xi32>
   %dl0, %ml0 = func.call @ggml_mmid_q4k_dl_ml(%hdr, %j0) : (vector<4xi32>, index) -> (f32, f32)
   %dl1, %ml1 = func.call @ggml_mmid_q4k_dl_ml(%hdr, %j1) : (vector<4xi32>, index) -> (f32, f32)
-  %low_w = vector.andi %qs, %nibbles : vector<4xi32>
+  %low4 = vector.andi %qs, %nibbles : vector<4xi32>
   %high_s = vector.shrui %qs, %shift4 : vector<4xi32>
-  %high_w = vector.andi %high_s, %nibbles : vector<4xi32>
+  %high4 = vector.andi %high_s, %nibbles : vector<4xi32>
+  %c13 = index.constant 13 : index
+  %q5 = index.cmp eq, %wtype, %c13 : index
+  %low_w, %high_w = scf.if %q5 -> (vector<4xi32>, vector<4xi32>) {
+    %b0 = vector.extract %raw[8] : vector<16xi32> -> i32
+    %b1 = vector.extract %raw[9] : vector<16xi32> -> i32
+    %b2 = vector.extract %raw[10] : vector<16xi32> -> i32
+    %b3 = vector.extract %raw[11] : vector<16xi32> -> i32
+    %bits = vector.from_elements %b0, %b1, %b2, %b3 : vector<4xi32>
+    %lo_shift = index.cast %j0 : index to i32
+    %hi_shift = index.cast %j1 : index to i32
+    %sl = vector.splat %lo_shift : vector<4xi32>
+    %sh = vector.splat %hi_shift : vector<4xi32>
+    %mask = vector.splati 16843009 : vector<4xi32>
+    %lb = vector.shrui %bits, %sl : vector<4xi32>
+    %hb = vector.shrui %bits, %sh : vector<4xi32>
+    %lm = vector.andi %lb, %mask : vector<4xi32>
+    %hm = vector.andi %hb, %mask : vector<4xi32>
+    %l5 = vector.shli %lm, %shift4 : vector<4xi32>
+    %h5 = vector.shli %hm, %shift4 : vector<4xi32>
+    %lo = vector.ori %low4, %l5 : vector<4xi32>
+    %hi = vector.ori %high4, %h5 : vector<4xi32>
+    scf.yield %lo, %hi : vector<4xi32>, vector<4xi32>
+  } else {
+    scf.yield %low4, %high4 : vector<4xi32>, vector<4xi32>
+  }
   %low_b = vector.bitcast %low_w : vector<4xi32> to vector<16xi8>
   %high_b = vector.bitcast %high_w : vector<4xi32> to vector<16xi8>
   %low_c = vector.uitofp %low_b : vector<16xi8> to vector<16xf16>
@@ -163,5 +241,15 @@ template.def<@ggml.mmid.kdecode> device @ggml_mmid_kdecode_q4k(%wtype: index, %r
   %v1 = vector.slice %low[8] : vector<16xf16> -> vector<8xf16>
   %v2 = vector.slice %high[0] : vector<16xf16> -> vector<8xf16>
   %v3 = vector.slice %high[8] : vector<16xf16> -> vector<8xf16>
-  template.return %v0, %v1, %v2, %v3 : vector<8xf16>, vector<8xf16>, vector<8xf16>, vector<8xf16>
+  func.return %v0, %v1, %v2, %v3 : vector<8xf16>, vector<8xf16>, vector<8xf16>, vector<8xf16>
+}
+
+template.def<@ggml.mmid.kdecode> device @ggml_mmid_kdecode_q4k(%wtype: index, %raw: vector<16xi32>, %k: index, %part: index) -> (vector<8xf16>, vector<8xf16>, vector<8xf16>, vector<8xf16>) where [eq(%wtype, 12)] {
+  %a, %b, %c, %d = func.call @ggml_mmid_kdecode_q4q5(%wtype, %raw, %k, %part) : (index, vector<16xi32>, index, index) -> (vector<8xf16>, vector<8xf16>, vector<8xf16>, vector<8xf16>)
+  template.return %a, %b, %c, %d : vector<8xf16>, vector<8xf16>, vector<8xf16>, vector<8xf16>
+}
+
+template.def<@ggml.mmid.kdecode> device @ggml_mmid_kdecode_q5k(%wtype: index, %raw: vector<16xi32>, %k: index, %part: index) -> (vector<8xf16>, vector<8xf16>, vector<8xf16>, vector<8xf16>) where [eq(%wtype, 13)] {
+  %a, %b, %c, %d = func.call @ggml_mmid_kdecode_q4q5(%wtype, %raw, %k, %part) : (index, vector<16xi32>, index, index) -> (vector<8xf16>, vector<8xf16>, vector<8xf16>, vector<8xf16>)
+  template.return %a, %b, %c, %d : vector<8xf16>, vector<8xf16>, vector<8xf16>, vector<8xf16>
 }
