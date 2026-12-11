@@ -869,16 +869,16 @@ int ggml_hrx_fuse_mul_mat_q8_pair32(ggml_backend_hrx_context * ctx, const ggml_c
     if (absorbed != nullptr) {
         return j;
     }
-    // GGML_HRX_Q8_PAIR16=1: 16 columns for each workgroup, staged 2 KB of each input row at a time (the same sums). gfx1151,
-    // Qwen4-35B-A3B ssm_beta_alpha (2 x Q8_0 [2048,32]) x 4096 columns, model graph device timestamps, 2026-12-11: 0.48 ms
-    // against 0.83 ms per call. The same kernel with 128 B of each row at a time took 1.08 ms.
-    static const bool pair16 = [] {
-        const char * v = std::getenv("GGML_HRX_Q8_PAIR16");
+    // GGML_HRX_Q8_PAIR8=1: 8 columns for each workgroup, the input rows read in contiguous 16 KB sweeps (the same sums). gfx1151,
+    // Qwen4-35B-A3B ssm_beta_alpha (2 x Q8_0 [2048,32]) x 4096 columns, model graph device timestamps, 2026-12-12: 0.36 ms
+    // against 0.83 ms per call. With 128 B or 2 KB of each row at a time the same structure took 1.08 / 0.48 ms.
+    static const bool pair8 = [] {
+        const char * v = std::getenv("GGML_HRX_Q8_PAIR8");
         return v != nullptr && std::strcmp(v, "1") == 0;
     }();
     ggml_hrx_kernel_desc desc;
     desc.file   = "matmul/mul_mat_wmma_q8_pair.loom";
-    desc.symbol = pair16 ? "ggml_mul_mat_wmma_q8_pair16" : "ggml_mul_mat_wmma_q8_pair32";
+    desc.symbol = pair8 ? "ggml_mul_mat_wmma_q8_pair8" : "ggml_mul_mat_wmma_q8_pair32";
     desc.libs   = ggml_hrx_mul_mat_libs;
     desc.libs.push_back("matmul/mul_mat_wmma_q8_0.loom");
     desc.libs.push_back("matmul/lib/mm_wmma.loom");
