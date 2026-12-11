@@ -7,11 +7,19 @@
 #include "llama.h"
 #include "llama-cpp.h"
 #include "../src/llama-ext.h"
+
+// the memory classes are not exported with LLAMA_API, so a Windows build with shared libraries cannot use them
+#if !defined(_WIN32) || !defined(LLAMA_SHARED)
+#define TEST_MEMORY_INTERNALS
+#endif
+
+#ifdef TEST_MEMORY_INTERNALS
 #include "../src/llama-kv-cache.h"
 #include "../src/llama-kv-cache-iswa.h"
 #include "../src/llama-memory-hybrid.h"
 #include "../src/llama-memory-hybrid-idx.h"
 #include "../src/llama-memory-recurrent.h"
+#endif
 
 #include <algorithm>
 #include <array>
@@ -2141,6 +2149,7 @@ static int test_kv_shift(const std::string & arch_filter, const size_t seed, con
     return n_failed == 0 ? 0 : 1;
 }
 
+#ifdef TEST_MEMORY_INTERNALS
 static std::vector<const llama_kv_cache *> get_kv_caches(llama_memory_t mem) {
     if (const auto * kv = dynamic_cast<const llama_kv_cache *>(mem)) {
         return { kv };
@@ -2183,12 +2192,22 @@ static bool free_rows_are_zero(llama_memory_t mem, llama_seq_id seq_id) {
     return true;
 }
 
-static const llama_memory_recurrent * get_recurrent(llama_memory_t mem) {
-    if (const auto * hybrid = dynamic_cast<const llama_memory_hybrid *>(mem)) {
-        return hybrid->get_mem_recr();
-    }
-    return dynamic_cast<const llama_memory_recurrent *>(mem);
+// true if the recurrent state of the sequence is not in the cell of its own id, or if there is none
+static bool recurrent_state_moved(llama_memory_t mem, llama_seq_id seq_id) {
+    const auto * hybrid = dynamic_cast<const llama_memory_hybrid *>(mem);
+    const auto * recr   = hybrid ? hybrid->get_mem_recr() : dynamic_cast<const llama_memory_recurrent *>(mem);
+
+    return !recr || recr->cells[seq_id].tail != seq_id;
 }
+#else
+static bool free_rows_are_zero(llama_memory_t, llama_seq_id) {
+    return true; // not checked
+}
+
+static bool recurrent_state_moved(llama_memory_t, llama_seq_id) {
+    return true; // not checked
+}
+#endif
 
 // a copy of a sequence in another stream, rolled back to an earlier position, must continue like the source rolled back in place
 static int test_seq_fork(const std::string & arch_filter, const size_t seed, const float stdev, int verbosity) {
@@ -2252,8 +2271,7 @@ static int test_seq_fork(const std::string & arch_filter, const size_t seed, con
             llama_memory_seq_cp(mem, 3, 0, -1, -1);
             decode(ctx, 3, n, 1, 4);
 
-            const auto * recr = get_recurrent(mem);
-            GGML_ASSERT(!recr || recr->cells[0].tail != 0);
+            GGML_ASSERT(recurrent_state_moved(mem, 0));
         };
 
         for (const bool moved : { false, true }) {
