@@ -1026,8 +1026,16 @@ int ggml_hrx_fuse_dsv4_hc_deferred(ggml_backend_hrx_context * ctx, const ggml_cg
     }
     std::vector<int> back;
     static const char * expert_mode = std::getenv("GGML_HRX_HC_EXPERT8");
-    const bool expert = expert_mode && std::strcmp(expert_mode, "1") == 0 &&
+    bool expert = expert_mode && std::strcmp(expert_mode, "1") == 0 &&
         ggml_hrx_fuse_dsv4_hc_post_norm_impl(ctx, g, i, &back, true, true) >= i;
+    // GGML_HRX_HC_DEFERRED_ROUTED=1: if an earlier fusion (the MoE combine) owns the routed expert nodes, keep the deferred norm
+    // without them. The plan sees free nodes, the run sees the nodes this fusion absorbed.
+    static const bool routed = [] { const char * e = std::getenv("GGML_HRX_HC_DEFERRED_ROUTED"); return e && std::strcmp(e, "1") == 0; }();
+    if (expert && routed) {
+        for (int k : back) {
+            expert = expert && (ggml_hrx_fuse_node_free(ctx, k) || (absorbed == nullptr && ggml_hrx_fuse_absorbed(ctx, k)));
+        }
+    }
     if (!expert) {
         back.clear();
         if (ggml_hrx_fuse_dsv4_hc_post_norm_impl(ctx, g, i, &back, false, true) < i) {
