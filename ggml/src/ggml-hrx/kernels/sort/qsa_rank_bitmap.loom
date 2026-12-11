@@ -432,7 +432,9 @@ kernel.def target(@ggml_wave32) export("ggml_qsa_rank_bitmap") @ggml_qsa_rank_bi
   // Two quartets per lane keep round order and halve workgroup scan traffic.
   %c2_idx = index.constant 2 : index
   %eq_stride = index.mul %c2_idx, %wg : index
-  %eq_rounds = index.div %assert_n, %eq_stride : index
+  %eq_stride_m1 = index.sub %eq_stride, %c1 : index
+  %eq_span = index.add %assert_n, %eq_stride_m1 : index
+  %eq_rounds = index.div %eq_span, %eq_stride : index
   %eq_end = scf.for %r = [%c0 to %eq_rounds step %c1](%eq_base = %c0_i32 : i32) -> (i32) {
     %round_base = index.mul %r, %eq_stride : index
     %two_item = index.mul %c2_idx, %item : index
