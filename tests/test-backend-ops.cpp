@@ -5288,6 +5288,47 @@ struct test_hc_f32_consumer : public test_case {
 };
 
 
+// Shared-expert SwiGLU head as qwen4exp builds it: up and gate Q8_0 projections of one input, then swiglu(gate, up).
+// ggml-hrx runs the three nodes as one kernel with GGML_HRX_SHEXP_GLU=1.
+struct test_shexp_glu : public test_case {
+    const int tokens;
+
+    test_shexp_glu(int tokens) : tokens(tokens) {}
+    std::string op_desc(ggml_tensor *) override { return "SHEXP_GLU"; }
+    std::string vars() override { return VARS_TO_STR1(tokens); }
+    bool run_whole_graph() override { return true; }
+    double max_nmse_err() override { return 5e-4; }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        auto * x  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 2048, tokens);
+        auto * wu = ggml_new_tensor_2d(ctx, GGML_TYPE_Q8_0, 2048, 512);
+        auto * wg = ggml_new_tensor_2d(ctx, GGML_TYPE_Q8_0, 2048, 512);
+        auto * up   = ggml_mul_mat(ctx, wu, x);
+        auto * gate = ggml_mul_mat(ctx, wg, x);
+        return ggml_swiglu_split(ctx, gate, up);
+    }
+};
+
+// Attention output gate of a prefill: sigmoid of the gate half of each [2 x head_dim] block of the q projection rows,
+// times the attention output. ggml-hrx reads the gate view in place with GGML_HRX_ATTN_GATE_ROWS=1.
+struct test_attn_gate_rows : public test_case {
+    const int tokens;
+
+    test_attn_gate_rows(int tokens) : tokens(tokens) {}
+    std::string op_desc(ggml_tensor *) override { return "ATTN_GATE_ROWS"; }
+    std::string vars() override { return VARS_TO_STR1(tokens); }
+    bool run_whole_graph() override { return true; }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        const int d = 256, heads = 16;
+        auto * q = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 2 * d * heads, tokens);
+        auto * x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, d * heads, tokens);
+        auto * gate = ggml_view_3d(ctx, q, d, heads, tokens, q->nb[0] * d * 2, q->nb[1], q->nb[0] * d);
+        gate = ggml_cont_2d(ctx, gate, d * heads, tokens);
+        return ggml_mul(ctx, x, ggml_sigmoid(ctx, gate));
+    }
+};
+
 // HC16: two chained combine-norms at 512 tokens. The first combined stream is read only by its own norm and the next
 // combine (BF16-only residual stream), the second is dead after its norm, so without the out_res -> out_xn allocation
 // dependency the allocator hands its buffer to the normalized output, the alias check refuses the fused kernel, and the
@@ -16878,6 +16919,12 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         }
     }
 
+    for (int tokens : {512, 1000, 4096}) {
+        test_cases.emplace_back(new test_shexp_glu(tokens));
+    }
+    for (int tokens : {1, 2, 4096}) {
+        test_cases.emplace_back(new test_attn_gate_rows(tokens));
+    }
     for (int tokens : {31, 32, 128, 511, 512, 513, 1024}) {
         for (ggml_type type : {GGML_TYPE_F32, GGML_TYPE_Q8_0}) {
             test_cases.emplace_back(new test_hc_f32_consumer(tokens, type));
