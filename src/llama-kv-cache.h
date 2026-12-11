@@ -35,12 +35,14 @@ public:
         // data for ggml_set_rows
         using idx_vec_t = std::vector<uint32_t>;
 
-        // number of streams: ns = s1 - s0 + 1
+        // streams s0, s0 + sd, ..., s1
         uint32_t s0;
         uint32_t s1;
 
         std::vector<llama_seq_id> strm; // [ns]
         std::vector<idx_vec_t>    idxs; // [ns]
+
+        uint32_t sd = 1; // step between the streams
 
         uint32_t head() const {
             GGML_ASSERT(idxs.size() == 1);
