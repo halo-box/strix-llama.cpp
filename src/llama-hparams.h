@@ -72,6 +72,7 @@ struct llama_hparams {
     uint32_t n_embd;
     uint32_t n_layer_all;
     uint32_t n_layer_nextn = 0;
+    bool     nextn_hnorm_full = false; // qwen4exp MTP: norm the hidden row over hc*n_embd, not per hc stream
     uint32_t n_layer_decision = 0; // trailing blocks that form the decision head
 
     // granite-switch: index of the single-head "router" KV layer that encodes

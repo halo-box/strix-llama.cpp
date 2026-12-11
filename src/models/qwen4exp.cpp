@@ -107,6 +107,12 @@ void llama_model_qwen4exp::load_arch_hparams(llama_model_loader & ml) {
 
 
     ml.get_key(LLM_KV_NEXTN_PREDICT_LAYERS, hparams.n_layer_nextn, false);
+    {   // The Qwen4 MTP head takes its hidden row normed over the full hc*n_embd width (ggml-org #33778), the
+        // Flash-Next preview head takes it normed per hc stream. No GGUF key says which: use the pre-tokenizer.
+        std::string tokenizer_pre;
+        ml.get_key(LLM_KV_TOKENIZER_PRE, tokenizer_pre, false);
+        hparams.nextn_hnorm_full = tokenizer_pre == "qwen4";
+    }
     ml.get_key(LLM_KV_ATTENTION_INDEXER_HEAD_COUNT, hparams.indexer_n_head);
     ml.get_key(LLM_KV_ATTENTION_INDEXER_KEY_LENGTH, hparams.indexer_head_size);
     ml.get_key(LLM_KV_ATTENTION_INDEXER_TOP_K,      hparams.indexer_top_k);
@@ -585,14 +591,19 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params)
     }
     if (!inp_attn) { inp_attn = build_attn_inp_kv(); }
 
-    // Grouped RMSNorm: each hc stream is normed over its own n_embd, and gamma is applied
-    // across the whole [hc*n_embd] row. Norming the full row instead couples the streams
-    // through a shared scale, which is not what the head was trained on and measurably
-    // costs draft acceptance.
-    ggml_tensor * h_norm = ggml_reshape_3d(ctx0, h, n_embd, hc, n_tokens);
-    h_norm = ggml_rms_norm(ctx0, h_norm, hparams.f_norm_rms_eps);
-    h_norm = ggml_reshape_2d(ctx0, h_norm, hc*n_embd, n_tokens);
-    h_norm = ggml_mul(ctx0, h_norm, layer.nextn.hnorm);
+    // The head must get the norm it was trained on: the wrong one costs draft acceptance in both directions.
+    // Gamma is applied across the whole [hc*n_embd] row in both.
+    ggml_tensor * h_norm;
+    if (hparams.nextn_hnorm_full) {
+        // Qwen4: one RMSNorm over the full row (ggml-org #33778)
+        h_norm = build_norm(h, layer.nextn.hnorm, nullptr, LLM_NORM_RMS, il);
+    } else {
+        // Flash-Next: grouped RMSNorm, each hc stream is normed over its own n_embd
+        h_norm = ggml_reshape_3d(ctx0, h, n_embd, hc, n_tokens);
+        h_norm = ggml_rms_norm(ctx0, h_norm, hparams.f_norm_rms_eps);
+        h_norm = ggml_reshape_2d(ctx0, h_norm, hc*n_embd, n_tokens);
+        h_norm = ggml_mul(ctx0, h_norm, layer.nextn.hnorm);
+    }
     h_norm = ggml_reshape_3d(ctx0, h_norm, n_embd, hc, n_tokens);
     cb(h_norm, "mtp_hnorm", il);
 
