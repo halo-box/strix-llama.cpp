@@ -1778,8 +1778,7 @@ void llama_memory_hybrid_idx::qsa_invalidate() {
 }
 
 bool llama_memory_hybrid_idx::qsa_recover(llama_seq_id seq) {
-    if (mem_idx->get_n_stream() != 1) { return false; }
-    const auto & raw = mem_idx->get_cells(seq);
+    const auto & raw = mem_idx->get_cells(seq); // the cells of the sequence's own stream
     if (raw.size() != qsa_prefix.positions.size()) { return false; }
     qsa_prefix_state rebuilt(qsa_prefix.positions.size());
     if (!qsa_rebuild_prefix(raw, seq, rebuilt)) { return false; }
@@ -1804,7 +1803,7 @@ void llama_memory_hybrid_idx::qsa_apply(const llama_ubatch & u, const llama_kv_c
         p[i] = u.pos[i];
         if (pos_2d) { y[i] = u.pos[i+u.n_tokens]; x[i] = u.pos[i+2*u.n_tokens]; }
     }
-    // a unified cache serves its sequences in turn: when another sequence comes next, rebuild the prefix from its cells
+    // the cache serves its sequences in turn: when another sequence comes next, rebuild the prefix from its cells
     // a sequence whose cells do not form a prefix is tried once, until the state changes again
     if (qsa_prefix.valid && qsa_prefix.sequence >= 0 && qsa_prefix.sequence != seq) {
         qsa_invalidate(); // another sequence's turn: track this one from its first ubatch on
