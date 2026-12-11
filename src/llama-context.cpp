@@ -3315,6 +3315,7 @@ uint32_t llama_context::graph_max_nodes() const {
         model.arch == LLM_ARCH_QWEN4EXP ||
         model.arch == LLM_ARCH_DEEPSEEK4 ||
         model.arch == LLM_ARCH_DEEPSEEK41 ||
+        model.arch == LLM_ARCH_ERNIE5_5 ||
         model.arch == LLM_ARCH_XING4_0 ||
         (model.arch == LLM_ARCH_DFLASH && model.hparams.dsv4_hc_mult > 0) ||
         model.arch == LLM_ARCH_NANBEIGE ||
@@ -5230,6 +5231,12 @@ llama_context * llama_init_from_model(
         params.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_DISABLED;
     }
 
+    if (model->split_mode() == LLAMA_SPLIT_MODE_TENSOR && model->arch == LLM_ARCH_ERNIE5_5) {
+        // the grouped output projection and the VHA head mix need every head; there is no split rule for them
+        LLAMA_LOG_ERROR("%s: ERNIE 5.5 does not support SPLIT_MODE_TENSOR\n", __func__);
+        return nullptr;
+    }
+
     if (model->split_mode() == LLAMA_SPLIT_MODE_TENSOR) {
         if (params.flash_attn_type == LLAMA_FLASH_ATTN_TYPE_AUTO) {
             LLAMA_LOG_INFO("%s: enabling flash_attn since it is required for SPLIT_MODE_TENSOR\n", __func__);
@@ -5244,8 +5251,14 @@ llama_context * llama_init_from_model(
         }
     }
 
-    if ((model->hparams.is_mla() || model->arch == LLM_ARCH_DEEPSEEK4 || model->arch == LLM_ARCH_DEEPSEEK41) && params.type_k != params.type_v) {
+    if ((model->hparams.is_mla() || model->arch == LLM_ARCH_DEEPSEEK4 || model->arch == LLM_ARCH_DEEPSEEK41 || model->arch == LLM_ARCH_ERNIE5_5) && params.type_k != params.type_v) {
         LLAMA_LOG_ERROR("%s: model does not support different K (%s) and V (%s) cache types\n", __func__, ggml_type_name(params.type_k), ggml_type_name(params.type_v));
+        return nullptr;
+    }
+
+    // ERNIE 5.5's MLA layers read the K cache rows directly (attention and indexer)
+    if (model->arch == LLM_ARCH_ERNIE5_5 && ggml_is_quantized(params.type_k)) {
+        LLAMA_LOG_ERROR("%s: ERNIE 5.5 does not support a quantized K cache (%s)\n", __func__, ggml_type_name(params.type_k));
         return nullptr;
     }
 
@@ -5255,6 +5268,7 @@ llama_context * llama_init_from_model(
             model->arch == LLM_ARCH_DEEPSEEK32 ||
             model->arch == LLM_ARCH_DEEPSEEK4 ||
             model->arch == LLM_ARCH_DEEPSEEK41 ||
+            model->arch == LLM_ARCH_ERNIE5_5 ||
             model->arch == LLM_ARCH_GLM_DSA ||
             model->arch == LLM_ARCH_GLM5_NEXT ||
             model->arch == LLM_ARCH_DOTS3NOTE ||

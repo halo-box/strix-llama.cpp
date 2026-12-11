@@ -218,6 +218,8 @@ static llama_model * llama_model_mapping(llm_arch arch, const llama_model_params
             return new llama_model_deepseek4(params);
         case LLM_ARCH_DEEPSEEK41:
             return new llama_model_deepseek41(params);
+        case LLM_ARCH_ERNIE5_5:
+            return new llama_model_ernie5_5(params);
         case LLM_ARCH_XING4_0:
             return new llama_model_xing4_0(params);
         case LLM_ARCH_GLM_DSA:
@@ -2310,6 +2312,10 @@ void llama_model_base::load_hparams_hadamard(llama_model_loader & ml) {
             // inkling2_loop (Inkling-2-Mini): routed experts (fused gate_up + down) go through build_moe_ffn ->
             // build_lora_mm_id, every pass of the looped core included; llama_verify_hadamard_graph is the backstop.
             case LLM_ARCH_INKLING2_LOOP:
+            // ernie5_5: verified for the latent MoE's routed experts (gate / up read the ffn_routed_down output, down the
+            // SITU output), which go through build_moe_ffn -> build_lora_mm_id. Other weights are not checked (the output
+            // head is a plain ggml_mul_mat here); llama_verify_hadamard_graph throws if a folded weight skips its transform.
+            case LLM_ARCH_ERNIE5_5:
                 break;
             default:
                 throw std::runtime_error(format(
@@ -3513,6 +3519,7 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                             nullptr);
                 }
             } break;
+        case LLM_ARCH_ERNIE5_5:
         case LLM_ARCH_DEEPSEEK41:
         case LLM_ARCH_DEEPSEEK4:
             {
@@ -3981,7 +3988,7 @@ int32_t llama_model_n_head_kv(const llama_model * model) {
 int32_t llama_model_n_swa(const llama_model * model) {
     // dsv4 kv-cache has SWA but it cannot be used as a rollback because of
     // other compression ratios, so we return 0 here
-    if (model->arch == LLM_ARCH_DEEPSEEK4 || model->arch == LLM_ARCH_DEEPSEEK41) {
+    if (model->arch == LLM_ARCH_DEEPSEEK4 || model->arch == LLM_ARCH_DEEPSEEK41 || model->arch == LLM_ARCH_ERNIE5_5) {
         return 0;
     }
     return model->hparams.n_swa;
@@ -4061,6 +4068,7 @@ llama_rope_type llama_model_rope_type(const llama_model * model) {
         case LLM_ARCH_DEEPSEEK32:
         case LLM_ARCH_DEEPSEEK4:
         case LLM_ARCH_DEEPSEEK41:
+        case LLM_ARCH_ERNIE5_5:
         case LLM_ARCH_MUSE_GLIMMER:
         case LLM_ARCH_XING4_0:
         case LLM_ARCH_MUSE_SPARK:
