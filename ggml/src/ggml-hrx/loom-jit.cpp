@@ -169,6 +169,24 @@ static hrx_status_t status_from_result(const loomc_result_t * result, const char
     return make_status(HRX_STATUS_FAILED_PRECONDITION, message);
 }
 
+// True if every error of a failed result is AMDGPU/052: the final resources of the kernel do not admit one complete fixed-size
+// workgroup with the waves it requires on each SIMD. Loom diagnostic codes are stable and never reused.
+static bool only_not_resident(const loomc_result_t * result) {
+    const loomc_string_view_t code  = loomc_make_cstring_view("AMDGPU/052");
+    bool                      found = false;
+    for (loomc_host_size_t i = 0; result != nullptr && i < loomc_result_diagnostic_count(result); ++i) {
+        const loomc_diagnostic_t * diag = loomc_result_diagnostic_at(result, i);
+        if (diag == nullptr || diag->severity != LOOMC_DIAGNOSTIC_SEVERITY_ERROR) {
+            continue;
+        }
+        if (!loomc_string_view_equal(diag->code, code)) {
+            return false;
+        }
+        found = true;
+    }
+    return found;
+}
+
 static const loomc_artifact_t * find_artifact(const loomc_result_t * result, artifact_selector selector, const char * format) {
     const loomc_string_view_t fmt = loomc_make_cstring_view(format);
     for (loomc_host_size_t i = 0; i < loomc_result_artifact_count(result); ++i) {
@@ -348,7 +366,8 @@ void ggml_hrx_loom_jit_free(ggml_hrx_loom_jit * jit) {
 static hrx_status_t ggml_hrx_loom_compile_impl(ggml_hrx_loom_jit * jit, const ggml_hrx_loom_compile_options * options,
                                                ggml_hrx_loom_compile_result * out_result) {
     out_result->hsaco.clear();
-    out_result->launch = nullptr;
+    out_result->launch       = nullptr;
+    out_result->not_resident = false;
     if (options->source.data == nullptr || options->source.size == 0 || options->symbol == nullptr) {
         return make_status(HRX_STATUS_INVALID_ARGUMENT, "Loom compile needs a source and a symbol");
     }
@@ -456,6 +475,7 @@ static hrx_status_t ggml_hrx_loom_compile_impl(ggml_hrx_loom_jit * jit, const gg
     }
     status = status_from_result(result.get(), "Loom compilation failed");
     if (!hrx_status_is_ok(status)) {
+        out_result->not_resident = only_not_resident(result.get());
         return status;
     }
 
@@ -492,6 +512,7 @@ static hrx_status_t ggml_hrx_loom_compile_impl(ggml_hrx_loom_jit * jit, const gg
     }
     status = status_from_result(result.get(), "AMDGPU code object emission failed");
     if (!hrx_status_is_ok(status)) {
+        out_result->not_resident = only_not_resident(result.get());
         return status;
     }
     const loomc_artifact_t * hsaco = find_artifact(result.get(), LOOM_ARTIFACT_KERNEL, LOOMC_ARTIFACT_FORMAT_AMDGPU_HSACO);

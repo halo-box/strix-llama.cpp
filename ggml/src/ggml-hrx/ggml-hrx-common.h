@@ -46,6 +46,9 @@ struct ggml_hrx_kernel_desc {
     std::vector<const char *>                        libs;
     std::vector<std::pair<std::string, std::string>> config;
     const std::string *                              source = nullptr; // Generated Loom source instead of the embedded file.
+    // The caller runs another kernel if this one does not fit: if Loom refuses it only because its fixed workgroup does not
+    // fit the waves it requires on each SIMD (AMDGPU/052), the refusal is logged at debug level instead of as an error.
+    bool                                             may_not_fit = false;
 };
 
 struct ggml_hrx_device_context {
