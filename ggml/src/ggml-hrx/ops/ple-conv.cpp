@@ -2,6 +2,8 @@
 
 #include <algorithm>
 #include <climits>
+#include <cstdlib>
+#include <cstring>
 #include <vector>
 
 namespace {
@@ -63,7 +65,8 @@ const ggml_tensor * ple_node(const ggml_cgraph * g, int k) {
     return k >= 0 && k < g->n_nodes ? g->nodes[k] : nullptr;
 }
 
-bool ple_match_at(const ggml_cgraph * g, int i, ple_match & m) {
+// prefill: T >= P tokens of one sequence (ggml_ple_conv_prefill_f32), else decode with T = 1.
+bool ple_match_at(const ggml_cgraph * g, int i, ple_match & m, bool prefill) {
     const ggml_tensor * x = g->nodes[i];
     if (x->op != GGML_OP_CONCAT || ggml_get_op_params_i32(x, 0) != 0 || !ple_f32(x) ||
         (x->flags & GGML_TENSOR_FLAG_OUTPUT) != 0 || x->ne[3] != 1) {
@@ -71,13 +74,14 @@ bool ple_match_at(const ggml_cgraph * g, int i, ple_match & m) {
     }
     const ggml_tensor * past = x->src[0];
     const ggml_tensor * cur  = x->src[1];
-    if (!ple_f32(past) || !ple_f32(cur) || past->ne[3] != 1 || cur->ne[3] != 1) {
+    // prefill: cur is the transposed view of the [C, T] input, not contiguous; its strides are checked below
+    if (!ple_f32(past) || !(prefill ? cur->type == GGML_TYPE_F32 : ple_f32(cur)) || past->ne[3] != 1 || cur->ne[3] != 1) {
         return false;
     }
     const int64_t T = cur->ne[0];
     const int64_t C = cur->ne[1];
     const int64_t S = cur->ne[2];
-    if (T != 1 || S != 1 || C < 4 || C % 4 != 0 || past->ne[0] < 1 || past->ne[1] != C || past->ne[2] != S ||
+    if ((prefill ? T < 2 || T < past->ne[0] || T > 65535 : T != 1) || S != 1 || C < 4 || C % 4 != 0 || past->ne[0] < 1 || past->ne[1] != C || past->ne[2] != S ||
         x->ne[0] != past->ne[0] + T || x->ne[1] != C || x->ne[2] != S) {
         return false;
     }
@@ -245,8 +249,8 @@ bool ple_match_at(const ggml_cgraph * g, int i, ple_match & m) {
         return false;
     }
     const ggml_tensor * hidden = a2->src[0] == a1 ? a2->src[1] : a2->src[0];
-    if (!ple_f32(gated) || !ple_f32(hidden) || gated->ne[0] < 1 || gated->ne[1] < 1 || gated->ne[2] != 1 ||
-        hidden->ne[0] != gated->ne[0] || hidden->ne[1] != gated->ne[1] || hidden->ne[2] != 1 ||
+    if (!ple_f32(gated) || !ple_f32(hidden) || gated->ne[0] < 1 || gated->ne[1] < 1 || gated->ne[2] != T ||
+        hidden->ne[0] != gated->ne[0] || hidden->ne[1] != gated->ne[1] || hidden->ne[2] != T ||
         C != gated->ne[0] * gated->ne[1]) {
         return false;
     }
@@ -282,7 +286,7 @@ bool ple_match_at(const ggml_cgraph * g, int i, ple_match & m) {
     // The fused kernel reads past and cur before it writes store. An in-place store over past is safe only
     // when ps[1] == P: each lane then owns one channel and its rolling read of column col+1 cannot touch
     // another lane's write. A store at any other offset would race with a later lane's tap reads.
-    if (ggml_hrx_overlap(m.store, past) &&
+    if (!prefill && ggml_hrx_overlap(m.store, past) &&
         (ps[1] != past->ne[0] || m.store->data != past->data)) {
         return false;
     }
@@ -315,10 +319,10 @@ bool ple_match_at(const ggml_cgraph * g, int i, ple_match & m) {
     return true;
 }
 
-ggml_hrx_kernel * ple_kernel(ggml_backend_hrx_context * ctx) {
+ggml_hrx_kernel * ple_kernel(ggml_backend_hrx_context * ctx, const char * symbol = "ggml_ple_conv_dilated_f32") {
     ggml_hrx_kernel_desc desc;
-    desc.file   = "fused/ple_conv_dilated_f32.loom";
-    desc.symbol = "ggml_ple_conv_dilated_f32";
+    desc.file   = std::strcmp(symbol, "ggml_ple_conv_dilated_f32") == 0 ? "fused/ple_conv_dilated_f32.loom" : "fused/ple_conv_prefill_f32.loom";
+    desc.symbol = symbol;
     desc.config.push_back(ggml_hrx_elementwise_wg_config(ctx->device));
     return ggml_hrx_get_kernel(ctx->device, desc);
 }
@@ -356,20 +360,62 @@ bool ple_run(ggml_backend_hrx_context * ctx, const ple_match & m) {
         { m.past, m.cur, &wfull, m.store, m.gated, m.hidden, m.out });
 }
 
+// The conv for all tokens, then the state store: it can be placed over past, which the first dispatch reads.
+bool ple_run_prefill(ggml_backend_hrx_context * ctx, const ple_match & m) {
+    int64_t ps[GGML_MAX_DIMS];
+    int64_t cs[GGML_MAX_DIMS];
+    int64_t ws[GGML_MAX_DIMS];
+    ggml_tensor wfull = *m.w;
+    wfull.ne[0]     = m.C * (int64_t) m.taps.size();
+    wfull.ne[1]     = 1;
+    wfull.nb[0]     = sizeof(float);
+    wfull.view_src  = nullptr;
+    wfull.data      = m.w->data;
+    if (!ggml_hrx_elem_strides(m.past, ps) || !ggml_hrx_elem_strides(m.cur, cs) || !ggml_hrx_elem_strides(&wfull, ws)) {
+        return false;
+    }
+    const int64_t T = m.cur->ne[0];
+    const std::vector<const ggml_tensor *> out_writes = { m.out };
+    ctx->dispatch_writes = &out_writes;
+    const bool ok = ggml_hrx_dispatch(ctx, ple_kernel(ctx, "ggml_ple_conv_prefill_f32"), { m.C, T },
+        {
+            m.C, T, m.P, m.dil, (int64_t) m.taps.size(),
+            ps[0], ps[1], (int64_t) (ggml_nbytes(m.past) / 4),
+            cs[0], cs[1], (int64_t) (ggml_nbytes(m.cur) / 4),
+            ws[0], ws[1], (int64_t) (ggml_nbytes(&wfull) / 4),
+            (int64_t) (ggml_nbytes(m.gated) / 4), (int64_t) (ggml_nbytes(m.hidden) / 4), (int64_t) (ggml_nbytes(m.out) / 4),
+        },
+        { m.past, m.cur, &wfull, m.gated, m.hidden, m.out });
+    const std::vector<const ggml_tensor *> store_writes = { m.store };
+    ctx->dispatch_writes = &store_writes;
+    const int64_t lanes = m.P * m.C;
+    return ok && ggml_hrx_dispatch(ctx, ple_kernel(ctx, "ggml_ple_conv_prefill_store"), { lanes },
+        { lanes, T, m.P, cs[0], cs[1], (int64_t) (ggml_nbytes(m.cur) / 4), (int64_t) (ggml_nbytes(m.store) / 4) },
+        { m.cur, m.store });
+}
+
 } // namespace
 
 int ggml_hrx_fuse_ple_conv_dilated(ggml_backend_hrx_context * ctx, const ggml_cgraph * cgraph, int i, std::vector<int> * absorbed) {
+    // GGML_HRX_PLE_CONV_PREFILL=1: also the prefill conv (T >= P), which reads the CONCAT sources in place
+    static const bool prefill_on = [] { const char * e = std::getenv("GGML_HRX_PLE_CONV_PREFILL"); return e && std::strcmp(e, "1") == 0; }();
     ple_match m;
-    if (!ple_match_at(cgraph, i, m)) {
-        return -1;
+    bool prefill = false;
+    if (!ple_match_at(cgraph, i, m, false)) {
+        m = ple_match();
+        if (!prefill_on || !ple_match_at(cgraph, i, m, true)) {
+            return -1;
+        }
+        prefill = true;
     }
     if (absorbed != nullptr) {
-        return ple_kernel(ctx) != nullptr ? m.last : -1;
+        return (prefill ? ple_kernel(ctx, "ggml_ple_conv_prefill_f32") != nullptr && ple_kernel(ctx, "ggml_ple_conv_prefill_store") != nullptr
+                        : ple_kernel(ctx) != nullptr) ? m.last : -1;
     }
     ctx->cur_node = cgraph->nodes[i];
     const std::vector<const ggml_tensor *> writes = { m.store, m.out };
     ctx->dispatch_writes = &writes;
-    const bool ok = ple_run(ctx, m);
+    const bool ok = prefill ? ple_run_prefill(ctx, m) : ple_run(ctx, m);
     ctx->dispatch_writes = nullptr;
     if (!ok) {
         GGML_ABORT("%s: failed to run nodes %d..%d (%s)", __func__, i, m.last, cgraph->nodes[i]->name);
