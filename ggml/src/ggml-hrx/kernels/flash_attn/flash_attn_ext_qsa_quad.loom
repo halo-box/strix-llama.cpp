@@ -415,10 +415,12 @@ func.def inline @ggml_qsa_quad_store(%acc: vector<8xf32>, %den: vector<8xf32>, %
   func.return
 }
 
+// The quads vary fastest in the grid, so the workgroups that run together read one KV head. gfx1151, 4096 queries at
+// 32768 keys with recorded Qwen4 selections: 21.9 ms against 22.7 ms with the KV heads fastest.
 kernel.def target(@ggml_wave32) export("ggml_flash_attn_ext_qsa_quad") @ggml_flash_attn_ext_qsa_quad(%n_kvh: index, %n_quads: index) {
   %threads = index.constant 128 : index
   %one = index.constant 1 : index
-  kernel.launch.config workgroups(%n_kvh, %n_quads, %one) workgroup_size(%threads, %one, %one) : index
+  kernel.launch.config workgroups(%n_quads, %n_kvh, %one) workgroup_size(%threads, %one, %one) : index
 } launch(%n_q_in: index, %n_head_in: index, %n_kv_in: index, %q_s1_in: index, %q_s2_in: index, %q_span_in: index, %k_s1_in: index, %k_s2_in: index, %v_s2_in: index, %dst_span_in: index, %n_quads_in: index, %cap_in: index, %u_span_in: index, %scale_bits: index, %q: buffer, %k: buffer, %v: buffer, %u: buffer, %dst: buffer) {
   %n_q = index.assume %n_q_in [range(%n_q_in, 1, 32768)] : index
   %n_head = index.assume %n_head_in [range(%n_head_in, 8, 128)] : index
@@ -432,12 +434,12 @@ kernel.def target(@ggml_wave32) export("ggml_flash_attn_ext_qsa_quad") @ggml_fla
   %dst_span = index.assume %dst_span_in [range(%dst_span_in, 4, 2147483647)] : index
   %n_quads = index.assume %n_quads_in [range(%n_quads_in, 1, 8192)] : index
   %u_span = index.assume %u_span_in [range(%u_span_in, 1, 2147483647)] : index
-  %kv_head0 = kernel.workgroup.id<x> : index
+  %kv_head0 = kernel.workgroup.id<y> : index
   %c15h = index.constant 15 : index
   %kv_head1 = index.min %kv_head0, %c15h : index
   %kv_head = index.assume %kv_head1 [range(%kv_head1, 0, 15)] : index
   %c1g = index.constant 1 : index
-  %g0 = kernel.workgroup.id<y> : index
+  %g0 = kernel.workgroup.id<x> : index
   %g_last = index.sub %n_quads, %c1g : index
   %g1 = index.min %g0, %g_last : index
   %g = index.assume %g1 [range(%g1, 0, 8191), lt(%g1, %n_quads)] : index
