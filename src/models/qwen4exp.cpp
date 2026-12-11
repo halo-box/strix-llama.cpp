@@ -2188,6 +2188,11 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
             ggml_prec_set_acc(fa, GGML_PREC_F32);
             fa->op_params[GGML_FLASH_ATTN_EXT_HRX_QSA_PARAM] =
                 bitmap_ids ? GGML_FLASH_ATTN_EXT_HRX_QSA_BITMAP_MARKER : GGML_FLASH_ATTN_EXT_HRX_QSA_MARKER;
+            // Layers below this index keep the reference arithmetic of the selected kernel (GGML_HRX_QSA_QUAD).
+            static const char * quad_min = std::getenv("LLAMA_HRX_QSA_QUAD_MIN_LAYER");
+            if (quad_min && il < std::atoi(quad_min)) {
+                fa->op_params[GGML_FLASH_ATTN_EXT_HRX_QSA_EXACT_PARAM] = GGML_FLASH_ATTN_EXT_HRX_QSA_EXACT_MARKER;
+            }
             fa->src[7] = packed_v;
             if (supports(dev, fa)) {
                 for (int i = 0; i < ggml_backend_sched_get_n_backends(sched); ++i) {

@@ -2365,6 +2365,9 @@ extern "C" {
     #define GGML_FLASH_ATTN_EXT_HRX_QSA_MARKER 0x51534131
     // src[6] holds one physical membership bit per key in each query row.
     #define GGML_FLASH_ATTN_EXT_HRX_QSA_BITMAP_MARKER 0x51534133
+    // This marker in the next slot keeps the node on the selected-window kernel of the reference arithmetic.
+    #define GGML_FLASH_ATTN_EXT_HRX_QSA_EXACT_PARAM 8
+    #define GGML_FLASH_ATTN_EXT_HRX_QSA_EXACT_MARKER 0x51534145
 
     GGML_API bool ggml_flash_attn_ext_has_indexed_bias(const struct ggml_tensor * a);
 
