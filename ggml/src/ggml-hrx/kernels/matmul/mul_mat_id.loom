@@ -2,7 +2,8 @@
 // The route reads input row (slot % ne11, token) and writes dst row (slot, token). An expert id out of [0, n_as) gives a zero row.
 // Weight strides and spans are in bytes. Input, ids and dst strides and spans are in elements.
 
-// Weight types: 1 = F16, 4 = Q8_0, 32 = F32, 40 = NVFP4. A unit is 16 consecutive K values. K is a multiple of 16.
+// Weight types: 1 = F16, 4 = Q8_0, 12 = Q4_K, 13 = Q5_K, 14 = Q6_K, 32 = F32, 40 = NVFP4. A unit is 16 consecutive K values.
+// K is a multiple of 16, of 256 for the K-quants.
 config.decl @ggml.mul_mat_id.weight_type : %value: index where [range(%value, 1, 40)]
 
 target.decl @ggml_wave32
@@ -10,6 +11,12 @@ target.decl @ggml_wave32
 func.decl @ggml_nvfp4_scale(%word: i32, %sub: index) -> (f32)
 
 func.decl @ggml_nvfp4_codes16_natural(%w0: i32, %w1: i32) -> (vector<16xf16>)
+
+func.decl @ggml_q4_k_load_chunk16(%weight: buffer, %row_origin: offset, %block: index, %group_value: index, %half_value: index) -> (vector<16xi8>, f32, f32)
+
+func.decl @ggml_q5_k_load_chunk16(%weight: buffer, %row_origin: offset, %block: index, %group_value: index, %half_value: index) -> (vector<16xi8>, f32, f32)
+
+func.decl @ggml_q6_k_load_group32(%weight: buffer, %row_origin: offset, %block: index, %group_value: index) -> (vector<32xi8>, vector<2xi8>, f32)
 
 func.decl @ggml_hrx_mmid_expert(%ids: buffer, %i_span: index, %i_s0: index, %i_s1: index, %n_ids: index, %n_as: index, %route: index) -> (index, i1)
 
@@ -54,7 +61,54 @@ func.def inline @ggml_hrx_mmid_unit(%wtype: index, %weight: buffer, %w_row: offs
   %is_fp4 = index.cmp eq, %wtype, %c40 : index
   %is_q8 = index.cmp eq, %wtype, %c4 : index
   %is_f16 = index.cmp eq, %wtype, %c1 : index
-  %values, %scale = scf.if %is_fp4 -> (vector<16xf32>, f32) {
+  %c12 = index.constant 12 : index
+  %c14 = index.constant 14 : index
+  %is_kq_lo = index.cmp uge, %wtype, %c12 : index
+  %is_kq_hi = index.cmp ule, %wtype, %c14 : index
+  %is_kq = scalar.andi %is_kq_lo, %is_kq_hi : i1
+  %values, %scale = scf.if %is_kq -> (vector<16xf32>, f32) {
+    // A 256-value superblock holds eight 32-value groups; a unit is one half of a group.
+    %c8 = index.constant 8 : index
+    %c16 = index.constant 16 : index
+    %c13 = index.constant 13 : index
+    %block = index.div %unit, %c16 : index
+    %in_block = index.rem %unit, %c16 : index
+    %group = index.div %in_block, %c2 : index
+    %half = index.rem %in_block, %c2 : index
+    %is_q6 = index.cmp eq, %wtype, %c14 : index
+    %kv, %ks = scf.if %is_q6 -> (vector<16xf32>, f32) {
+      %codes32, %sc2, %d6 = func.call @ggml_q6_k_load_group32(%weight, %w_row, %block, %group) : (buffer, offset, index, index) -> (vector<32xi8>, vector<2xi8>, f32)
+      %lo = vector.slice %codes32[0] : vector<32xi8> -> vector<16xi8>
+      %hi = vector.slice %codes32[16] : vector<32xi8> -> vector<16xi8>
+      %upper = index.cmp ne, %half, %c0 : index
+      %codes = scf.select %upper, %hi, %lo : vector<16xi8>
+      %s_lo = vector.extract %sc2[0] : vector<2xi8> -> i8
+      %s_hi = vector.extract %sc2[1] : vector<2xi8> -> i8
+      %s_i8 = scf.select %upper, %s_hi, %s_lo : i8
+      %s_f = scalar.sitofp %s_i8 : i8 to f32
+      %d_s = scalar.mulf %d6, %s_f : f32
+      %w = vector.sitofp %codes : vector<16xi8> to vector<16xf32>
+      scf.yield %w, %d_s : vector<16xf32>, f32
+    } else {
+      %is_q5 = index.cmp eq, %wtype, %c13 : index
+      %codes, %sc, %mn = scf.if %is_q5 -> (vector<16xi8>, f32, f32) {
+        %c5, %s5, %m5 = func.call @ggml_q5_k_load_chunk16(%weight, %w_row, %block, %group, %half) : (buffer, offset, index, index, index) -> (vector<16xi8>, f32, f32)
+        scf.yield %c5, %s5, %m5 : vector<16xi8>, f32, f32
+      } else {
+        %c4q, %s4, %m4 = func.call @ggml_q4_k_load_chunk16(%weight, %w_row, %block, %group, %half) : (buffer, offset, index, index, index) -> (vector<16xi8>, f32, f32)
+        scf.yield %c4q, %s4, %m4 : vector<16xi8>, f32, f32
+      }
+      // Codes are unsigned (Q4_K < 16, Q5_K < 32). weight = scale * code - min.
+      %cu = vector.uitofp %codes : vector<16xi8> to vector<16xf32>
+      %scv = vector.splat %sc : vector<16xf32>
+      %mnv = vector.splat %mn : vector<16xf32>
+      %scaled = vector.mulf %cu, %scv : vector<16xf32>
+      %w = vector.subf %scaled, %mnv : vector<16xf32>
+      scf.yield %w, %one : vector<16xf32>, f32
+    }
+    scf.yield %kv, %ks : vector<16xf32>, f32
+  } else {
+  %values_o, %scale_o = scf.if %is_fp4 -> (vector<16xf32>, f32) {
     %b36 = index.constant 36 : offset
     %block = index.div %unit, %c4 : index
     %sub = index.rem %unit, %c4 : index
@@ -114,6 +168,8 @@ func.def inline @ggml_hrx_mmid_unit(%wtype: index, %weight: buffer, %w_row: offs
       scf.yield %v3, %one : vector<16xf32>, f32
     }
     scf.yield %v2, %s2 : vector<16xf32>, f32
+  }
+  scf.yield %values_o, %scale_o : vector<16xf32>, f32
   }
   func.return %values, %scale : vector<16xf32>, f32
 }

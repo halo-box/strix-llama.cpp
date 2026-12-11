@@ -25,7 +25,7 @@ bool ggml_hrx_supports_rms_norm(const ggml_hrx_device_context * dev, const ggml_
     return ggml_nrows(op) <= max_elems && (int64_t) (ggml_nbytes(src) / 4) <= max_elems && (int64_t) (ggml_nbytes(op) / 4) <= max_elems;
 }
 
-bool ggml_hrx_op_rms_norm(ggml_backend_hrx_context * ctx, const ggml_tensor * node) {
+static bool ggml_hrx_op_norm_rows(ggml_backend_hrx_context * ctx, const ggml_tensor * node, const char * file, const char * wg_symbol, const char * rows_symbol) {
     const ggml_tensor * src = node->src[0];
     if (ggml_nelements(node) == 0) {
         return true;
@@ -52,8 +52,8 @@ bool ggml_hrx_op_rms_norm(ggml_backend_hrx_context * ctx, const ggml_tensor * no
     // The choice depends only on ne0. Thus the result of a row does not depend on the row count.
     if (ne0 % 4 != 0 || ne0 > tune->rms_norm_rows_max) {
         ggml_hrx_kernel_desc desc;
-        desc.file   = "norm/rms_norm_f32.loom";
-        desc.symbol = "ggml_rms_norm_f32_wg";
+        desc.file   = file;
+        desc.symbol = wg_symbol;
         desc.libs   = { "motifs/reduce.loom" };
         desc.config = { { "ggml.norm.wg_size", std::to_string(tune->norm_wg_size) } };
         ggml_hrx_kernel * kernel = ggml_hrx_get_kernel(ctx->device, desc);
@@ -68,8 +68,8 @@ bool ggml_hrx_op_rms_norm(ggml_backend_hrx_context * ctx, const ggml_tensor * no
     const int64_t rows_per_group = tune->norm_wg_size / lanes;
 
     ggml_hrx_kernel_desc desc;
-    desc.file   = "norm/rms_norm_f32.loom";
-    desc.symbol = "ggml_rms_norm_f32_rows";
+    desc.file   = file;
+    desc.symbol = rows_symbol;
     desc.libs   = { "motifs/reduce.loom" };
     desc.config = {
         { "ggml.norm.wg_size", std::to_string(tune->norm_wg_size) },
@@ -79,4 +79,16 @@ bool ggml_hrx_op_rms_norm(ggml_backend_hrx_context * ctx, const ggml_tensor * no
     ggml_hrx_kernel * kernel = ggml_hrx_get_kernel(ctx->device, desc);
 
     return ggml_hrx_dispatch(ctx, kernel, { (rows + rows_per_group - 1) / rows_per_group }, scalars, { src, node });
+}
+
+bool ggml_hrx_op_rms_norm(ggml_backend_hrx_context * ctx, const ggml_tensor * node) {
+    return ggml_hrx_op_norm_rows(ctx, node, "norm/rms_norm_f32.loom", "ggml_rms_norm_f32_wg", "ggml_rms_norm_f32_rows");
+}
+
+bool ggml_hrx_supports_l2_norm(const ggml_hrx_device_context * dev, const ggml_tensor * op) {
+    return ggml_hrx_supports_rms_norm(dev, op);
+}
+
+bool ggml_hrx_op_l2_norm(ggml_backend_hrx_context * ctx, const ggml_tensor * node) {
+    return ggml_hrx_op_norm_rows(ctx, node, "norm/l2_norm_f32.loom", "ggml_l2_norm_f32_wg", "ggml_l2_norm_f32_rows");
 }

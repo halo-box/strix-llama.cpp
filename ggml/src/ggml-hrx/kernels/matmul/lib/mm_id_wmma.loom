@@ -6,6 +6,12 @@ target.decl @ggml_gfx12
 
 template.decl @ggml.q8_0.decode32_f16(%d_bits: i16, %q0: vector<8xi16>, %q1: vector<8xi16>) -> (vector<8xf16>, vector<8xf16>, vector<8xf16>, vector<8xf16>)
 
+func.decl @ggml_q4_k_load_group32(%weight: buffer, %row_origin: offset, %block: index, %group_value: index) -> (vector<32xi8>, f32, f32)
+
+func.decl @ggml_q5_k_load_group32(%weight: buffer, %row_origin: offset, %block: index, %group_value: index) -> (vector<32xi8>, f32, f32)
+
+func.decl @ggml_q6_k_load_group32(%weight: buffer, %row_origin: offset, %block: index, %group_value: index) -> (vector<32xi8>, vector<2xi8>, f32)
+
 func.decl @ggml_mma_lhs_lane_gfx12() -> (index, index)
 
 func.decl @ggml_mma_tile16(%x_stage: buffer, %x_rows: index, %w_stage: buffer, %col: index, %row: index, %acc: vector<8xf32>) -> (vector<8xf32>)
@@ -454,5 +460,196 @@ template.def<@ggml.mmid.wdecode> device @ggml_mmid_wdecode_q8_0(%wtype: index, %
   %q1 = vector.bitcast %wb : vector<4xi32> to vector<8xi16>
   %d = scalar.trunci %d32 : i32 to i16
   %v0, %v1, %v2, %v3 = template.apply<@ggml.q8_0.decode32_f16>(%d, %q0, %q1) : (i16, vector<8xi16>, vector<8xi16>) -> (vector<8xf16>, vector<8xf16>, vector<8xf16>, vector<8xf16>)
+  template.return %v0, %v1, %v2, %v3 : vector<8xf16>, vector<8xf16>, vector<8xf16>, vector<8xf16>
+}
+
+// Q4_K (type 12): words 0 to 7 the 32 codes of group (k % 256) / 32 of superblock k / 256, word 8 the f16 pair
+// (d * scale, dmin * minimum). Rows past the span read its last superblock.
+template.def<@ggml.mmid.wload> device @ggml_mmid_wload_q4_k(%wtype: index, %weight: buffer, %w_span: index, %row_base: index, %k: index) -> (vector<9xi32>) where [eq(%wtype, 12)] {
+  %c0 = index.constant 0 : index
+  %c2 = index.constant 2 : index
+  %c32 = index.constant 32 : index
+  %c256 = index.constant 256 : index
+  %one_bo = index.constant 1 : offset
+  %bb = index.constant 144 : index
+  %k_bounded = index.assume %k [range(%k, 0, 2147483646)] : index
+  %block = index.div %k_bounded, %c256 : index
+  %in_block = index.rem %k_bounded, %c256 : index
+  %group = index.div %in_block, %c32 : index
+  %row_bytes = index.mul %row_base, %c2 : index
+  %block_add = index.mul %block, %bb : index
+  %origin_raw = index.add %row_bytes, %block_add : index
+  %span_bytes = index.mul %w_span, %c2 : index
+  %last_raw = index.sub %span_bytes, %bb : index
+  %origin_c = index.min %origin_raw, %last_raw : index
+  %origin = index.scale %origin_c, %one_bo : index, offset -> offset
+  %codes, %m0, %m1 = func.call @ggml_q4_k_load_group32(%weight, %origin, %c0, %group) : (buffer, offset, index, index) -> (vector<32xi8>, f32, f32)
+  %w = vector.bitcast %codes : vector<32xi8> to vector<8xi32>
+  %h0 = scalar.fptrunc %m0 : f32 to f16
+  %h1 = scalar.fptrunc %m1 : f32 to f16
+  %hp = vector.from_elements %h0, %h1 : vector<2xf16>
+  %hw = vector.bitcast %hp : vector<2xf16> to vector<1xi32>
+  %meta = vector.extract %hw[0] : vector<1xi32> -> i32
+  %e0 = vector.extract %w[0] : vector<8xi32> -> i32
+  %e1 = vector.extract %w[1] : vector<8xi32> -> i32
+  %e2 = vector.extract %w[2] : vector<8xi32> -> i32
+  %e3 = vector.extract %w[3] : vector<8xi32> -> i32
+  %e4 = vector.extract %w[4] : vector<8xi32> -> i32
+  %e5 = vector.extract %w[5] : vector<8xi32> -> i32
+  %e6 = vector.extract %w[6] : vector<8xi32> -> i32
+  %e7 = vector.extract %w[7] : vector<8xi32> -> i32
+  %raw = vector.from_elements %e0, %e1, %e2, %e3, %e4, %e5, %e6, %e7, %meta : vector<9xi32>
+  template.return %raw : vector<9xi32>
+}
+
+template.def<@ggml.mmid.wdecode> device @ggml_mmid_wdecode_q4_k(%wtype: index, %raw: vector<9xi32>, %k: index) -> (vector<8xf16>, vector<8xf16>, vector<8xf16>, vector<8xf16>) where [eq(%wtype, 12)] {
+  %raw8 = vector.slice %raw[0] : vector<9xi32> -> vector<8xi32>
+  %meta = vector.extract %raw[8] : vector<9xi32> -> i32
+  %mv = vector.from_elements %meta : vector<1xi32>
+  %hp = vector.bitcast %mv : vector<1xi32> to vector<2xf16>
+  %h0 = vector.extract %hp[0] : vector<2xf16> -> f16
+  %h1 = vector.extract %hp[1] : vector<2xf16> -> f16
+  %codes = vector.bitcast %raw8 : vector<8xi32> to vector<32xi8>
+  %f = vector.uitofp %codes : vector<32xi8> to vector<32xf16>
+  %lo = vector.slice %f[0] : vector<32xf16> -> vector<16xf16>
+  %hi = vector.slice %f[16] : vector<32xf16> -> vector<16xf16>
+  %s = vector.splat %h0 : vector<16xf16>
+  %m = vector.splat %h1 : vector<16xf16>
+  %nm = vector.negf %m : vector<16xf16>
+  %a = vector.fmaf %lo, %s, %nm : vector<16xf16>
+  %b = vector.fmaf %hi, %s, %nm : vector<16xf16>
+  %v0 = vector.slice %a[0] : vector<16xf16> -> vector<8xf16>
+  %v1 = vector.slice %a[8] : vector<16xf16> -> vector<8xf16>
+  %v2 = vector.slice %b[0] : vector<16xf16> -> vector<8xf16>
+  %v3 = vector.slice %b[8] : vector<16xf16> -> vector<8xf16>
+  template.return %v0, %v1, %v2, %v3 : vector<8xf16>, vector<8xf16>, vector<8xf16>, vector<8xf16>
+}
+
+// Q5_K (type 13): words 0 to 7 the 32 codes of group (k % 256) / 32 of superblock k / 256, word 8 the f16 pair
+// (d * scale, dmin * minimum). Rows past the span read its last superblock.
+template.def<@ggml.mmid.wload> device @ggml_mmid_wload_q5_k(%wtype: index, %weight: buffer, %w_span: index, %row_base: index, %k: index) -> (vector<9xi32>) where [eq(%wtype, 13)] {
+  %c0 = index.constant 0 : index
+  %c2 = index.constant 2 : index
+  %c32 = index.constant 32 : index
+  %c256 = index.constant 256 : index
+  %one_bo = index.constant 1 : offset
+  %bb = index.constant 176 : index
+  %k_bounded = index.assume %k [range(%k, 0, 2147483646)] : index
+  %block = index.div %k_bounded, %c256 : index
+  %in_block = index.rem %k_bounded, %c256 : index
+  %group = index.div %in_block, %c32 : index
+  %row_bytes = index.mul %row_base, %c2 : index
+  %block_add = index.mul %block, %bb : index
+  %origin_raw = index.add %row_bytes, %block_add : index
+  %span_bytes = index.mul %w_span, %c2 : index
+  %last_raw = index.sub %span_bytes, %bb : index
+  %origin_c = index.min %origin_raw, %last_raw : index
+  %origin = index.scale %origin_c, %one_bo : index, offset -> offset
+  %codes, %m0, %m1 = func.call @ggml_q5_k_load_group32(%weight, %origin, %c0, %group) : (buffer, offset, index, index) -> (vector<32xi8>, f32, f32)
+  %w = vector.bitcast %codes : vector<32xi8> to vector<8xi32>
+  %h0 = scalar.fptrunc %m0 : f32 to f16
+  %h1 = scalar.fptrunc %m1 : f32 to f16
+  %hp = vector.from_elements %h0, %h1 : vector<2xf16>
+  %hw = vector.bitcast %hp : vector<2xf16> to vector<1xi32>
+  %meta = vector.extract %hw[0] : vector<1xi32> -> i32
+  %e0 = vector.extract %w[0] : vector<8xi32> -> i32
+  %e1 = vector.extract %w[1] : vector<8xi32> -> i32
+  %e2 = vector.extract %w[2] : vector<8xi32> -> i32
+  %e3 = vector.extract %w[3] : vector<8xi32> -> i32
+  %e4 = vector.extract %w[4] : vector<8xi32> -> i32
+  %e5 = vector.extract %w[5] : vector<8xi32> -> i32
+  %e6 = vector.extract %w[6] : vector<8xi32> -> i32
+  %e7 = vector.extract %w[7] : vector<8xi32> -> i32
+  %raw = vector.from_elements %e0, %e1, %e2, %e3, %e4, %e5, %e6, %e7, %meta : vector<9xi32>
+  template.return %raw : vector<9xi32>
+}
+
+template.def<@ggml.mmid.wdecode> device @ggml_mmid_wdecode_q5_k(%wtype: index, %raw: vector<9xi32>, %k: index) -> (vector<8xf16>, vector<8xf16>, vector<8xf16>, vector<8xf16>) where [eq(%wtype, 13)] {
+  %raw8 = vector.slice %raw[0] : vector<9xi32> -> vector<8xi32>
+  %meta = vector.extract %raw[8] : vector<9xi32> -> i32
+  %mv = vector.from_elements %meta : vector<1xi32>
+  %hp = vector.bitcast %mv : vector<1xi32> to vector<2xf16>
+  %h0 = vector.extract %hp[0] : vector<2xf16> -> f16
+  %h1 = vector.extract %hp[1] : vector<2xf16> -> f16
+  %codes = vector.bitcast %raw8 : vector<8xi32> to vector<32xi8>
+  %f = vector.uitofp %codes : vector<32xi8> to vector<32xf16>
+  %lo = vector.slice %f[0] : vector<32xf16> -> vector<16xf16>
+  %hi = vector.slice %f[16] : vector<32xf16> -> vector<16xf16>
+  %s = vector.splat %h0 : vector<16xf16>
+  %m = vector.splat %h1 : vector<16xf16>
+  %nm = vector.negf %m : vector<16xf16>
+  %a = vector.fmaf %lo, %s, %nm : vector<16xf16>
+  %b = vector.fmaf %hi, %s, %nm : vector<16xf16>
+  %v0 = vector.slice %a[0] : vector<16xf16> -> vector<8xf16>
+  %v1 = vector.slice %a[8] : vector<16xf16> -> vector<8xf16>
+  %v2 = vector.slice %b[0] : vector<16xf16> -> vector<8xf16>
+  %v3 = vector.slice %b[8] : vector<16xf16> -> vector<8xf16>
+  template.return %v0, %v1, %v2, %v3 : vector<8xf16>, vector<8xf16>, vector<8xf16>, vector<8xf16>
+}
+
+// Q6_K (type 14): words 0 to 7 the 32 codes of group (k % 256) / 32 of superblock k / 256, word 8 the f16 pair
+// (d * scale of the first 16, of the last 16). Rows past the span read its last superblock.
+template.def<@ggml.mmid.wload> device @ggml_mmid_wload_q6_k(%wtype: index, %weight: buffer, %w_span: index, %row_base: index, %k: index) -> (vector<9xi32>) where [eq(%wtype, 14)] {
+  %c0 = index.constant 0 : index
+  %c2 = index.constant 2 : index
+  %c32 = index.constant 32 : index
+  %c256 = index.constant 256 : index
+  %one_bo = index.constant 1 : offset
+  %bb = index.constant 210 : index
+  %k_bounded = index.assume %k [range(%k, 0, 2147483646)] : index
+  %block = index.div %k_bounded, %c256 : index
+  %in_block = index.rem %k_bounded, %c256 : index
+  %group = index.div %in_block, %c32 : index
+  %row_bytes = index.mul %row_base, %c2 : index
+  %block_add = index.mul %block, %bb : index
+  %origin_raw = index.add %row_bytes, %block_add : index
+  %span_bytes = index.mul %w_span, %c2 : index
+  %last_raw = index.sub %span_bytes, %bb : index
+  %origin_c = index.min %origin_raw, %last_raw : index
+  %origin = index.scale %origin_c, %one_bo : index, offset -> offset
+  %codes, %sc2, %d6 = func.call @ggml_q6_k_load_group32(%weight, %origin, %c0, %group) : (buffer, offset, index, index) -> (vector<32xi8>, vector<2xi8>, f32)
+  %s0i = vector.extract %sc2[0] : vector<2xi8> -> i8
+  %s1i = vector.extract %sc2[1] : vector<2xi8> -> i8
+  %s0f = scalar.sitofp %s0i : i8 to f32
+  %s1f = scalar.sitofp %s1i : i8 to f32
+  %m0 = scalar.mulf %d6, %s0f : f32
+  %m1 = scalar.mulf %d6, %s1f : f32
+  %w = vector.bitcast %codes : vector<32xi8> to vector<8xi32>
+  %h0 = scalar.fptrunc %m0 : f32 to f16
+  %h1 = scalar.fptrunc %m1 : f32 to f16
+  %hp = vector.from_elements %h0, %h1 : vector<2xf16>
+  %hw = vector.bitcast %hp : vector<2xf16> to vector<1xi32>
+  %meta = vector.extract %hw[0] : vector<1xi32> -> i32
+  %e0 = vector.extract %w[0] : vector<8xi32> -> i32
+  %e1 = vector.extract %w[1] : vector<8xi32> -> i32
+  %e2 = vector.extract %w[2] : vector<8xi32> -> i32
+  %e3 = vector.extract %w[3] : vector<8xi32> -> i32
+  %e4 = vector.extract %w[4] : vector<8xi32> -> i32
+  %e5 = vector.extract %w[5] : vector<8xi32> -> i32
+  %e6 = vector.extract %w[6] : vector<8xi32> -> i32
+  %e7 = vector.extract %w[7] : vector<8xi32> -> i32
+  %raw = vector.from_elements %e0, %e1, %e2, %e3, %e4, %e5, %e6, %e7, %meta : vector<9xi32>
+  template.return %raw : vector<9xi32>
+}
+
+template.def<@ggml.mmid.wdecode> device @ggml_mmid_wdecode_q6_k(%wtype: index, %raw: vector<9xi32>, %k: index) -> (vector<8xf16>, vector<8xf16>, vector<8xf16>, vector<8xf16>) where [eq(%wtype, 14)] {
+  %raw8 = vector.slice %raw[0] : vector<9xi32> -> vector<8xi32>
+  %meta = vector.extract %raw[8] : vector<9xi32> -> i32
+  %mv = vector.from_elements %meta : vector<1xi32>
+  %hp = vector.bitcast %mv : vector<1xi32> to vector<2xf16>
+  %h0 = vector.extract %hp[0] : vector<2xf16> -> f16
+  %h1 = vector.extract %hp[1] : vector<2xf16> -> f16
+  %codes = vector.bitcast %raw8 : vector<8xi32> to vector<32xi8>
+  %f = vector.sitofp %codes : vector<32xi8> to vector<32xf16>
+  %lo = vector.slice %f[0] : vector<32xf16> -> vector<16xf16>
+  %hi = vector.slice %f[16] : vector<32xf16> -> vector<16xf16>
+  %s0 = vector.splat %h0 : vector<16xf16>
+  %s1 = vector.splat %h1 : vector<16xf16>
+  %a = vector.mulf %lo, %s0 : vector<16xf16>
+  %b = vector.mulf %hi, %s1 : vector<16xf16>
+  %v0 = vector.slice %a[0] : vector<16xf16> -> vector<8xf16>
+  %v1 = vector.slice %a[8] : vector<16xf16> -> vector<8xf16>
+  %v2 = vector.slice %b[0] : vector<16xf16> -> vector<8xf16>
+  %v3 = vector.slice %b[8] : vector<16xf16> -> vector<8xf16>
   template.return %v0, %v1, %v2, %v3 : vector<8xf16>, vector<8xf16>, vector<8xf16>, vector<8xf16>
 }

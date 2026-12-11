@@ -1,0 +1,263 @@
+// From ROCm/hrx-loom-library motif/format/ggml/q6_k.loom @ 279afe3 (MIT, Copyright (c) 2026 AMD ROCm Software).
+
+// GGML Q6_K carrier accessors.
+//
+// Reference snapshot: llama.cpp commit
+// e9fa0781f1c25fc4fe8c86be1edc6970661ad6f0.
+//
+//   https://github.com/ggml-org/llama.cpp/blob/e9fa0781f1c25fc4fe8c86be1edc6970661ad6f0/ggml/src/ggml-common.h
+//   https://github.com/ggml-org/llama.cpp/blob/e9fa0781f1c25fc4fe8c86be1edc6970661ad6f0/ggml/src/ggml-cpu/quants.c
+//
+// One 210-byte Q6_K block stores 256 six-bit codes in separate low four-bit
+// and high two-bit planes. The encoded values have a zero point of 32. Sixteen
+// signed group scales and one F16 block scale accompany those codes. The
+// complete integer carrier leaves signed scales and the block factor separate
+// so contractions retain both the integer-scaled and F32-scaled reference
+// rounding boundaries. The F32 code accessors let matrix consumers retain
+// combined coefficient pairs, while the buffered F16 reader applies scaling
+// to one four-value packet for staging. These forms share the signed code
+// interpretation without owning a contraction or launch schedule. Row origins
+// need F16 alignment; the 210-byte stride alternates word alignment.
+
+// Merges four selected low/high fields and converts each biased six-bit code
+// to a signed i8 value in [-32, 31]. `low_nibble` selects the low or high
+// nibble of each byte; `high_pair` selects one of four two-bit fields.
+func.def public inline @ggml_q6_k_unpack_codes4(%low_word: vector<1xi32>, %high_word: vector<1xi32>, %low_nibble: index, %high_pair: index) -> (vector<4xi8>) {
+  %bounded_low_nibble = index.assume %low_nibble [range(%low_nibble, 0, 1)] : index
+  %bounded_high_pair = index.assume %high_pair [range(%high_pair, 0, 3)] : index
+  %c2 = index.constant 2 : index
+  %c4 = index.constant 4 : index
+  %c1_i32v = vector.splati 1 : vector<1xi32>
+  %c2_i32v = vector.splati 2 : vector<1xi32>
+  %c4_i32v = vector.splati 4 : vector<1xi32>
+  %low_mask = vector.splati 252645135 : vector<1xi32>
+  %high_mask = vector.splati 50529027 : vector<1xi32>
+  %low5_mask = vector.splati 522133279 : vector<1xi32>
+  %bias_bit_mask = vector.splati 538976288 : vector<1xi32>
+  %negative_extension_mask = vector.splati -522133280 : vector<1xi32>
+  %low_shift_index = index.mul %bounded_low_nibble, %c4 : index
+  %low_shift_i32 = index.cast %low_shift_index : index to i32
+  %low_shift = vector.splat %low_shift_i32 : vector<1xi32>
+  %high_shift_index = index.mul %bounded_high_pair, %c2 : index
+  %high_shift_i32 = index.cast %high_shift_index : index to i32
+  %high_shift = vector.splat %high_shift_i32 : vector<1xi32>
+  %low_shifted = vector.shrui %low_word, %low_shift : vector<1xi32>
+  %low = vector.andi %low_shifted, %low_mask : vector<1xi32>
+  %high_shifted = vector.shrui %high_word, %high_shift : vector<1xi32>
+  %high_low = vector.andi %high_shifted, %high_mask : vector<1xi32>
+  %high = vector.shli %high_low, %c4_i32v : vector<1xi32>
+  %biased_code = vector.ori %low, %high : vector<1xi32>
+  %low5 = vector.andi %biased_code, %low5_mask : vector<1xi32>
+  %bias_bit = vector.andi %biased_code, %bias_bit_mask : vector<1xi32>
+  %bit6 = vector.shli %bias_bit, %c1_i32v : vector<1xi32>
+  %bit7 = vector.shli %bias_bit, %c2_i32v : vector<1xi32>
+  %high01 = vector.ori %bias_bit, %bit6 : vector<1xi32>
+  %extended_bias_bits = vector.ori %high01, %bit7 : vector<1xi32>
+  %sign_extension = vector.xori %extended_bias_bits, %negative_extension_mask : vector<1xi32>
+  %signed_word = vector.ori %low5, %sign_extension : vector<1xi32>
+  %codes = vector.bitcast %signed_word : vector<1xi32> to vector<4xi8>
+  func.return %codes : vector<4xi8>
+}
+
+// Returns the two F32 coefficients for one 32-value group. Each coefficient
+// multiplies a signed 16-value group scale by the F16 block factor. A caller
+// retaining this pair can reuse it across the group's eight four-code packets;
+// the first four packets use lane zero and the remaining four use lane one.
+// Row origin is in bytes, block selects a complete record, and group is [0, 7].
+func.def public inline @ggml_q6_k_load_scale_pair(%weight: buffer, %row_origin: offset, %block: index, %group: index) -> (vector<2xf32>) {
+  %scales_per_group = index.constant 2 : index
+  %block_bytes = index.constant 210 : offset
+  %scale_byte_add = index.constant 192 : offset
+  %factor_displacement = index.constant 208 : offset
+  %block_byte_add = index.scale %block, %block_bytes : index, offset -> offset
+  %block_byte_base = index.add %row_origin, %block_byte_add : offset
+  %scale_byte_base = index.add %block_byte_base, %scale_byte_add : offset
+  %factor_origin = index.add %block_byte_base, %factor_displacement : offset
+  %scale_pair_add = index.mul %group, %scales_per_group : index
+  %scale_view = buffer.view %weight[%scale_byte_base] : buffer -> view<16xi8>
+  %factor_view = buffer.view %weight[%factor_origin] : buffer -> view<1xf16>
+  %scale_i8 = vector.load %scale_view[%scale_pair_add] : view<16xi8> -> vector<2xi8>
+  %scale = vector.sitofp %scale_i8 : vector<2xi8> to vector<2xf32>
+  %factor_half = view.load %factor_view[0] : view<1xf16> -> f16
+  %factor = scalar.extf %factor_half : f16 to f32
+  %factor_pair = vector.splat %factor : vector<2xf32>
+  %combined = vector.mulf %scale, %factor_pair : vector<2xf32>
+  func.return %combined : vector<2xf32>
+}
+
+// Loads one complete 32-value group, the signed scales for its two 16-value
+// halves, and the shared F16 block factor. Row origin is in bytes; block
+// selects a complete 210-byte record and group is in [0, 7]. Keeping the
+// integer scales separate lets contractions choose when to materialize F32
+// without re-decoding the packed record or losing the raw scale values.
+func.def public inline @ggml_q6_k_load_group32(%weight: buffer, %row_origin: offset, %block: index, %group_value: index) -> (vector<32xi8>, vector<2xi8>, f32) {
+  %group = index.assume %group_value [range(%group_value, 0, 7)] : index
+  %sides = index.constant 2 : index
+  %groups_per_half = index.constant 4 : index
+  %low_bytes_per_side = index.constant 32 : index
+  %low_bytes_per_half = index.constant 64 : index
+  %high_bytes_per_half = index.constant 32 : index
+  %block_bytes = index.constant 210 : offset
+  %high_displacement = index.constant 128 : offset
+  %scale_displacement = index.constant 192 : offset
+  %factor_displacement = index.constant 208 : offset
+  %c1_i32v = vector.splati 1 : vector<8xi32>
+  %c2_i32v = vector.splati 2 : vector<8xi32>
+  %c4_i32v = vector.splati 4 : vector<8xi32>
+  %low_mask = vector.splati 252645135 : vector<8xi32>
+  %high_mask = vector.splati 50529027 : vector<8xi32>
+  %low5_mask = vector.splati 522133279 : vector<8xi32>
+  %bias_bit_mask = vector.splati 538976288 : vector<8xi32>
+  %negative_extension_mask = vector.splati -522133280 : vector<8xi32>
+  %block_add = index.scale %block, %block_bytes : index, offset -> offset
+  %block_origin = index.add %row_origin, %block_add : offset
+  %scale_origin = index.add %block_origin, %scale_displacement : offset
+  %factor_origin = index.add %block_origin, %factor_displacement : offset
+  %within_half = index.rem %group, %groups_per_half : index
+  %half = index.div %group, %groups_per_half : index
+  %side = index.rem %within_half, %sides : index
+  %nibble = index.div %within_half, %sides : index
+  %low_half_add = index.mul %half, %low_bytes_per_half : index
+  %low_side_add = index.mul %side, %low_bytes_per_side : index
+  %low_byte_add = index.add %low_half_add, %low_side_add : index
+  %high_half_add = index.mul %half, %high_bytes_per_half : index
+  %low_offset = index.cast %low_byte_add : index to offset
+  %high_offset = index.cast %high_half_add : index to offset
+  %low_origin = index.add %block_origin, %low_offset : offset
+  %high_base = index.add %block_origin, %high_displacement : offset
+  %high_origin = index.add %high_base, %high_offset : offset
+  %low_view = buffer.view %weight[%low_origin] : buffer -> view<8xi32, align(2)>
+  %high_view = buffer.view %weight[%high_origin] : buffer -> view<8xi32, align(2)>
+  %low_packed = vector.load %low_view[0] : view<8xi32, align(2)> -> vector<8xi32>
+  %high_packed = vector.load %high_view[0] : view<8xi32, align(2)> -> vector<8xi32>
+  %low_shift_index = index.mul %nibble, %groups_per_half : index
+  %high_shift_index = index.mul %within_half, %sides : index
+  %low_shift_i32 = index.cast %low_shift_index : index to i32
+  %high_shift_i32 = index.cast %high_shift_index : index to i32
+  %low_shift = vector.splat %low_shift_i32 : vector<8xi32>
+  %high_shift = vector.splat %high_shift_i32 : vector<8xi32>
+  %low_shifted = vector.shrui %low_packed, %low_shift : vector<8xi32>
+  %low = vector.andi %low_shifted, %low_mask : vector<8xi32>
+  %high_shifted = vector.shrui %high_packed, %high_shift : vector<8xi32>
+  %high_low = vector.andi %high_shifted, %high_mask : vector<8xi32>
+  %high = vector.shli %high_low, %c4_i32v : vector<8xi32>
+  %biased = vector.ori %low, %high : vector<8xi32>
+  %low5 = vector.andi %biased, %low5_mask : vector<8xi32>
+  %bias_bit = vector.andi %biased, %bias_bit_mask : vector<8xi32>
+  %bit6 = vector.shli %bias_bit, %c1_i32v : vector<8xi32>
+  %bit7 = vector.shli %bias_bit, %c2_i32v : vector<8xi32>
+  %high01 = vector.ori %bias_bit, %bit6 : vector<8xi32>
+  %extended_bias_bits = vector.ori %high01, %bit7 : vector<8xi32>
+  %sign_extension = vector.xori %extended_bias_bits, %negative_extension_mask : vector<8xi32>
+  %signed_words = vector.ori %low5, %sign_extension : vector<8xi32>
+  %codes = vector.bitcast %signed_words : vector<8xi32> to vector<32xi8>
+  %scale_index = index.mul %group, %sides : index
+  %scale_view = buffer.view %weight[%scale_origin] : buffer -> view<16xi8>
+  %scales = vector.load %scale_view[%scale_index] : view<16xi8> -> vector<2xi8>
+  %factor_view = buffer.view %weight[%factor_origin] : buffer -> view<1xf16>
+  %factor_half = view.load %factor_view[0] : view<1xf16> -> f16
+  %factor = scalar.extf %factor_half : f16 to f32
+  func.return %codes, %scales, %factor : vector<32xi8>, vector<2xi8>, f32
+}
+
+// Loads four consecutive signed codes as exact F32 values in [-32, 31].
+// Row origin is in bytes, block selects a complete 210-byte record, group is
+// in [0, 7], and packet is in [0, 7]. Coefficients remain separate so matrix
+// consumers can retain metadata without reloading it for every code packet.
+func.def public inline @ggml_q6_k_load_codes4(%weight: buffer, %row_origin: offset, %block: index, %group: index, %packet: index) -> (vector<4xf32>) {
+  %scales_per_group = index.constant 2 : index
+  %groups_per_half = index.constant 4 : index
+  %packets_per_group = index.constant 8 : index
+  %words_per_half = index.constant 16 : index
+  %block_bytes = index.constant 210 : offset
+  %high_displacement = index.constant 128 : offset
+  %low_bits = vector.splati 4 : vector<1xi32>
+  %nibble_mask = vector.splati 252645135 : vector<1xi32>
+  %high_mask = vector.splati 50529027 : vector<1xi32>
+  %zero_point = vector.splatf 32.0 : vector<4xf32>
+  %bounded_group = index.assume %group [range(%group, 0, 7)] : index
+  %bounded_packet = index.assume %packet [range(%packet, 0, 7)] : index
+  %block_byte_add = index.scale %block, %block_bytes : index, offset -> offset
+  %block_byte_base = index.add %row_origin, %block_byte_add : offset
+  %high_origin = index.add %block_byte_base, %high_displacement : offset
+  %low_view = buffer.view %weight[%block_byte_base] : buffer -> view<32xi32, align(2)>
+  %high_view = buffer.view %weight[%high_origin] : buffer -> view<16xi32, align(2)>
+  %group_in_half = index.rem %bounded_group, %groups_per_half : index
+  %half = index.div %bounded_group, %groups_per_half : index
+  %low_side = index.rem %group_in_half, %scales_per_group : index
+  %low_half_word_base = index.mul %half, %words_per_half : index
+  %low_side_word_add = index.mul %low_side, %packets_per_group : index
+  %low_word_base = index.add %low_half_word_base, %low_side_word_add : index
+  %low_word_index = index.add %low_word_base, %bounded_packet : index
+  %high_half_word_base = index.mul %half, %packets_per_group : index
+  %high_word_index = index.add %high_half_word_base, %bounded_packet : index
+  %nibble = index.div %group_in_half, %scales_per_group : index
+  %nibble_shift_index = index.mul %nibble, %groups_per_half : index
+  %nibble_shift_i32 = index.cast %nibble_shift_index : index to i32
+  %nibble_shift = vector.splat %nibble_shift_i32 : vector<1xi32>
+  %high_shift_index = index.mul %group_in_half, %scales_per_group : index
+  %high_shift_i32 = index.cast %high_shift_index : index to i32
+  %high_shift = vector.splat %high_shift_i32 : vector<1xi32>
+  %low_word = vector.load %low_view[%low_word_index] : view<32xi32, align(2)> -> vector<1xi32>
+  %high_word = vector.load %high_view[%high_word_index] : view<16xi32, align(2)> -> vector<1xi32>
+  %low_shifted = vector.shrui %low_word, %nibble_shift : vector<1xi32>
+  %low = vector.andi %low_shifted, %nibble_mask : vector<1xi32>
+  %high_shifted = vector.shrui %high_word, %high_shift : vector<1xi32>
+  %high_low = vector.andi %high_shifted, %high_mask : vector<1xi32>
+  %high = vector.shli %high_low, %low_bits : vector<1xi32>
+  %code = vector.ori %low, %high : vector<1xi32>
+  %code_i8 = vector.bitcast %code : vector<1xi32> to vector<4xi8>
+  %code_f32 = vector.uitofp %code_i8 : vector<4xi8> to vector<4xf32>
+  %centered = vector.subf %code_f32, %zero_point : vector<4xf32>
+  func.return %centered : vector<4xf32>
+}
+
+// Materializes four consecutive values from one complete 210-byte record.
+// Row origin is in bytes; group selects one of eight 32-value regions and
+// packet one of its eight four-value packets. The four packets in each
+// 16-value scale region share a signed scale. F32 coefficient application
+// precedes one F16 rounding for matrix staging. No expanded buffer is owned.
+func.def public inline @ggml_q6_k_load_values4_f16(%weight: buffer, %row_origin: offset, %block: index, %group_value: index, %packet_value: index) -> (vector<4xf16>) {
+  %group = index.assume %group_value [range(%group_value, 0, 7)] : index
+  %packet = index.assume %packet_value [range(%packet_value, 0, 7)] : index
+  %sides = index.constant 2 : index
+  %groups_per_half = index.constant 4 : index
+  %words_per_side = index.constant 8 : index
+  %words_per_half = index.constant 16 : index
+  %block_bytes = index.constant 210 : offset
+  %high_displacement = index.constant 128 : offset
+  %scale_displacement = index.constant 192 : offset
+  %factor_displacement = index.constant 208 : offset
+  %block_add = index.scale %block, %block_bytes : index, offset -> offset
+  %block_origin = index.add %row_origin, %block_add : offset
+  %high_origin = index.add %block_origin, %high_displacement : offset
+  %scale_origin = index.add %block_origin, %scale_displacement : offset
+  %factor_origin = index.add %block_origin, %factor_displacement : offset
+  %low_view = buffer.view %weight[%block_origin] : buffer -> view<32xi32, align(2)>
+  %high_view = buffer.view %weight[%high_origin] : buffer -> view<16xi32, align(2)>
+  %scales = buffer.view %weight[%scale_origin] : buffer -> view<16xi8>
+  %factor_view = buffer.view %weight[%factor_origin] : buffer -> view<1xf16>
+  %within_half = index.rem %group, %groups_per_half : index
+  %half = index.div %group, %groups_per_half : index
+  %side = index.rem %within_half, %sides : index
+  %low_half = index.mul %half, %words_per_half : index
+  %low_side = index.madd %side, %words_per_side, %low_half : index
+  %low_index = index.add %low_side, %packet : index
+  %high_index = index.madd %half, %words_per_side, %packet : index
+  %nibble = index.div %within_half, %sides : index
+  %packet_half = index.div %packet, %groups_per_half : index
+  %scale_index = index.madd %group, %sides, %packet_half : index
+  %low = vector.load %low_view[%low_index] : view<32xi32, align(2)> -> vector<1xi32>
+  %high = vector.load %high_view[%high_index] : view<16xi32, align(2)> -> vector<1xi32>
+  %codes = func.call @ggml_q6_k_unpack_codes4(%low, %high, %nibble, %within_half) : (vector<1xi32>, vector<1xi32>, index, index) -> (vector<4xi8>)
+  %centered = vector.sitofp %codes : vector<4xi8> to vector<4xf32>
+  %scale_integer = view.load %scales[%scale_index] : view<16xi8> -> i8
+  %factor_half = view.load %factor_view[0] : view<1xf16> -> f16
+  %scale = scalar.sitofp %scale_integer : i8 to f32
+  %factor = scalar.extf %factor_half : f16 to f32
+  %coefficient = scalar.mulf %scale, %factor : f32
+  %broadcast = vector.splat %coefficient : vector<4xf32>
+  %wide = vector.mulf %centered, %broadcast : vector<4xf32>
+  %values = vector.fptrunc %wide : vector<4xf32> to vector<4xf16>
+  func.return %values : vector<4xf16>
+}
