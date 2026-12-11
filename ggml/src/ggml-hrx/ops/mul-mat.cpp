@@ -606,6 +606,17 @@ bool ggml_hrx_op_mul_mat(ggml_backend_hrx_context * ctx, const ggml_tensor * nod
     if (!wmma_q8 && !wmma_bf16_wide) {
         desc.config = { { "ggml.mul_mat.weight_type", std::to_string(ggml_hrx_mul_mat_weight_type(w->type)) } };
     }
+    if (std::strcmp(desc.symbol, "ggml_mul_mat_wmma") == 0) {
+        // GGML_HRX_WMMA_GROUP=n: groups of n row tiles walk all column tiles, so a group's weights stay in the cache (same sums).
+        // gfx1151, Qwen4-35B-A3B PLE key F16 [2048,8192] x 4096 columns, model graph device timestamps, 2026-12-11: 11.6 ms
+        // against 23.6 ms per call with n = 8.
+        static const int group = [] {
+            const char * v = std::getenv("GGML_HRX_WMMA_GROUP");
+            return v != nullptr ? std::clamp(std::atoi(v), 0, 63) : 0;
+        }();
+        const bool on = group > 0 && std::strcmp(ctx->device->arch->name, "gfx1151") == 0;
+        desc.config.push_back({ "ggml.mul_mat.wmma_group", std::to_string(on ? group : 0) });
+    }
     if (vec) {
         desc.config.push_back({ "ggml.mul_mat.vec_cols", std::to_string(x->ne[1]) });
         desc.config.push_back({ "ggml.mul_mat.vec_xs_workgroups", std::to_string(mv.xs_wg_per_cu * ctx->device->n_cu) });
@@ -858,9 +869,16 @@ int ggml_hrx_fuse_mul_mat_q8_pair32(ggml_backend_hrx_context * ctx, const ggml_c
     if (absorbed != nullptr) {
         return j;
     }
+    // GGML_HRX_Q8_PAIR16=1: 16 columns for each workgroup, staged 2 KB of each input row at a time (the same sums). gfx1151,
+    // Qwen4-35B-A3B ssm_beta_alpha (2 x Q8_0 [2048,32]) x 4096 columns, model graph device timestamps, 2026-12-11: 0.48 ms
+    // against 0.83 ms per call. The same kernel with 128 B of each row at a time took 1.08 ms.
+    static const bool pair16 = [] {
+        const char * v = std::getenv("GGML_HRX_Q8_PAIR16");
+        return v != nullptr && std::strcmp(v, "1") == 0;
+    }();
     ggml_hrx_kernel_desc desc;
     desc.file   = "matmul/mul_mat_wmma_q8_pair.loom";
-    desc.symbol = "ggml_mul_mat_wmma_q8_pair32";
+    desc.symbol = pair16 ? "ggml_mul_mat_wmma_q8_pair16" : "ggml_mul_mat_wmma_q8_pair32";
     desc.libs   = ggml_hrx_mul_mat_libs;
     desc.libs.push_back("matmul/mul_mat_wmma_q8_0.loom");
     desc.libs.push_back("matmul/lib/mm_wmma.loom");

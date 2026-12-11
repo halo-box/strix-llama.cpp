@@ -9372,15 +9372,16 @@ struct test_mul_mat_exact_batch : public test_case {
 struct test_mul_mat_pair : public test_case {
     bool hc;
     int64_t n;
+    int64_t k;
 
-    test_mul_mat_pair(bool hc = false, int64_t n = 129) : hc(hc), n(n) {}
+    test_mul_mat_pair(bool hc = false, int64_t n = 129, int64_t k = 256) : hc(hc), n(n), k(k) {}
 
     std::string op_desc(ggml_tensor * t) override {
         GGML_UNUSED(t);
         return hc ? "MUL_MAT_HC_Q8_PAIR" : "MUL_MAT_PAIR";
     }
 
-    std::string vars() override { return VARS_TO_STR2(hc, n); }
+    std::string vars() override { return VARS_TO_STR3(hc, n, k); }
     bool run_whole_graph() override { return true; }
     double max_nmse_err() override { return 5e-4; }
 
@@ -9391,9 +9392,9 @@ struct test_mul_mat_pair : public test_case {
             ggml_tensor * x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 8192, n);
             return ggml_concat(ctx, ggml_mul_mat(ctx, inject, x), ggml_mul_mat(ctx, down, x), 0);
         }
-        ggml_tensor * a0 = ggml_new_tensor_2d(ctx, GGML_TYPE_Q8_0, 256, 32);
-        ggml_tensor * a1 = ggml_new_tensor_2d(ctx, GGML_TYPE_Q8_0, 256, 32);
-        ggml_tensor * b  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 256, n);
+        ggml_tensor * a0 = ggml_new_tensor_2d(ctx, GGML_TYPE_Q8_0, k, 32);
+        ggml_tensor * a1 = ggml_new_tensor_2d(ctx, GGML_TYPE_Q8_0, k, 32);
+        ggml_tensor * b  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k, n);
         return ggml_add(ctx, ggml_mul_mat(ctx, a0, b), ggml_mul_mat(ctx, a1, b));
     }
 };
@@ -19839,6 +19840,8 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         }
     }
     test_cases.emplace_back(new test_mul_mat_pair());
+    test_cases.emplace_back(new test_mul_mat_pair(false, 1040, 2048));
+    test_cases.emplace_back(new test_mul_mat_pair(false, 4096, 2048));
     test_cases.emplace_back(new test_mul_mat_pair(true, 1024));
     test_cases.emplace_back(new test_mul_mat_pair(true, 1025));
     // routed MUL_MAT_ID at the production MoE shapes and quant types; run with --mmb on and off to compare BF16 WMMA vs MMQ

@@ -2,6 +2,7 @@
 // The launch arguments are the same as in mul_mat.loom. The caller makes sure that K is a multiple of 32 and that x_s0 is 1.
 
 config.decl @ggml.mul_mat.weight_type : %value: index where [range(%value, 1, 6)]
+config.decl @ggml.mul_mat.wmma_group : %value: index where [range(%value, 0, 64)]
 
 target.decl @ggml_wave32
 
@@ -61,9 +62,35 @@ kernel.def target(@ggml_wave32) export("ggml_mul_mat_wmma") @ggml_mul_mat_wmma(%
   %t = index.assume %t0 [range(%t0, 0, 255)] : index
   %s0 = kernel.subgroup.id : index
   %s = index.assume %s0 [range(%s0, 0, 7)] : index
-  %row_tile = kernel.workgroup.id<x> : index
-  %col_tile = kernel.workgroup.id<y> : index
+  %gid_x = kernel.workgroup.id<x> : index
+  %gid_y = kernel.workgroup.id<y> : index
   %batch = kernel.workgroup.id<z> : index
+  // wmma_group > 0: groups of that many row tiles walk all column tiles, so a group's weights stay in the cache.
+  %group = config.get @ggml.mul_mat.wmma_group : index
+  %c1g = index.constant 1 : index
+  %c63g = index.constant 63 : index
+  %c127g = index.constant 127 : index
+  %rows_round = index.add %n_rows, %c127g : index
+  %row_tiles = index.div %rows_round, %c128 : index
+  %cols_round = index.add %n_cols, %c63g : index
+  %col_tiles = index.div %cols_round, %c64 : index
+  %group1 = index.max %group, %c1g : index
+  %lin_y = index.mul %gid_y, %row_tiles : index
+  %lin = index.add %gid_x, %lin_y : index
+  %g_span0 = index.mul %group1, %col_tiles : index
+  %g_span = index.assume %g_span0 [range(%g_span0, 1, 2147483647)] : index
+  %g_id = index.div %lin, %g_span : index
+  %g_in = index.rem %lin, %g_span : index
+  %g_row0 = index.mul %g_id, %group1 : index
+  %g_left = index.sub %row_tiles, %g_row0 : index
+  %g_size0 = index.min %group1, %g_left : index
+  %g_size = index.assume %g_size0 [range(%g_size0, 1, 64)] : index
+  %g_row_in = index.rem %g_in, %g_size : index
+  %g_row = index.add %g_row0, %g_row_in : index
+  %g_col = index.div %g_in, %g_size : index
+  %grouped = index.cmp ugt, %group, %c0 : index
+  %row_tile = scf.select %grouped, %g_row, %gid_x : index
+  %col_tile = scf.select %grouped, %g_col, %gid_y : index
   %weight_noalias, %input_noalias, %dst_noalias = buffer.assume.noalias %weight, %input, %dst : buffer, buffer, buffer
   %w_stage = buffer.alloca<workgroup> align(16) %w_stage_bytes : buffer
   %x_stage = buffer.alloca<workgroup> align(16) %x_stage_bytes : buffer
