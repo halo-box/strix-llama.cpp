@@ -154,6 +154,17 @@ static const std::vector<const char *> ggml_hrx_mul_mat_libs = {
     "matmul/lib/mm_core.loom", "matmul/lib/mm_vec.loom",
 };
 
+// ggml_mul_mat_tiled_f128 for ggml_mul_mat_tiled_f: the same sums with 128 x 128 tiles and 8 x 8 outputs for each lane. F32 weights
+// of at least 128 rows on gfx1151 with GGML_HRX_TILED_F128=1. Qwen4-35B-A3B router (256 x 2048, 4096 columns, 8 K ranges), model
+// graph, device timestamps, 2026-12-11: 1.11 ms against 1.54 ms per call.
+static bool ggml_hrx_mul_mat_tiled_f128(const ggml_backend_hrx_context * ctx, const ggml_tensor * w) {
+    static const bool on = [] {
+        const char * v = std::getenv("GGML_HRX_TILED_F128");
+        return v != nullptr && std::strcmp(v, "1") == 0;
+    }();
+    return on && w->type == GGML_TYPE_F32 && w->ne[1] >= 128 && std::strcmp(ctx->device->arch->name, "gfx1151") == 0;
+}
+
 // The tiled kernel writes the partial sums of each K range to scratch. The reduce kernel adds them in split order.
 static bool ggml_hrx_mul_mat_split(ggml_backend_hrx_context * ctx, const ggml_tensor * node, int64_t chunk, int64_t n_split, bool tiled_f,
                                    const int64_t ws[GGML_MAX_DIMS], const int64_t xs[GGML_MAX_DIMS], const int64_t ds[GGML_MAX_DIMS]) {
@@ -172,7 +183,7 @@ static bool ggml_hrx_mul_mat_split(ggml_backend_hrx_context * ctx, const ggml_te
 
     ggml_hrx_kernel_desc desc;
     desc.file   = "matmul/mul_mat.loom";
-    desc.symbol = tiled_f ? "ggml_mul_mat_tiled_f" : "ggml_mul_mat_tiled_split";
+    desc.symbol = !tiled_f ? "ggml_mul_mat_tiled_split" : ggml_hrx_mul_mat_tiled_f128(ctx, w) ? "ggml_mul_mat_tiled_f128" : "ggml_mul_mat_tiled_f";
     desc.libs   = ggml_hrx_mul_mat_libs;
     desc.config = { { "ggml.mul_mat.weight_type", std::to_string(ggml_hrx_mul_mat_weight_type(w->type)) }, { "ggml.mul_mat.index_score", "0" } };
     ggml_hrx_kernel * kernel = ggml_hrx_get_kernel(ctx->device, desc);
@@ -503,7 +514,7 @@ bool ggml_hrx_op_mul_mat(ggml_backend_hrx_context * ctx, const ggml_tensor * nod
     if (tiled_f) {
         ggml_hrx_kernel_desc desc;
         desc.file   = "matmul/mul_mat.loom";
-        desc.symbol = "ggml_mul_mat_tiled_f";
+        desc.symbol = ggml_hrx_mul_mat_tiled_f128(ctx, w) ? "ggml_mul_mat_tiled_f128" : "ggml_mul_mat_tiled_f";
         desc.libs   = ggml_hrx_mul_mat_libs;
         desc.config = { { "ggml.mul_mat.weight_type", std::to_string(ggml_hrx_mul_mat_weight_type(w->type)) }, { "ggml.mul_mat.index_score", "0" } };
         ggml_hrx_kernel * kernel = ggml_hrx_get_kernel(ctx->device, desc);
