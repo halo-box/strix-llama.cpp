@@ -1205,3 +1205,239 @@ kernel.def target(@ggml_wave64) export("ggml_dsv4_hc_post_inv_rms") @ggml_dsv4_h
   }
   kernel.return
 }
+
+// The same with the FFN output of the MoE combine and the shared expert as nodes, ADD(moe, MUL(shared, SIGMOID(gate))):
+//   x[i, t] = moe[i, t] + shared[i, t] * sigmoid(gate[t]), in the order of the nodes. x is the moe tensor, gate is [1, T].
+kernel.def target(@ggml_wave64) export("ggml_dsv4_hc_post_inv_rms_shared") @ggml_dsv4_hc_post_inv_rms_shared(%groups: index) {
+  %one = index.constant 1 : index
+  %wg_size = config.get @ggml.norm.wg_size : index
+  kernel.launch.config workgroups(%groups, %one, %one) workgroup_size(%wg_size, %one, %one) : index
+} launch(%rows_in: index, %ne0_in: index, %xs1_in: index, %x_span_in: index, %hs1_in: index, %h_span_in: index, %g_span_in: index, %rs1_in: index, %rs2_in: index, %r_span_in: index, %ps0_in: index, %ps1_in: index, %p_span_in: index, %ds1_in: index, %ds2_in: index, %d_span_in: index, %gi_bits: index, %go_bits: index, %eps_bits: index, %x: buffer, %sh: buffer, %sg: buffer, %res: buffer, %post: buffer, %dst: buffer, %inv_rms: buffer) {
+  // supports_dsv4_hc and the op check these ranges. ne0 is a multiple of 4.
+  %rows = index.assume %rows_in [range(%rows_in, 1, 2147483647)] : index
+  %ne0 = index.assume %ne0_in [range(%ne0_in, 4, 2048), multiple_of(%ne0_in, 4)] : index
+  %xs1 = index.assume %xs1_in [range(%xs1_in, 0, 2147483647), multiple_of(%xs1_in, 4)] : index
+  %hs1 = index.assume %hs1_in [range(%hs1_in, 0, 2147483647), multiple_of(%hs1_in, 4)] : index
+  %rs1 = index.assume %rs1_in [range(%rs1_in, 0, 2147483647), multiple_of(%rs1_in, 4)] : index
+  %rs2 = index.assume %rs2_in [range(%rs2_in, 0, 2147483647), multiple_of(%rs2_in, 4)] : index
+  %ps0 = index.assume %ps0_in [range(%ps0_in, 0, 2147483647)] : index
+  %ps1 = index.assume %ps1_in [range(%ps1_in, 0, 2147483647)] : index
+  %ds1 = index.assume %ds1_in [range(%ds1_in, 0, 2147483647), multiple_of(%ds1_in, 4)] : index
+  %ds2 = index.assume %ds2_in [range(%ds2_in, 0, 2147483647), multiple_of(%ds2_in, 4)] : index
+  %lanes = config.get @ggml.rms_norm.lanes : index
+  %vecs = config.get @ggml.rms_norm.vecs : index
+  %wg_size = config.get @ggml.norm.wg_size : index
+  %post_gated = config.get @ggml.dsv4_hc.post_gated : index
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c4 = index.constant 4 : index
+  %group = kernel.workgroup.id<x> : index
+  %item = kernel.workitem.id<x> : index
+  %rows_per_group = index.div %wg_size, %lanes : index
+  %group_row0 = index.mul %group, %rows_per_group : index
+  %local_row = index.div %item, %lanes : index
+  %lane = index.rem %item, %lanes : index
+  %row_raw = index.add %group_row0, %local_row : index
+  %row_in = index.assume %row_raw [range(%row_raw, 0, 2147483646)] : index
+  %row_ok = index.cmp ult, %row_in, %rows : index
+  // A lane past the last row works on row 0 and does not store.
+  %row = scf.select %row_ok, %row_in, %c0 : index
+  %s = index.rem %row, %c4 : index
+  %t = index.div %row, %c4 : index
+  %x_t = index.mul %t, %xs1 : index
+  %h_t = index.mul %t, %hs1 : index
+  // the shared expert gate of the token, as the SIGMOID node
+  %gl = func.call @ggml_hrx_hc_load1(%sg, %g_span_in, %t, %c0) : (buffer, index, index, index) -> (f32)
+  %sig = scalar.logisticf %gl : f32
+  %sig4 = vector.splat %sig : vector<4xf32>
+  %r_t = index.mul %t, %rs2 : index
+  %r_s = index.mul %s, %rs1 : index
+  %r_off = index.add %r_t, %r_s : index
+  %d_t = index.mul %t, %ds2 : index
+  %d_s = index.mul %s, %ds1 : index
+  %d_off = index.add %d_t, %d_s : index
+  %p_t = index.mul %t, %ps1 : index
+  %p_s = index.mul %s, %ps0 : index
+  %p_off = index.add %p_t, %p_s : index
+  %gi = func.call @ggml_hrx_hc_param(%gi_bits) : (index) -> (f32)
+  %go = func.call @ggml_hrx_hc_param(%go_bits) : (index) -> (f32)
+  %q = func.call @ggml_hrx_hc_load1(%post, %p_span_in, %p_off, %c0) : (buffer, index, index, index) -> (f32)
+  %pw = func.call @ggml_hrx_hc_post_weight(%q, %post_gated, %gi, %go) : (f32, index, f32, f32) -> (f32)
+  %pw4 = vector.splat %pw : vector<4xf32>
+  %lane_col = index.mul %lane, %c4 : index
+  %step = index.mul %lanes, %c4 : index
+  %zero_f = scalar.constant 0.0 : f32
+  %c2 = index.constant 2 : index
+  %c3 = index.constant 3 : index
+  %c5 = index.constant 5 : index
+  %c6 = index.constant 6 : index
+  %c7 = index.constant 7 : index
+  %col0 = index.add %lane_col, %c0 : index
+  %in0 = index.cmp ult, %col0, %ne0 : index
+  %kv0 = index.cmp ult, %c0, %vecs : index
+  %u0 = scalar.andi %in0, %kv0 : i1
+  %ok0 = scalar.andi %row_ok, %u0 : i1
+  %col1 = index.add %col0, %step : index
+  %in1 = index.cmp ult, %col1, %ne0 : index
+  %kv1 = index.cmp ult, %c1, %vecs : index
+  %u1 = scalar.andi %in1, %kv1 : i1
+  %ok1 = scalar.andi %row_ok, %u1 : i1
+  %col2 = index.add %col1, %step : index
+  %in2 = index.cmp ult, %col2, %ne0 : index
+  %kv2 = index.cmp ult, %c2, %vecs : index
+  %u2 = scalar.andi %in2, %kv2 : i1
+  %ok2 = scalar.andi %row_ok, %u2 : i1
+  %col3 = index.add %col2, %step : index
+  %in3 = index.cmp ult, %col3, %ne0 : index
+  %kv3 = index.cmp ult, %c3, %vecs : index
+  %u3 = scalar.andi %in3, %kv3 : i1
+  %ok3 = scalar.andi %row_ok, %u3 : i1
+  %col4 = index.add %col3, %step : index
+  %in4 = index.cmp ult, %col4, %ne0 : index
+  %kv4 = index.cmp ult, %c4, %vecs : index
+  %u4 = scalar.andi %in4, %kv4 : i1
+  %ok4 = scalar.andi %row_ok, %u4 : i1
+  %col5 = index.add %col4, %step : index
+  %in5 = index.cmp ult, %col5, %ne0 : index
+  %kv5 = index.cmp ult, %c5, %vecs : index
+  %u5 = scalar.andi %in5, %kv5 : i1
+  %ok5 = scalar.andi %row_ok, %u5 : i1
+  %col6 = index.add %col5, %step : index
+  %in6 = index.cmp ult, %col6, %ne0 : index
+  %kv6 = index.cmp ult, %c6, %vecs : index
+  %u6 = scalar.andi %in6, %kv6 : i1
+  %ok6 = scalar.andi %row_ok, %u6 : i1
+  %col7 = index.add %col6, %step : index
+  %in7 = index.cmp ult, %col7, %ne0 : index
+  %kv7 = index.cmp ult, %c7, %vecs : index
+  %u7 = scalar.andi %in7, %kv7 : i1
+  %ok7 = scalar.andi %row_ok, %u7 : i1
+  %xo0 = index.add %x_t, %col0 : index
+  %ro0 = index.add %r_off, %col0 : index
+  %m0 = func.call @ggml_hrx_hc_load4m(%x, %x_span_in, %xo0, %ok0) : (buffer, index, index, i1) -> (vector<4xf32>)
+  %ho0 = index.add %h_t, %col0 : index
+  %h0 = func.call @ggml_hrx_hc_load4m(%sh, %h_span_in, %ho0, %ok0) : (buffer, index, index, i1) -> (vector<4xf32>)
+  %hg0 = vector.mulf %h0, %sig4 : vector<4xf32>
+  %x0 = vector.addf %m0, %hg0 : vector<4xf32>
+  %r0 = func.call @ggml_hrx_hc_load4m(%res, %r_span_in, %ro0, %ok0) : (buffer, index, index, i1) -> (vector<4xf32>)
+  %xo1 = index.add %x_t, %col1 : index
+  %ro1 = index.add %r_off, %col1 : index
+  %m1 = func.call @ggml_hrx_hc_load4m(%x, %x_span_in, %xo1, %ok1) : (buffer, index, index, i1) -> (vector<4xf32>)
+  %ho1 = index.add %h_t, %col1 : index
+  %h1 = func.call @ggml_hrx_hc_load4m(%sh, %h_span_in, %ho1, %ok1) : (buffer, index, index, i1) -> (vector<4xf32>)
+  %hg1 = vector.mulf %h1, %sig4 : vector<4xf32>
+  %x1 = vector.addf %m1, %hg1 : vector<4xf32>
+  %r1 = func.call @ggml_hrx_hc_load4m(%res, %r_span_in, %ro1, %ok1) : (buffer, index, index, i1) -> (vector<4xf32>)
+  %xo2 = index.add %x_t, %col2 : index
+  %ro2 = index.add %r_off, %col2 : index
+  %m2 = func.call @ggml_hrx_hc_load4m(%x, %x_span_in, %xo2, %ok2) : (buffer, index, index, i1) -> (vector<4xf32>)
+  %ho2 = index.add %h_t, %col2 : index
+  %h2 = func.call @ggml_hrx_hc_load4m(%sh, %h_span_in, %ho2, %ok2) : (buffer, index, index, i1) -> (vector<4xf32>)
+  %hg2 = vector.mulf %h2, %sig4 : vector<4xf32>
+  %x2 = vector.addf %m2, %hg2 : vector<4xf32>
+  %r2 = func.call @ggml_hrx_hc_load4m(%res, %r_span_in, %ro2, %ok2) : (buffer, index, index, i1) -> (vector<4xf32>)
+  %xo3 = index.add %x_t, %col3 : index
+  %ro3 = index.add %r_off, %col3 : index
+  %m3 = func.call @ggml_hrx_hc_load4m(%x, %x_span_in, %xo3, %ok3) : (buffer, index, index, i1) -> (vector<4xf32>)
+  %ho3 = index.add %h_t, %col3 : index
+  %h3 = func.call @ggml_hrx_hc_load4m(%sh, %h_span_in, %ho3, %ok3) : (buffer, index, index, i1) -> (vector<4xf32>)
+  %hg3 = vector.mulf %h3, %sig4 : vector<4xf32>
+  %x3 = vector.addf %m3, %hg3 : vector<4xf32>
+  %r3 = func.call @ggml_hrx_hc_load4m(%res, %r_span_in, %ro3, %ok3) : (buffer, index, index, i1) -> (vector<4xf32>)
+  %xo4 = index.add %x_t, %col4 : index
+  %ro4 = index.add %r_off, %col4 : index
+  %m4 = func.call @ggml_hrx_hc_load4m(%x, %x_span_in, %xo4, %ok4) : (buffer, index, index, i1) -> (vector<4xf32>)
+  %ho4 = index.add %h_t, %col4 : index
+  %h4 = func.call @ggml_hrx_hc_load4m(%sh, %h_span_in, %ho4, %ok4) : (buffer, index, index, i1) -> (vector<4xf32>)
+  %hg4 = vector.mulf %h4, %sig4 : vector<4xf32>
+  %x4 = vector.addf %m4, %hg4 : vector<4xf32>
+  %r4 = func.call @ggml_hrx_hc_load4m(%res, %r_span_in, %ro4, %ok4) : (buffer, index, index, i1) -> (vector<4xf32>)
+  %xo5 = index.add %x_t, %col5 : index
+  %ro5 = index.add %r_off, %col5 : index
+  %m5 = func.call @ggml_hrx_hc_load4m(%x, %x_span_in, %xo5, %ok5) : (buffer, index, index, i1) -> (vector<4xf32>)
+  %ho5 = index.add %h_t, %col5 : index
+  %h5 = func.call @ggml_hrx_hc_load4m(%sh, %h_span_in, %ho5, %ok5) : (buffer, index, index, i1) -> (vector<4xf32>)
+  %hg5 = vector.mulf %h5, %sig4 : vector<4xf32>
+  %x5 = vector.addf %m5, %hg5 : vector<4xf32>
+  %r5 = func.call @ggml_hrx_hc_load4m(%res, %r_span_in, %ro5, %ok5) : (buffer, index, index, i1) -> (vector<4xf32>)
+  %xo6 = index.add %x_t, %col6 : index
+  %ro6 = index.add %r_off, %col6 : index
+  %m6 = func.call @ggml_hrx_hc_load4m(%x, %x_span_in, %xo6, %ok6) : (buffer, index, index, i1) -> (vector<4xf32>)
+  %ho6 = index.add %h_t, %col6 : index
+  %h6 = func.call @ggml_hrx_hc_load4m(%sh, %h_span_in, %ho6, %ok6) : (buffer, index, index, i1) -> (vector<4xf32>)
+  %hg6 = vector.mulf %h6, %sig4 : vector<4xf32>
+  %x6 = vector.addf %m6, %hg6 : vector<4xf32>
+  %r6 = func.call @ggml_hrx_hc_load4m(%res, %r_span_in, %ro6, %ok6) : (buffer, index, index, i1) -> (vector<4xf32>)
+  %xo7 = index.add %x_t, %col7 : index
+  %ro7 = index.add %r_off, %col7 : index
+  %m7 = func.call @ggml_hrx_hc_load4m(%x, %x_span_in, %xo7, %ok7) : (buffer, index, index, i1) -> (vector<4xf32>)
+  %ho7 = index.add %h_t, %col7 : index
+  %h7 = func.call @ggml_hrx_hc_load4m(%sh, %h_span_in, %ho7, %ok7) : (buffer, index, index, i1) -> (vector<4xf32>)
+  %hg7 = vector.mulf %h7, %sig4 : vector<4xf32>
+  %x7 = vector.addf %m7, %hg7 : vector<4xf32>
+  %r7 = func.call @ggml_hrx_hc_load4m(%res, %r_span_in, %ro7, %ok7) : (buffer, index, index, i1) -> (vector<4xf32>)
+  %y0 = vector.fmaf %x0, %pw4, %r0 : vector<4xf32>
+  %y1 = vector.fmaf %x1, %pw4, %r1 : vector<4xf32>
+  %y2 = vector.fmaf %x2, %pw4, %r2 : vector<4xf32>
+  %y3 = vector.fmaf %x3, %pw4, %r3 : vector<4xf32>
+  %y4 = vector.fmaf %x4, %pw4, %r4 : vector<4xf32>
+  %y5 = vector.fmaf %x5, %pw4, %r5 : vector<4xf32>
+  %y6 = vector.fmaf %x6, %pw4, %r6 : vector<4xf32>
+  %y7 = vector.fmaf %x7, %pw4, %r7 : vector<4xf32>
+  %q0 = func.call @ggml_hrx_hc_sq(%zero_f, %y0) : (f32, vector<4xf32>) -> (f32)
+  %q1 = func.call @ggml_hrx_hc_sq(%q0, %y1) : (f32, vector<4xf32>) -> (f32)
+  %q2 = func.call @ggml_hrx_hc_sq(%q1, %y2) : (f32, vector<4xf32>) -> (f32)
+  %q3 = func.call @ggml_hrx_hc_sq(%q2, %y3) : (f32, vector<4xf32>) -> (f32)
+  %q4 = func.call @ggml_hrx_hc_sq(%q3, %y4) : (f32, vector<4xf32>) -> (f32)
+  %q5 = func.call @ggml_hrx_hc_sq(%q4, %y5) : (f32, vector<4xf32>) -> (f32)
+  %q6 = func.call @ggml_hrx_hc_sq(%q5, %y6) : (f32, vector<4xf32>) -> (f32)
+  %q7 = func.call @ggml_hrx_hc_sq(%q6, %y7) : (f32, vector<4xf32>) -> (f32)
+  // All lanes must join the cluster reduce. Lanes past the last row add zeros.
+  %sum = template.apply<@ggml.reduce.sum_f32>(%q7, %lanes) : (f32, index) -> (f32)
+  %eps = func.call @ggml_hrx_hc_param(%eps_bits) : (index) -> (f32)
+  %ne0_i32 = index.cast %ne0 : index to i32
+  %ne0_f32 = scalar.sitofp %ne0_i32 : i32 to f32
+  %one_f = scalar.constant 1.0 : f32
+  %mean = scalar.divf %sum, %ne0_f32 : f32
+  %biased = scalar.addf %mean, %eps : f32
+  %root = scalar.sqrtf %biased : f32
+  %scale = scalar.divf %one_f, %root : f32
+  %lane_zero = index.cmp eq, %lane, %c0 : index
+  %write_scale = scalar.andi %row_ok, %lane_zero : i1
+  scf.if %write_scale {
+    func.call @ggml_hrx_hc_store1(%inv_rms, %rows, %row, %scale, %c0) : (buffer, index, index, f32, index) -> ()
+  }
+  scf.if %ok0 {
+    %do0 = index.add %d_off, %col0 : index
+    func.call @ggml_hrx_hc_store4(%dst, %d_span_in, %do0, %y0, %c0) : (buffer, index, index, vector<4xf32>, index) -> ()
+  }
+  scf.if %ok1 {
+    %do1 = index.add %d_off, %col1 : index
+    func.call @ggml_hrx_hc_store4(%dst, %d_span_in, %do1, %y1, %c0) : (buffer, index, index, vector<4xf32>, index) -> ()
+  }
+  scf.if %ok2 {
+    %do2 = index.add %d_off, %col2 : index
+    func.call @ggml_hrx_hc_store4(%dst, %d_span_in, %do2, %y2, %c0) : (buffer, index, index, vector<4xf32>, index) -> ()
+  }
+  scf.if %ok3 {
+    %do3 = index.add %d_off, %col3 : index
+    func.call @ggml_hrx_hc_store4(%dst, %d_span_in, %do3, %y3, %c0) : (buffer, index, index, vector<4xf32>, index) -> ()
+  }
+  scf.if %ok4 {
+    %do4 = index.add %d_off, %col4 : index
+    func.call @ggml_hrx_hc_store4(%dst, %d_span_in, %do4, %y4, %c0) : (buffer, index, index, vector<4xf32>, index) -> ()
+  }
+  scf.if %ok5 {
+    %do5 = index.add %d_off, %col5 : index
+    func.call @ggml_hrx_hc_store4(%dst, %d_span_in, %do5, %y5, %c0) : (buffer, index, index, vector<4xf32>, index) -> ()
+  }
+  scf.if %ok6 {
+    %do6 = index.add %d_off, %col6 : index
+    func.call @ggml_hrx_hc_store4(%dst, %d_span_in, %do6, %y6, %c0) : (buffer, index, index, vector<4xf32>, index) -> ()
+  }
+  scf.if %ok7 {
+    %do7 = index.add %d_off, %col7 : index
+    func.call @ggml_hrx_hc_store4(%dst, %d_span_in, %do7, %y7, %c0) : (buffer, index, index, vector<4xf32>, index) -> ()
+  }
+  kernel.return
+}

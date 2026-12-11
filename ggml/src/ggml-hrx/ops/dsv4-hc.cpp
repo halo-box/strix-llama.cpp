@@ -406,6 +406,68 @@ static bool ggml_hrx_hc_expert8_match(const ggml_cgraph * g, int i, const ggml_t
     return true;
 }
 
+struct ggml_hrx_hc_shared {
+    const ggml_tensor * moe = nullptr;
+    const ggml_tensor * shared = nullptr;
+    const ggml_tensor * gate = nullptr;
+    std::vector<int> nodes;
+};
+
+// GGML_HRX_HC_DEFERRED_SHARED=1: the deferred POST reads its block output as ADD(moe, MUL(shared, SIGMOID(gate))) (the FFN of a
+// layer whose routed sum comes from the MoE combine) and computes those three nodes itself.
+static bool ggml_hrx_hc_shared_match(const ggml_cgraph * g, int i, const ggml_tensor * post, const std::vector<int> & gate_nodes,
+                                     ggml_hrx_hc_shared & result) {
+    static const bool on = [] { const char * e = std::getenv("GGML_HRX_HC_DEFERRED_SHARED"); return e && std::strcmp(e, "1") == 0; }();
+    const int64_t nt = post->ne[2];
+    const auto single_node = [&](const ggml_tensor * t, ggml_op op) {
+        if (t == nullptr || t->op != op || !ggml_hrx_only_used_by(g, t, 1) || (t->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) {
+            return false;
+        }
+        const int node = ggml_hrx_node_index(g, t, i - 1, 32);
+        if (node < 0) {
+            return false;
+        }
+        result.nodes.push_back(node);
+        return true;
+    };
+    const ggml_tensor * add = post->src[0];
+    if (!on || !ggml_hrx_hc_expert8_shape(add, 2048, nt, 1, true) || !single_node(add, GGML_OP_ADD)) {
+        return false;
+    }
+    const ggml_tensor * mul = add->src[1];
+    result.moe = add->src[0];
+    if (!ggml_hrx_hc_expert8_shape(result.moe, 2048, nt, 1, true) || !ggml_hrx_hc_expert8_shape(mul, 2048, nt, 1, true) ||
+        !single_node(mul, GGML_OP_MUL)) {
+        return false;
+    }
+    const ggml_tensor * sig = mul->src[1];
+    result.shared = mul->src[0];
+    if (!ggml_hrx_hc_expert8_shape(result.shared, 2048, nt, 1, true) || !ggml_hrx_hc_expert8_shape(sig, 1, nt, 1, true) ||
+        sig->op != GGML_OP_UNARY || ggml_get_unary_op(sig) != GGML_UNARY_OP_SIGMOID || !single_node(sig, GGML_OP_UNARY)) {
+        return false;
+    }
+    result.gate = sig->src[0];
+    if (!ggml_hrx_hc_expert8_shape(result.gate, 1, nt, 1, true)) {
+        return false;
+    }
+    // The allocator planned for the original uses: no write between the first absorbed node and the POST may reach an input.
+    const int first = *std::min_element(result.nodes.begin(), result.nodes.end());
+    for (const ggml_tensor * input : { result.moe, result.shared, result.gate }) {
+        if (ggml_hrx_overlap(input, post)) {
+            return false;
+        }
+        for (int j = first; j < i; ++j) {
+            const ggml_tensor * other = g->nodes[j];
+            if ((other->flags & GGML_TENSOR_FLAG_COMPUTE) != 0 && !ggml_op_is_empty(other->op) &&
+                std::find(result.nodes.begin(), result.nodes.end(), j) == result.nodes.end() &&
+                std::find(gate_nodes.begin(), gate_nodes.end(), j) == gate_nodes.end() && ggml_hrx_overlap(input, other)) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
 // POST (identity comb) + RMS_NORM + MUL with the [n_embd, 4] gamma: the next hyper-connection mix reads the norm of the combine.
 // The POST output is still stored, the RMS_NORM output is not. The sums run in the order of ops/norm.cpp.
 static int ggml_hrx_fuse_dsv4_hc_post_norm_impl(ggml_backend_hrx_context * ctx, const ggml_cgraph * cgraph, int i, std::vector<int> * absorbed, bool experts, bool deferred = false, const ggml_tensor * inverse = nullptr) {
@@ -490,8 +552,14 @@ static int ggml_hrx_fuse_dsv4_hc_post_norm_impl(ggml_backend_hrx_context * ctx, 
         wide.symbol = deferred ? "ggml_dsv4_hc_post_inv_rms_expert8" : "ggml_dsv4_hc_post_norm_expert8";
         kernel = ggml_hrx_get_kernel(ctx->device, wide);
     }
+    ggml_hrx_hc_shared shared;
+    const bool could_fuse_shared = deferred && !experts && ne0 == 2048 && ggml_hrx_hc_shared_match(cgraph, i, n, chain, shared);
     if (deferred && !experts) {
-        kernel = ggml_hrx_get_kernel(ctx->device, desc);
+        ggml_hrx_kernel_desc sd = desc;
+        if (could_fuse_shared) {
+            sd.symbol = "ggml_dsv4_hc_post_inv_rms_shared";
+        }
+        kernel = ggml_hrx_get_kernel(ctx->device, sd);
     }
     if ((experts || deferred) && kernel == nullptr) {
         return -1;
@@ -499,6 +567,9 @@ static int ggml_hrx_fuse_dsv4_hc_post_norm_impl(ggml_backend_hrx_context * ctx, 
     if (absorbed != nullptr) {
         if (could_fuse_experts && kernel != nullptr) {
             absorbed->insert(absorbed->end(), expert.nodes.begin(), expert.nodes.end());
+        }
+        if (could_fuse_shared) {
+            absorbed->insert(absorbed->end(), shared.nodes.begin(), shared.nodes.end());
         }
         absorbed->insert(absorbed->end(), chain.begin(), chain.end());
         return k;
@@ -511,6 +582,13 @@ static int ggml_hrx_fuse_dsv4_hc_post_norm_impl(ggml_backend_hrx_context * ctx, 
         std::vector<const ggml_tensor *> bindings;
         if (could_fuse_experts) {
             bindings = {expert.routes, expert.weights, expert.shared, expert.gate};
+        } else if (could_fuse_shared) {
+            int64_t ms[GGML_MAX_DIMS];
+            int64_t hs[GGML_MAX_DIMS];
+            ggml_hrx_elem_strides(shared.moe, ms);
+            ggml_hrx_elem_strides(shared.shared, hs);
+            args.insert(args.end(), {ms[1], ggml_hrx_hc_span(shared.moe), hs[1], ggml_hrx_hc_span(shared.shared), ggml_hrx_hc_span(shared.gate)});
+            bindings = {shared.moe, shared.shared, shared.gate};
         } else {
             args.insert(args.end(), {xs[1], ggml_hrx_hc_span(x)});
             bindings.push_back(x);
