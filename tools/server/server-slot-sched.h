@@ -3,6 +3,7 @@
 #include "server-common.h"
 #include "server-task.h"
 
+#include <algorithm>
 #include <list>
 #include <memory>
 #include <vector>
@@ -25,9 +26,13 @@ struct server_prompt {
     // after creation only hold_checkpoint() changes one: on the main loop, it moves the state to --ctx-checkpoints-dir
     std::list<std::shared_ptr<const common_prompt_checkpoint>> checkpoints;
 
+    // end of the opening user messages, 0 if unknown (e.g. a raw completion)
+    int32_t n_opening = 0;
+
     void clear() {
         tokens.clear();
         checkpoints.clear();
+        n_opening = 0;
     }
 
     int n_tokens() const {
@@ -38,7 +43,14 @@ struct server_prompt {
         return server_prompt {
             tokens.clone(),
             checkpoints,
+            n_opening,
         };
+    }
+
+    // n_prefix: tokens shared with a new prompt
+    // false if the new prompt belongs to another chat, e.g. one with the same system prompt
+    bool is_same_chat(int32_t n_prefix) const {
+        return n_prefix >= std::min(n_opening, n_tokens());
     }
 
     // n_prefix: tokens shared with the new prompt, must be > 0
@@ -46,6 +58,9 @@ struct server_prompt {
     // pos_min: min position of the live state
     // n_past == 0 without a checkpoint means that nothing can be reused
     server_prompt_reuse get_reuse(int32_t n_prefix, bool has_new_tokens, int32_t n_swa, llama_pos pos_min) const;
+
+    // number of tokens of the new prompt that do not have to be processed again
+    int32_t n_reuse(const server_tokens & tokens_new, int32_t n_swa, llama_pos pos_min) const;
 };
 
 struct server_prompt_data {
@@ -63,6 +78,9 @@ struct server_prompt_cache_state {
 
     // unique within the cache, set by alloc()
     uint64_t id = 0;
+
+    // min position of the saved state
+    llama_pos pos_min = -1;
 
     size_t size() const {
         size_t res = data.size();
@@ -103,7 +121,12 @@ struct server_prompt_cache {
 
     server_prompt_cache_state * alloc(const server_prompt & prompt, size_t state_size_main, size_t state_size_drft);
 
-    bool load(server_prompt & prompt, const server_tokens & tokens_new, llama_context * ctx_tgt, llama_context * ctx_dft, int32_t id_slot);
+    // the entry that saves the most tokens of the new prompt, states.end() if none is better than
+    // a state that saves n_reuse_min tokens and shares lcp_min tokens
+    std::list<server_prompt_cache_state>::iterator find(const server_tokens & tokens_new, int32_t n_swa, int32_t n_reuse_min, int32_t lcp_min);
+
+    // the entry leaves the cache only when its own chat continues, another chat gets a copy
+    bool load(server_prompt & prompt, const server_tokens & tokens_new, llama_context * ctx_tgt, llama_context * ctx_dft, int32_t id_slot, int32_t n_swa);
 
     void update();
 };
@@ -125,11 +148,18 @@ struct server_slot_plan {
 
     // save the slot state to the prompt cache, then load the best match for the task
     bool update_cache = false;
+
+    // an idle slot with another chat that starts like the task, -1 if none
+    // it keeps its state, the shared part goes through the prompt cache
+    int id_slot_src = -1;
 };
 
 // decides only, the caller applies the plan
 struct server_slot_sched {
     float slot_prompt_similarity = 0.0f;
+
+    // without a prompt cache there is no copy to start from, so a similar chat is overwritten
+    bool has_prompt_cache = false;
 
     // idle slots that lose the least by being reused: empty slots first, then the least recently used ones
     std::vector<int> get_free_slots(const std::vector<server_slot_info> & slots, size_t n_slots_needed, int exclude_id_slot) const;
