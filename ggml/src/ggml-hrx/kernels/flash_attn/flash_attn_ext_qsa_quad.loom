@@ -2,7 +2,8 @@
 // Structure of qsa_build_union4 + qsa_attend_q4reg of the Loom Qwen4 card (kernel/qsa_wmma_packed.loom), but each query
 // attends only to its own selected keys: the union of the 4 queries' 4-key blocks has no cap, and a 16-bit cell mask per
 // block (4 bits a query) drops the other queries' keys in the softmax. Q*scale is rounded to F16, K and V are F16, sums are F32.
-// The selection is a bitmap of one bit a key, already cleared for masked keys, so the mask is not read.
+// The selection is a bitmap of one bit a key, already cleared for masked keys, so the mask is not read. V is repacked in
+// blocks of 4 keys (ggml_qsa_quad_pack_v): a 16-key packed V reads 4x the lines when the blocks of a group are not all selected.
 // Union list of quad g (i32 words) at g * cap: (block << 16) | cell mask, ascending, padded with 0 to 4 entries a chunk.
 // The chunk count is at n_quads * cap + 4 g. Ascending order keeps the workgroups that run together on the same keys.
 
@@ -168,6 +169,79 @@ kernel.def target(@ggml_wave32) export("ggml_qsa_quad_union") @ggml_qsa_quad_uni
     }
     %pe = index.cast %pad_end : index to i32
     scf.yield %pe : i32
+  }
+  kernel.return
+}
+
+// V of the KV heads in blocks of 4 keys: [head][n_kv / 4][256 channels][4 keys], so one block is 2 KB in a row.
+// A workgroup moves 16 keys x 64 channels of one head through LDS.
+kernel.def target(@ggml_wave32) export("ggml_qsa_quad_pack_v") @ggml_qsa_quad_pack_v(%groups: index, %ch_groups: index, %heads: index) {
+  %threads = index.constant 128 : index
+  %one = index.constant 1 : index
+  kernel.launch.config workgroups(%groups, %ch_groups, %heads) workgroup_size(%threads, %one, %one) : index
+} launch(%n_kv_in: index, %heads_in: index, %stride_t_in: index, %stride_h_in: index, %src: buffer, %dst: buffer) {
+  %zero = index.constant 0 : offset
+  %c2 = index.constant 2 : index
+  %c3 = index.constant 3 : index
+  %c4 = index.constant 4 : index
+  %c8 = index.constant 8 : index
+  %c15 = index.constant 15 : index
+  %c16 = index.constant 16 : index
+  %c64 = index.constant 64 : index
+  %c4095 = index.constant 4095 : index
+  %n_kv = index.assume %n_kv_in [range(%n_kv_in, 2048, 65536), multiple_of(%n_kv_in, 256)] : index
+  %heads = index.assume %heads_in [range(%heads_in, 1, 16)] : index
+  %stride_t = index.assume %stride_t_in [range(%stride_t_in, 0, 16777216), multiple_of(%stride_t_in, 8)] : index
+  %stride_h = index.assume %stride_h_in [range(%stride_h_in, 0, 16777216), multiple_of(%stride_h_in, 8)] : index
+  %group_id = kernel.workgroup.id<x> : index
+  %cg_id = kernel.workgroup.id<y> : index
+  %head_id = kernel.workgroup.id<z> : index
+  %group = index.min %group_id, %c4095 : index
+  %cg = index.min %cg_id, %c3 : index
+  %head0 = index.min %head_id, %c15 : index
+  %head = index.assume %head0 [range(%head0, 0, 15), lt(%head0, %heads)] : index
+  %tid0 = kernel.workitem.id<x> : index
+  %tid = index.assume %tid0 [range(%tid0, 0, 127)] : index
+  %key = index.div %tid, %c8 : index
+  %lane_g = index.rem %tid, %c8 : index
+  %lane_x = index.mul %lane_g, %c8 : index
+  %key0 = index.mul %group, %c16 : index
+  %ch0 = index.mul %cg, %c64 : index
+  %src_k0 = index.add %key0, %key : index
+  %src_k = index.assume %src_k0 [range(%src_k0, 0, 65535), lt(%src_k0, %n_kv)] : index
+  %src_x0 = index.add %ch0, %lane_x : index
+  %src_x = index.assume %src_x0 [range(%src_x0, 0, 248), multiple_of(%src_x0, 8)] : index
+  %size = index.constant 2304 : offset
+  %lds = buffer.alloca<workgroup> align(16) %size : buffer
+  %local = buffer.view %lds[%zero] : buffer -> view<16x72xi16>
+  %src_aligned = buffer.assume.alignment %src {minimum_alignment = 16} : buffer
+  %dst_aligned = buffer.assume.alignment %dst {minimum_alignment = 8} : buffer
+  %source_layout = encoding.layout.strided [%stride_h, %stride_t, 1] : encoding<layout>
+  %source = buffer.view %src_aligned[%zero] : buffer -> view<[%heads]x[%n_kv]x256xi16, %source_layout>
+  %val = vector.load %source[%head, %src_k, %src_x] : view<[%heads]x[%n_kv]x256xi16, %source_layout> -> vector<8xi16>
+  vector.store %val, %local[%key, %lane_x] : vector<8xi16>, view<16x72xi16>
+  kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+
+  %blocks = index.div %n_kv, %c4 : index
+  %dest = buffer.view %dst_aligned[%zero] : buffer -> view<[%heads]x[%blocks]x256x4xi16>
+  %loc_as_t = encoding.layout.strided [1, 72] : encoding<layout>
+  %transposed = buffer.view %lds[%zero] : buffer -> view<64x16xi16, %loc_as_t>
+  %x = index.div %tid, %c2 : index
+  %pair = index.rem %tid, %c2 : index
+  %ch_out0 = index.add %ch0, %x : index
+  %ch_out = index.assume %ch_out0 [range(%ch_out0, 0, 255)] : index
+  %b4 = index.mul %group, %c4 : index
+  %one_i = index.constant 1 : index
+  %c0 = index.constant 0 : index
+  scf.for %i = [%c0 to %c2 step %one_i] unroll {
+    %b0 = index.mul %pair, %c2 : index
+    %b = index.add %b0, %i : index
+    %k_in0 = index.mul %b, %c4 : index
+    %k_in = index.assume %k_in0 [range(%k_in0, 0, 12), multiple_of(%k_in0, 4)] : index
+    %kw = vector.load %transposed[%x, %k_in] : view<64x16xi16, %loc_as_t> -> vector<4xi16>
+    %blk0 = index.add %b4, %b : index
+    %blk = index.assume %blk0 [range(%blk0, 0, 16383), lt(%blk0, %blocks)] : index
+    vector.store %kw, %dest[%head, %blk, %ch_out, %c0] : vector<4xi16>, view<[%heads]x[%blocks]x256x4xi16>
   }
   kernel.return
 }
@@ -359,7 +433,7 @@ kernel.def target(@ggml_wave32) export("ggml_flash_attn_ext_qsa_quad") @ggml_fla
   %q_span = index.assume %q_span_in [range(%q_span_in, 1, 2147483647)] : index
   %k_s1 = index.assume %k_s1_in [range(%k_s1_in, 256, 16777216), multiple_of(%k_s1_in, 16)] : index
   %k_s2 = index.assume %k_s2_in [range(%k_s2_in, 0, 2147483647), multiple_of(%k_s2_in, 16)] : index
-  %v_s2 = index.assume %v_s2_in [range(%v_s2_in, 0, 2147483647), multiple_of(%v_s2_in, 4096)] : index
+  %v_s2 = index.assume %v_s2_in [range(%v_s2_in, 0, 2147483647), multiple_of(%v_s2_in, 1024)] : index
   %dst_span = index.assume %dst_span_in [range(%dst_span_in, 4, 2147483647)] : index
   %n_quads = index.assume %n_quads_in [range(%n_quads_in, 1, 8192)] : index
   %u_span = index.assume %u_span_in [range(%u_span_in, 1, 2147483647)] : index
@@ -472,10 +546,10 @@ kernel.def target(@ggml_wave32) export("ggml_flash_attn_ext_qsa_quad") @ggml_fla
   %k_off = index.scale %k_ho, %f16_bytes : index, offset -> offset
   %k_layout = encoding.layout.strided [%k_s1, 1] : encoding<layout>
   %keys_h = buffer.view %k_al[%k_off] : buffer -> view<[%n_kv]x256xf16, %k_layout>
-  %n_grp = index.div %n_kv, %c16 : index
+  %kv_blocks = index.div %n_kv, %c4 : index
   %v_ho = index.mul %kv_head, %v_s2 : index
   %v_off = index.scale %v_ho, %f16_bytes : index, offset -> offset
-  %vals_h = buffer.view %v_al[%v_off] : buffer -> view<[%n_grp]x256x16xf16>
+  %vals_h = buffer.view %v_al[%v_off] : buffer -> view<[%kv_blocks]x256x4xf16>
   %dst_view = buffer.view %dst_al[%zero] : buffer -> view<[%dst_span]xf32>
   %u_view = buffer.view %u_al[%zero] : buffer -> view<[%u_span]xi32>
 
@@ -528,7 +602,6 @@ kernel.def target(@ggml_wave32) export("ggml_flash_attn_ext_qsa_quad") @ggml_fla
   %is_s1 = index.cmp eq, %slot_in_chunk, %c1 : index
   %is_s3 = index.cmp eq, %slot_in_chunk, %c3 : index
   %is_hi = index.cmp uge, %slot_in_chunk, %c2 : index
-  %kv_blocks = index.div %n_kv, %c4 : index
 
   // Per chunk of 4 blocks: K loaded once for A (q0, q1) and B (q2, q3), wave 0 runs the softmax of A, wave 1 of B,
   // V loaded once for both.
@@ -598,31 +671,10 @@ kernel.def target(@ggml_wave32) export("ggml_flash_attn_ext_qsa_quad") @ggml_fla
     vector.store %scB, %scB_v[%sw, %lane, %c0] : vector<8xf32>, view<4x32x8xf32>
     kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
 
-    // V of the 16-key group of block p: group p / 4, keys 4 (p % 4) .. + 3.
-    %g0p_r = index.div %p0_ok, %c4 : index
-    %g0p = index.assume %g0p_r [range(%g0p_r, 0, 4095), lt(%g0p_r, %n_grp)] : index
-    %g1p_r = index.div %p1_ok, %c4 : index
-    %g1p = index.assume %g1p_r [range(%g1p_r, 0, 4095), lt(%g1p_r, %n_grp)] : index
-    %g2p_r = index.div %p2_ok, %c4 : index
-    %g2p = index.assume %g2p_r [range(%g2p_r, 0, 4095), lt(%g2p_r, %n_grp)] : index
-    %g3p_r = index.div %p3_ok, %c4 : index
-    %g3p = index.assume %g3p_r [range(%g3p_r, 0, 4095), lt(%g3p_r, %n_grp)] : index
-    %m0p = index.rem %p0_ok, %c4 : index
-    %m1p = index.rem %p1_ok, %c4 : index
-    %m2p = index.rem %p2_ok, %c4 : index
-    %m3p = index.rem %p3_ok, %c4 : index
-    %t0p_r = index.mul %m0p, %c4 : index
-    %t0p = index.assume %t0p_r [range(%t0p_r, 0, 12), multiple_of(%t0p_r, 4)] : index
-    %t1p_r = index.mul %m1p, %c4 : index
-    %t1p = index.assume %t1p_r [range(%t1p_r, 0, 12), multiple_of(%t1p_r, 4)] : index
-    %t2p_r = index.mul %m2p, %c4 : index
-    %t2p = index.assume %t2p_r [range(%t2p_r, 0, 12), multiple_of(%t2p_r, 4)] : index
-    %t3p_r = index.mul %m3p, %c4 : index
-    %t3p = index.assume %t3p_r [range(%t3p_r, 0, 12), multiple_of(%t3p_r, 4)] : index
-    %v0_0 = vector.load %vals_h[%g0p, %vch0, %t0p] : view<[%n_grp]x256x16xf16> -> vector<4xf16>
-    %v0_1 = vector.load %vals_h[%g1p, %vch0, %t1p] : view<[%n_grp]x256x16xf16> -> vector<4xf16>
-    %v0_2 = vector.load %vals_h[%g2p, %vch0, %t2p] : view<[%n_grp]x256x16xf16> -> vector<4xf16>
-    %v0_3 = vector.load %vals_h[%g3p, %vch0, %t3p] : view<[%n_grp]x256x16xf16> -> vector<4xf16>
+    %v0_0 = vector.load %vals_h[%p0_ok, %vch0, %c0] : view<[%kv_blocks]x256x4xf16> -> vector<4xf16>
+    %v0_1 = vector.load %vals_h[%p1_ok, %vch0, %c0] : view<[%kv_blocks]x256x4xf16> -> vector<4xf16>
+    %v0_2 = vector.load %vals_h[%p2_ok, %vch0, %c0] : view<[%kv_blocks]x256x4xf16> -> vector<4xf16>
+    %v0_3 = vector.load %vals_h[%p3_ok, %vch0, %c0] : view<[%kv_blocks]x256x4xf16> -> vector<4xf16>
 
     %nmA, %nlA = scf.if %is_sw0 -> (f32, f32) {
       %sw1 = vector.load %scA_v[%c1, %lane, %c0] : view<4x32x8xf32> -> vector<8xf32>
@@ -662,10 +714,10 @@ kernel.def target(@ggml_wave32) export("ggml_flash_attn_ext_qsa_quad") @ggml_fla
     %pfA = vector.fragment<rhs> %pA_f16 shape [%c16, %c16] : vector<16xf16>
     %pfB = vector.fragment<rhs> %pB_f16 shape [%c16, %c16] : vector<16xf16>
 
-    %v1_0 = vector.load %vals_h[%g0p, %vch1, %t0p] : view<[%n_grp]x256x16xf16> -> vector<4xf16>
-    %v1_1 = vector.load %vals_h[%g1p, %vch1, %t1p] : view<[%n_grp]x256x16xf16> -> vector<4xf16>
-    %v1_2 = vector.load %vals_h[%g2p, %vch1, %t2p] : view<[%n_grp]x256x16xf16> -> vector<4xf16>
-    %v1_3 = vector.load %vals_h[%g3p, %vch1, %t3p] : view<[%n_grp]x256x16xf16> -> vector<4xf16>
+    %v1_0 = vector.load %vals_h[%p0_ok, %vch1, %c0] : view<[%kv_blocks]x256x4xf16> -> vector<4xf16>
+    %v1_1 = vector.load %vals_h[%p1_ok, %vch1, %c0] : view<[%kv_blocks]x256x4xf16> -> vector<4xf16>
+    %v1_2 = vector.load %vals_h[%p2_ok, %vch1, %c0] : view<[%kv_blocks]x256x4xf16> -> vector<4xf16>
+    %v1_3 = vector.load %vals_h[%p3_ok, %vch1, %c0] : view<[%kv_blocks]x256x4xf16> -> vector<4xf16>
 
     %v0_a = vector.concat<0> %v0_0, %v0_1 : vector<4xf16>, vector<4xf16> -> vector<8xf16>
     %v0_b = vector.concat<0> %v0_2, %v0_3 : vector<4xf16>, vector<4xf16> -> vector<8xf16>
@@ -676,10 +728,10 @@ kernel.def target(@ggml_wave32) export("ggml_flash_attn_ext_qsa_quad") @ggml_fla
     %sB_0 = vector.mulf %aB0, %alBv : vector<8xf32>
     %naB0 = vector.mma %vf0, %pfB, %sB_0 : vector<16xf16>, vector<16xf16>, vector<8xf32>
 
-    %v2_0 = vector.load %vals_h[%g0p, %vch2, %t0p] : view<[%n_grp]x256x16xf16> -> vector<4xf16>
-    %v2_1 = vector.load %vals_h[%g1p, %vch2, %t1p] : view<[%n_grp]x256x16xf16> -> vector<4xf16>
-    %v2_2 = vector.load %vals_h[%g2p, %vch2, %t2p] : view<[%n_grp]x256x16xf16> -> vector<4xf16>
-    %v2_3 = vector.load %vals_h[%g3p, %vch2, %t3p] : view<[%n_grp]x256x16xf16> -> vector<4xf16>
+    %v2_0 = vector.load %vals_h[%p0_ok, %vch2, %c0] : view<[%kv_blocks]x256x4xf16> -> vector<4xf16>
+    %v2_1 = vector.load %vals_h[%p1_ok, %vch2, %c0] : view<[%kv_blocks]x256x4xf16> -> vector<4xf16>
+    %v2_2 = vector.load %vals_h[%p2_ok, %vch2, %c0] : view<[%kv_blocks]x256x4xf16> -> vector<4xf16>
+    %v2_3 = vector.load %vals_h[%p3_ok, %vch2, %c0] : view<[%kv_blocks]x256x4xf16> -> vector<4xf16>
 
     %v1_a = vector.concat<0> %v1_0, %v1_1 : vector<4xf16>, vector<4xf16> -> vector<8xf16>
     %v1_b = vector.concat<0> %v1_2, %v1_3 : vector<4xf16>, vector<4xf16> -> vector<8xf16>
@@ -690,10 +742,10 @@ kernel.def target(@ggml_wave32) export("ggml_flash_attn_ext_qsa_quad") @ggml_fla
     %sB_1 = vector.mulf %aB1, %alBv : vector<8xf32>
     %naB1 = vector.mma %vf1, %pfB, %sB_1 : vector<16xf16>, vector<16xf16>, vector<8xf32>
 
-    %v3_0 = vector.load %vals_h[%g0p, %vch3, %t0p] : view<[%n_grp]x256x16xf16> -> vector<4xf16>
-    %v3_1 = vector.load %vals_h[%g1p, %vch3, %t1p] : view<[%n_grp]x256x16xf16> -> vector<4xf16>
-    %v3_2 = vector.load %vals_h[%g2p, %vch3, %t2p] : view<[%n_grp]x256x16xf16> -> vector<4xf16>
-    %v3_3 = vector.load %vals_h[%g3p, %vch3, %t3p] : view<[%n_grp]x256x16xf16> -> vector<4xf16>
+    %v3_0 = vector.load %vals_h[%p0_ok, %vch3, %c0] : view<[%kv_blocks]x256x4xf16> -> vector<4xf16>
+    %v3_1 = vector.load %vals_h[%p1_ok, %vch3, %c0] : view<[%kv_blocks]x256x4xf16> -> vector<4xf16>
+    %v3_2 = vector.load %vals_h[%p2_ok, %vch3, %c0] : view<[%kv_blocks]x256x4xf16> -> vector<4xf16>
+    %v3_3 = vector.load %vals_h[%p3_ok, %vch3, %c0] : view<[%kv_blocks]x256x4xf16> -> vector<4xf16>
 
     %v2_a = vector.concat<0> %v2_0, %v2_1 : vector<4xf16>, vector<4xf16> -> vector<8xf16>
     %v2_b = vector.concat<0> %v2_2, %v2_3 : vector<4xf16>, vector<4xf16> -> vector<8xf16>

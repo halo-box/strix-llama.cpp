@@ -701,18 +701,21 @@ static bool ggml_hrx_flash_attn_ext_run(ggml_backend_hrx_context * ctx, const gg
             const size_t row_bytes = bitmap_input ? 0 : (size_t) row_span * sizeof(int32_t);
             const size_t v_offset = (rows_offset + row_bytes + 255) / 256 * 256;
             // Groups of 4 queries share the K/V loads of the union of their selected 4-key blocks (flash_attn_ext_qsa_quad.loom).
-            // gfx1151, 4096 queries at 32768 keys with recorded Qwen4 selections: 60.6 ms against 26.1 ms; llama-bench pp28672
-            // ub4096: 1738 against 2003 tok/s. The rank bitmap has no bits of masked keys, so these kernels do not read the mask.
+            // gfx1151, 4096 queries at 32768 keys with recorded Qwen4 selections: 60.6 ms against 22.9 ms; llama-bench pp28672
+            // ub4096: 1724 against 2018 tok/s. The rank bitmap has no bits of masked keys, so these kernels do not read the mask.
             const char * quad_env = std::getenv("GGML_HRX_QSA_QUAD");
             const int64_t n_quads = (n_q + 3) / 4;
-            const bool quad = quad_env && std::strcmp(quad_env, "1") == 0 && pack_v && !bias.on && !sinks &&
+            const bool quad = quad_env && std::strcmp(quad_env, "1") == 0 && !bias.on && !sinks &&
+                              v->ne[2] == k->ne[2] && v->ne[3] == 1 && vs[1] > 0 && vs[1] <= 16777216 && vs[1] % 8 == 0 &&
+                              vs[2] >= 0 && vs[2] <= 16777216 && vs[2] % 8 == 0 && (n_kv - 1) * vs[1] + (v->ne[2] - 1) * vs[2] + 255 <= INT_MAX &&
                               ggml_get_op_params_i32(node, GGML_FLASH_ATTN_EXT_HRX_QSA_EXACT_PARAM) != GGML_FLASH_ATTN_EXT_HRX_QSA_EXACT_MARKER &&
                               ratio == 8 && n_head <= 128 && k->ne[2] <= 16 && n_seq == 1 && n_q <= 32768 && n_kv % 256 == 0 &&
                               ks[1] % 16 == 0 && ks[2] % 16 == 0 && ks[1] >= 256 && ks[1] <= 16777216;
             // Entries of a quad: one block per selected key at most (the rank bitmap keeps 2051 keys a query) and the pads.
             const int64_t q_keys = bitmap_input ? 2051 : node->src[6]->ne[0];
             const int64_t u_cap = (4 * q_keys + 3 + 3) / 4 * 4;
-            const size_t u_offset = (v_offset + v_bytes + 255) / 256 * 256;
+            const size_t v4_bytes = (size_t) n_kv * 256 * v->ne[2] * sizeof(ggml_fp16_t);
+            const size_t u_offset = (v_offset + v4_bytes + 255) / 256 * 256;
             const size_t u_bytes = quad ? (size_t) n_quads * (u_cap + 4) * sizeof(int32_t) : 0;
             const ggml_tensor * work = ggml_hrx_scratch(ctx, quad ? u_offset + u_bytes : repack_v ? v_offset + v_bytes : rows_offset + row_bytes);
             if (work == nullptr) {
@@ -754,7 +757,7 @@ static bool ggml_hrx_flash_attn_ext_run(ggml_backend_hrx_context * ctx, const gg
             if (!ok) {
                 return false;
             }
-            if (repack_v) {
+            if (repack_v && !quad) {
                 packed_v = *work;
                 packed_v.data = (char *) work->data + v_offset;
                 packed_v.ne[0] = packed_v.nb[1] = packed_v.nb[2] = packed_v.nb[3] = v_bytes;
@@ -775,17 +778,27 @@ static bool ggml_hrx_flash_attn_ext_run(ggml_backend_hrx_context * ctx, const gg
                 u.data = (char *) work->data + u_offset;
                 u.ne[0] = u.nb[1] = u.nb[2] = u.nb[3] = u_bytes;
                 const int64_t u_span = n_quads * (u_cap + 4);
+                ggml_tensor v4 = *work;
+                v4.data = (char *) work->data + v_offset;
+                v4.ne[0] = v4.nb[1] = v4.nb[2] = v4.nb[3] = v4_bytes;
+                ggml_hrx_kernel_desc pdesc;
+                pdesc.file = "flash_attn/flash_attn_ext_qsa_quad.loom";
+                pdesc.symbol = "ggml_qsa_quad_pack_v";
+                const std::vector<const ggml_tensor *> writes_v4 = { &v4 };
+                ctx->dispatch_writes = &writes_v4;
+                bool q_ok = ggml_hrx_dispatch(ctx, ggml_hrx_get_kernel(ctx->device, pdesc),
+                        { n_kv / 16, 4, v->ne[2] }, { n_kv, v->ne[2], vs[1], vs[2] }, { v, &v4 });
                 ggml_hrx_kernel_desc udesc;
                 udesc.file = "flash_attn/flash_attn_ext_qsa_quad.loom";
                 udesc.symbol = "ggml_qsa_quad_union";
                 const std::vector<const ggml_tensor *> writes_u = { &u };
                 ctx->dispatch_writes = &writes_u;
-                bool q_ok = ggml_hrx_dispatch(ctx, ggml_hrx_get_kernel(ctx->device, udesc), { n_quads },
+                q_ok = q_ok && ggml_hrx_dispatch(ctx, ggml_hrx_get_kernel(ctx->device, udesc), { n_quads },
                         { n_q, row_words, row_span, n_quads, u_cap, u_span }, { &rows, &u });
                 ctx->dispatch_writes = old_writes;
                 if (q_ok) {
-                    const ggml_tensor * vsrc = cache_v ? cache_v : &packed_v;
-                    const int64_t v_head = cache_v ? cache_v->ne[2] * 16 * 256 : n_kv * 256;
+                    const ggml_tensor * vsrc = &v4;
+                    const int64_t v_head = n_kv * 256;
                     ggml_hrx_kernel_desc qdesc;
                     qdesc.file = "flash_attn/flash_attn_ext_qsa_quad.loom";
                     qdesc.symbol = "ggml_flash_attn_ext_qsa_quad";
