@@ -10387,7 +10387,9 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
                 if (a->nb[0] != ggml_element_size(a) || b->nb[0] != ggml_element_size(b)) {
                     return false; // TODO this could in principle be implemented though currently there is no use case.
                 }
-                if (b->type == GGML_TYPE_F16 && a->type != GGML_TYPE_F16 && !ggml_cuda_op_mul_mat_use_fwht(op)) {
+                // ggml_cuda_mul_mat_id reads only an f32 B, in every kernel path (MMVQ, MMVF, MMQ, MMB, the sorted cuBLAS fallback); the f16 B is for the dense MUL_MAT GEMMs
+                // Qwen4 and Qwen3.5 pass one to the expert down projection (LLAMA_MOE_F16): the llama_context probe reads this return value to keep the f32 graph
+                if (b->type == GGML_TYPE_F16 && (op->op == GGML_OP_MUL_MAT_ID || a->type != GGML_TYPE_F16) && !ggml_cuda_op_mul_mat_use_fwht(op)) {
                     return false;
                 }
                 const int cc_dev = ggml_cuda_info().devices[dev_ctx->device].cc;

@@ -16981,6 +16981,8 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_moe_f16(GGML_TYPE_Q4_K,    GGML_TYPE_Q8_0,   256, 128, 16, 10, 129, part));
     }
     test_cases.emplace_back(new test_moe_f16(GGML_TYPE_Q4_K,   GGML_TYPE_Q4_K, 256, 256, 16, 4, 129, 2, false));
+    // an f16 down weight with the f16 B (a bf16-exact layer, as the Qwen4 MTP draft loads it): CUDA/HIP report it unsupported
+    test_cases.emplace_back(new test_moe_f16(GGML_TYPE_Q8_0,   GGML_TYPE_F16,  256, 128, 16, 4, 129, 2));
     test_cases.emplace_back(new test_moe_f16(GGML_TYPE_IQ3_S,  GGML_TYPE_IQ4_NL, 256, 224, 16, 4, 65, 0));  // ff not a tile multiple
     test_cases.emplace_back(new test_moe_f16(GGML_TYPE_Q4_K,   GGML_TYPE_Q8_0, 199, 128, 16, 4, 65, 2));    // odd rows: unpacked f16 store
     test_cases.emplace_back(new test_moe_f16(GGML_TYPE_Q4_K,   GGML_TYPE_Q8_0, 199, 128, 16, 4, 65, 3));
