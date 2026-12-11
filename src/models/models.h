@@ -2881,6 +2881,7 @@ struct llama_model_qwen4exp : public llama_model_base {
 
     class llm_graph_input_qsa;
     class llm_graph_input_qsa_k;
+    class llm_graph_input_qsa_cache;
 
     // Set when the n-gram table is left on disk (--lazy-mode on-direct): per_layer_tok_embd is
     // counted as created but never allocated, mapped or read, and build_ple takes its
@@ -2964,6 +2965,7 @@ struct llama_model_qwen4exp : public llama_model_base {
         // so the layers sharing a ratio share one input set
         std::map<uint32_t, llm_graph_input_qsa *> qsa_inps;
         llm_graph_input_qsa_k * qsa_k_inp = nullptr;
+        llm_graph_input_qsa_cache * qsa_fast_inp = nullptr; // owner of the fast-path update rows, shared by every fast layer
 
         // QSA: store this ubatch's raw indexer keys in the indexer cache (no selection)
         void build_qsa_store_k(
