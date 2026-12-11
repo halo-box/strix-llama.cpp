@@ -8761,11 +8761,16 @@ struct test_gdn_decode_rollback : public test_case {
 struct test_gdn_cache : public test_case {
     const int64_t n_tokens, n_seqs, K;
     const bool slots;
+    const bool rms;  // q and k normalized as build_gdn_l2_norm does (RMS_NORM + SCALE), not with L2_NORM
+    const bool gate; // the output goes through the qwen4exp f16 gated norm: F16(RMS_NORM(o) * w * sigmoid(z))
     std::vector<ggml_tensor *> outputs;
 
-    test_gdn_cache(int64_t n_tokens, int64_t n_seqs, int64_t K, bool slots = true) : n_tokens(n_tokens), n_seqs(n_seqs), K(K), slots(slots) {}
+    test_gdn_cache(int64_t n_tokens, int64_t n_seqs, int64_t K, bool slots = true, bool rms = false, bool gate = false)
+        : n_tokens(n_tokens), n_seqs(n_seqs), K(K), slots(slots), rms(rms), gate(gate) {}
 
-    std::string vars() override { return VARS_TO_STR4(n_tokens, n_seqs, K, slots); }
+    std::string vars() override { return VARS_TO_STR4(n_tokens, n_seqs, K, slots) + (rms ? ",rms=1" : "") + (gate ? ",gate=1" : ""); }
+    // the chunked prefill paths use fp16 WMMA operands, as in test_gated_delta_net
+    double max_nmse_err() override { return n_tokens >= 256 && K == 1 ? 1e-6 : 1e-7; }
     std::string op_desc(ggml_tensor *) override { return "GDN_CACHE"; }
     bool run_whole_graph() override { return true; }
     std::vector<ggml_tensor *> fusion_test_nodes() override { return outputs; }
@@ -8780,8 +8785,11 @@ struct test_gdn_cache : public test_case {
             return t;
         };
         ggml_tensor * cache = tensor("cache", D, mem_size * K, 1, 1);
-        ggml_tensor * q     = ggml_l2_norm(ctx, tensor("q", S, H_k, n_tokens, n_seqs), 1e-6f);
-        ggml_tensor * k     = ggml_l2_norm(ctx, tensor("k", S, H_k, n_tokens, n_seqs), 1e-6f);
+        auto l2 = [&](ggml_tensor * x) {
+            return rms ? ggml_scale(ctx, ggml_rms_norm(ctx, x, 1e-6f / S), 1.0f / sqrtf((float) S)) : ggml_l2_norm(ctx, x, 1e-6f);
+        };
+        ggml_tensor * q     = l2(tensor("q", S, H_k, n_tokens, n_seqs));
+        ggml_tensor * k     = l2(tensor("k", S, H_k, n_tokens, n_seqs));
         ggml_tensor * v     = tensor("v", S, H_v, n_tokens, n_seqs);
         ggml_tensor * g     = tensor("g", 1, H_v, n_tokens, n_seqs);
         ggml_tensor * beta  = tensor("beta", 1, H_v, n_tokens, n_seqs);
@@ -8802,7 +8810,15 @@ struct test_gdn_cache : public test_case {
         ggml_build_forward_expand(gf, cpy);
         ggml_tensor * attn = ggml_view_4d(ctx, gdn, S, H_v, n_tokens, n_seqs, S * sizeof(float), S * H_v * sizeof(float),
                 S * H_v * n_tokens * sizeof(float), 0);
-        ggml_tensor * out = ggml_cont(ctx, attn);
+        ggml_tensor * out = nullptr;
+        if (gate) {
+            ggml_tensor * w = tensor("norm_w", S, 1, 1, 1);
+            ggml_tensor * z = tensor("z", S, H_v, n_tokens, n_seqs);
+            ggml_tensor * normed = ggml_mul(ctx, ggml_rms_norm(ctx, attn, 1e-6f), w);
+            out = ggml_cast(ctx, ggml_mul(ctx, normed, ggml_sigmoid(ctx, z)), GGML_TYPE_F16);
+        } else {
+            out = ggml_cont(ctx, attn);
+        }
         ggml_build_forward_expand(gf, out);
         outputs = { cpy, out };
         return out;
@@ -21422,6 +21438,18 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 4, 128, 256,  1, 3, false, false, 1, -0.5f));
     test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 4, 128, 256,  1, 3, false, false, 1, -0.02f));
     test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 16, 128, 2048, 1, 3, false, false, 1, -0.02f));
+    // Qwen4-35B-A3B head layout (16 k heads, 32 v heads): the HRX chunked path from 256 tokens, with a partial last chunk
+    for (int64_t n : {256, 512, 4096, 4113}) {
+        test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 16, 128, n, 1, 2));
+    }
+    test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 16, 128, 4096, 1, 2, false, false, 1, -0.02f));
+    test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 16, 128, 1000, 1, 2, true));
+    test_cases.emplace_back(new test_gdn_cache(4113, 1, 1, false));
+    test_cases.emplace_back(new test_gdn_cache(1000, 1, 1));
+    test_cases.emplace_back(new test_gdn_cache(4113, 1, 1, false, true));
+    test_cases.emplace_back(new test_gdn_cache(1000, 1, 1, true, true));
+    test_cases.emplace_back(new test_gdn_cache(4113, 1, 1, false, true, true));
+    test_cases.emplace_back(new test_gdn_cache(300, 1, 1, true, false, true));
     test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 4, 64, 127, 1));
     test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 4, 64, 256, 1));
     test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 4, 64,  65, 1));
