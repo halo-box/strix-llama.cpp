@@ -426,6 +426,12 @@ llama_context::llama_context(
     if (const char * env = getenv("LLAMA_GDN_NORM_F16")) {
         cparams.fused_gdn_norm_f16 = atoi(env) != 0;
     }
+    // LLAMA_HRX_GDN_NORM_F16_MIN=N: the f16 GDN output norm only from N tokens per sequence. HRX takes a Q8_0 x f16 GEMM from 256
+    // columns, so with the default 32 its probe falls to the CPU and the norm stays f32 for every ubatch.
+    cparams.gdn_norm_f16_min = 32;
+    if (const char * env = getenv("LLAMA_HRX_GDN_NORM_F16_MIN")) {
+        cparams.gdn_norm_f16_min = std::max(1, atoi(env));
+    }
 
     // only the indexer models build this mask, skip the probe for the others
     cparams.fused_top_k_mask = true;
@@ -923,12 +929,14 @@ void llama_context::resolve_fused_ops(const llama_memory_context_i * mctx, uint3
                 break;
             }
         }
+        llm_fused_op_probe gdn_norm_probe = llm_fused_op_gdn_norm_f16_probe;
+        gdn_norm_probe.n_tokens_per_seq   = cparams.gdn_norm_f16_min;
         cparams.fused_gdn_norm_f16 = cparams.fused_gdn_norm_f16 && gdn_f16_devs &&
-            llm_fused_op_gdn_norm_f16_probe.n_tokens_per_seq*n_seqs <= cparams.n_ubatch;
+            gdn_norm_probe.n_tokens_per_seq*n_seqs <= cparams.n_ubatch;
         if (cparams.fused_gdn_norm_f16) {
             LLAMA_LOG_INFO("%s: resolving f16 GDN output norm support:\n", func);
         }
-        resolve(llm_fused_op_gdn_norm_f16_probe, cparams.fused_gdn_norm_f16);
+        resolve(gdn_norm_probe, cparams.fused_gdn_norm_f16);
         cparams.auto_fgdnn16 = false;
     }
 

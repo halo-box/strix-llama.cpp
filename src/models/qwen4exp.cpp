@@ -1332,7 +1332,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_norm_gated(
     // f16 output norm at prefill (fused_gdn_norm_f16; no LoRA, no bf16 or EXL3 ssm_out): the chain back to back so Vulkan runs it as
     // one RMS_NORM_MUL_SIGMUL_CPY pass writing only ssm_out's f16 B (Flash-Next REAP-320: +2-3% prefill, PPL 3.7972 vs 3.7973)
     const ggml_tensor * w_out = model.layers[layer].ssm_out;
-    if (cparams.fused_gdn_norm_f16 && n_tokens >= 32 && loras->empty() && w_out != nullptr && w_out->type != GGML_TYPE_BF16 &&
+    if (cparams.fused_gdn_norm_f16 && n_tokens >= (int64_t) cparams.gdn_norm_f16_min && loras->empty() && w_out != nullptr && w_out->type != GGML_TYPE_BF16 &&
             !(exl3 && exl3->linears.count(w_out))) {
         ggml_build_forward_expand(gf, gate);   // gate's own view nodes go ahead of the chain
         ggml_tensor * normalized = build_norm(input, weights, nullptr, LLM_NORM_RMS, layer);
