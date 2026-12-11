@@ -12410,11 +12410,12 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
     // dest row stride KV + 128: 2 * KV bytes is a multiple of 4 KB for every KV admitted here, which would put
     // the 16 hd rows of a fragment on one memory channel; +256 B moves consecutive rows to the next channel
     const uint32_t vt_kv_pad = KV + 128;
-    const uint64_t vt_size = (uint64_t)HSV * vt_kv_pad * nev2 * sizeof(ggml_fp16_t);
+    const uint64_t vt_size = (uint64_t)HSV * vt_kv_pad * nev2 * nev3 * sizeof(ggml_fp16_t);
     const uint64_t vt_offset = use_dequant_kv ? kv_f16_sz : 0;
     // not with the selected-key gather (USE_SPARSE): V^T assumes the KV range is read in order
     const bool vt_ok = !use_sparse && tuning_params.path == FA_COOPMAT1 && aligned && !tuning_params.shmem_staging &&
-                       v_type_eff == GGML_TYPE_F16 && !fa_compact.active && gqa_ratio == 1 && neq1 >= 64 && nev3 == 1 &&
+                       v_type_eff == GGML_TYPE_F16 && !fa_compact.active && gqa_ratio == 1 && neq1 >= 64 &&
+                       (nev3 == 1 || use_dequant_kv) && // the contiguized streams follow each other like heads
                        (KV % 64) == 0 && (HSV % 64) == 0 && KV < 65536 * 64 &&
                        ctx->device->pipeline_dequant_f16_transpose_vt != nullptr &&
                        (use_dequant_kv || ((nbv1 % 8) == 0 && (nbv2 % 8) == 0)) &&
@@ -12785,13 +12786,13 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
         const uint32_t src_kv_stride   = use_dequant_kv ? HSV      : (uint32_t)(nbv1 / sizeof(ggml_fp16_t));
         const uint32_t src_head_stride = use_dequant_kv ? HSV * KV : (uint32_t)(nbv2 / sizeof(ggml_fp16_t));
         const std::vector<uint32_t> tr_pc = { HSV, vt_kv_pad, src_kv_stride, src_head_stride, 0 };
-        ggml_vk_dispatch_pipeline(ctx, subctx, tr_vt, { v_buf, vt_dst }, tr_pc, { HSV, KV / 64, (uint32_t)nev2 });
+        ggml_vk_dispatch_pipeline(ctx, subctx, tr_vt, { v_buf, vt_dst }, tr_pc, { HSV, KV / 64, (uint32_t)(nev2 * nev3) });
         ggml_vk_sync_buffers(ctx, subctx);
         ctx->prealloc_x_need_sync = true;
         v_buf = vt_dst;
         v_stride = vt_kv_pad;
         nbv2_eff = (uint32_t)((uint64_t)HSV * vt_kv_pad * sizeof(ggml_fp16_t));
-        nbv3_eff = (uint32_t)vt_size;
+        nbv3_eff = (uint32_t)(vt_size / nev3);
         ggml_vk_perf_mark_subop(ctx, subctx, "FA_V_TRANSPOSE (sub-op)");
     }
 
