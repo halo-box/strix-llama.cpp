@@ -8760,6 +8760,17 @@ static bool ggml_vk_mul_mat_exact_batch(const ggml_tensor * dst) {
     return dst->op == GGML_OP_MUL_MAT && ggml_get_op_params_i32(dst, 1) == GGML_HINT_EXACT_BATCH;
 }
 
+// The same hint on a MUL_MAT_ID (op_params[1]): the mat-vec id kernel runs one column per (token, slot), so taking the
+// n == 1 integer-dot decision for every token gives each token the one-token result.
+static bool ggml_vk_mul_mat_id_exact_batch(const ggml_tensor * dst) {
+    return dst->op == GGML_OP_MUL_MAT_ID && ggml_get_op_params_i32(dst, 1) == GGML_HINT_EXACT_BATCH;
+}
+
+// GGML_HINT_EXACT_BATCH on a FLASH_ATTN_EXT (op_params[7]): every query row must equal the one-row result bit for bit
+static bool ggml_vk_flash_attn_exact_batch(const ggml_tensor * dst) {
+    return dst->op == GGML_OP_FLASH_ATTN_EXT && ggml_get_op_params_i32(dst, 7) == GGML_HINT_EXACT_BATCH;
+}
+
 static void ggml_vk_mul_mat_vec_q_f16_cols(ggml_backend_vk_context * ctx, vk_context& subctx, const struct ggml_cgraph * cgraph, int node_idx, uint32_t col0, uint32_t ncols, bool allow_quantize_y, bool swap_inputs = false) {
     ggml_tensor * dst = cgraph->nodes[node_idx];
     const ggml_tensor * src0 = dst->src[swap_inputs ? 1 : 0];
@@ -8820,6 +8831,10 @@ static void ggml_vk_mul_mat_vec_q_f16_cols(ggml_backend_vk_context * ctx, vk_con
         to_fp16_vk_1 = ggml_vk_get_cpy_pipeline(ctx, src1, nullptr, y_kernel_type);
     } else {
         to_fp16_vk_1 = ggml_vk_get_to_fp16(ctx, src1->type);
+    }
+
+    if (exact_batch && ne11 > 1) {
+        ggml_vk_path_census_add("MUL_MAT_VEC_EXACT");
     }
 
     // Check for mmq first
@@ -10592,7 +10607,11 @@ static void ggml_vk_mul_mat_vec_id_q_f16(ggml_backend_vk_context * ctx, vk_conte
     const bool y_non_contig = !ggml_vk_dim01_contiguous(src1);
 
     const bool f16_f32_kernel = src1->type == GGML_TYPE_F32;
-    bool quantize_y = ctx->device->integer_dot_product && src1->type == GGML_TYPE_F32 && ggml_is_contiguous(src1) && !y_non_contig && (ne11 * ne10) % 4 == 0 && ggml_vk_src1_prec_allows_q8(dst) && ggml_vk_should_use_mmvq(ctx->device, ne01, ne12, ne10, src0->type);
+    const bool exact_batch = ggml_vk_mul_mat_id_exact_batch(dst);
+    if (exact_batch && ne12 > 1) {
+        ggml_vk_path_census_add("MUL_MAT_ID_VEC_EXACT");
+    }
+    bool quantize_y = ctx->device->integer_dot_product && src1->type == GGML_TYPE_F32 && ggml_is_contiguous(src1) && !y_non_contig && (ne11 * ne10) % 4 == 0 && ggml_vk_src1_prec_allows_q8(dst) && ggml_vk_should_use_mmvq(ctx->device, ne01, exact_batch ? 1 : ne12, ne10, src0->type);
 
     vk_pipeline to_fp16_vk_0 = nullptr;
     vk_pipeline to_fp16_vk_1 = nullptr;
@@ -11362,7 +11381,12 @@ static bool ggml_vk_flash_attn_sel(ggml_backend_vk_context * ctx, vk_context & s
 
     // few queries (decode) give too few workgroups to fill the GPU: split each row into whole key blocks. The
     // WMMA kernel runs one subgroup per workgroup, the scalar one GQA subgroups.
-    const uint32_t n_wg = N * (uint32_t) k->ne[2] * NS;
+    // an exact batch splits the keys as the one-query decode does, so each query's chunks and reduction match
+    const bool sel_exact = ggml_vk_flash_attn_exact_batch(dst) && N > 1;
+    if (sel_exact) {
+        ggml_vk_path_census_add("FA_SEL_EXACT");
+    }
+    const uint32_t n_wg = (sel_exact ? 1u : N) * (uint32_t) k->ne[2] * NS;
     const uint32_t min_wg = use_cm ? 128u : 64u;
     uint32_t n_split = n_wg < min_wg ? std::min(CEIL_DIV(min_wg, n_wg), CEIL_DIV(n_sel, 64u)) : 1u;
     const uint32_t chunk = ROUNDUP_POW2(CEIL_DIV(n_sel, std::max(n_split, 1u)), 32u); // whole key blocks
@@ -12302,7 +12326,9 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
     vk_fa_tuning_params tuning_params = get_fa_tuning_params(ctx->device, HSK, HSV, 512, KV, k_type_eff, v_type_eff, f32acc);
     const uint32_t max_gqa = std::min(tuning_params.block_rows, 32u);
 
-    if (N <= 8 && qk_ratio > 1 && qk_ratio <= max_gqa &&
+    // an exact batch (see fa_exact below) of up to 16 rows packs the GQA group as the one-row decode does
+    const bool fa_exact = ggml_vk_flash_attn_exact_batch(dst) && neq1 > 1;
+    if ((N <= 8 || (fa_exact && N <= 16)) && qk_ratio > 1 && qk_ratio <= max_gqa &&
         qk_ratio * nek2 == neq2 && nek2 == nev2 && nem2 <= 1 && !indexed_bias) {
         // grouped query attention - make the N dimension equal to gqa_ratio, reduce
         // workgroups proportionally in y dimension. The shader will detect gqa_ratio > 1
@@ -12394,7 +12420,11 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
     // Selected-key attention (src[6]) may name any cell, so masked keys must not leak NaN/inf from V; dense
     // attention relies on the KV cache zeroing freed cells. GGML_VK_FA_NAN_SAFE=1 also protects unified multi-sequence caches.
     static const bool fa_nan_safe_all = [] { const char * e = getenv("GGML_VK_FA_NAN_SAFE"); return e && atoi(e) != 0; }();
-    const bool nan_safe_v = mask != nullptr && (dst->src[6] != nullptr || fa_nan_safe_all);
+    // GGML_HINT_EXACT_BATCH (a verify batch, and the one-token decode it must match, which the model hints too) also zeroes V
+    // for the keys a query cannot see: the coopmat1 P x V product does not return the same bits when the hidden V rows differ,
+    // although P is 0 there (gfx1151 / RADV, test-fa-verify-rows), and those slots hold later draft tokens in the batch but
+    // other data in a decode.
+    const bool nan_safe_v = mask != nullptr && (dst->src[6] != nullptr || fa_nan_safe_all || ggml_vk_flash_attn_exact_batch(dst));
 
     const bool radv_rdna3 = ctx->device->driver_id == vk::DriverId::eMesaRadv &&
                             ctx->device->architecture == vk_device_architecture::AMD_RDNA3;
@@ -12588,12 +12618,20 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
     }
     const uint32_t Tr = CEIL_DIV(N, Br);
 
+    // An exact batch (GGML_HINT_EXACT_BATCH) sizes split_k as the one-row decode does (one workgroup column, one row
+    // tile), so each row's key chunks and their reduction match its one-row result.
+    if (fa_exact) {
+        ggml_vk_path_census_add("FA_EXACT");
+    }
+    const uint32_t workgroups_x_split = fa_exact ? 1u : workgroups_x;
+    const uint32_t Tr_split = fa_exact ? 1u : Tr;
+
     // Try to use split_k when KV is large enough to be worth the overhead.
     // Sparse: split_kv carries n_kv_max, split_k partitions its blocks for occupancy.
     if (use_sparse) {
         split_kv = (uint32_t)n_kv_max;
         const uint32_t total_blocks = CEIL_DIV((uint32_t)n_kv_max, Bc);
-        const uint32_t base_wgs = (gqa_ratio > 1 ? workgroups_x : Tr) * workgroups_y * workgroups_z;
+        const uint32_t base_wgs = (gqa_ratio > 1 ? workgroups_x_split : Tr_split) * workgroups_y * workgroups_z;
         if (base_wgs < shader_core_count * 2) {
             split_k = shader_core_count * 2 / base_wgs;
         }
@@ -12603,10 +12641,10 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
         split_k = CEIL_DIV(total_blocks, per_blocks);
     } else if (use_mr) {
         // multi-row FA: prefill only, enough workgroups without a split (and the kernel writes dst directly)
-    } else if (gqa_ratio > 1 && workgroups_x <= Br) {
-        split_k = shader_core_count * 2 / (workgroups_x * workgroups_y * workgroups_z);
+    } else if (gqa_ratio > 1 && workgroups_x_split <= Br) {
+        split_k = shader_core_count * 2 / (workgroups_x_split * workgroups_y * workgroups_z);
     } else if (gqa_ratio <= 1) {
-        uint32_t total_wgs_no_split = Tr * workgroups_y * workgroups_z;
+        uint32_t total_wgs_no_split = Tr_split * workgroups_y * workgroups_z;
         if (total_wgs_no_split < shader_core_count * 2) {
             split_k = shader_core_count * 2 / total_wgs_no_split;
         }
