@@ -24,7 +24,8 @@ margin_bytes=$(( 16 * 1024 * 1024 * 1024 ))
 # covers all of them; llama.cpp takes the first shard and finds the rest beside it.
 spec() {
     case "$1" in
-    qwen36-35b-a3b) echo 'bartowski/Qwen_Qwen3.6-35B-A3B-GGUF|5c2410d71524f4f72b023ce8daf7a80528226d5f|37812647552|Qwen_Qwen3.6-35B-A3B-Q8_0.gguf:37812647552:bc57de096ec30e45773aa86103f35a8a32cea01f2193a53a3c636d618e4434e9|' ;;
+    # the second shard is the IQ4_NL PLE table alone, which -lzm on-direct reads from disk
+    qwen4-35b-a3b) echo 'unsloth/Qwen4-35B-A3B-GGUF|3260a77d6f04ad2a5b227b1915b6a1d148140fad|36239364384|UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf:24719106144:df7f699db92f4950ec820c89925eb40d912ea6a4c3f0388610b37ffe8a9421e6 UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf:11520258240:419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4|' ;;
     qwen38-27b) echo 'unsloth/Qwen3.8-27B-GGUF|4ca720788d1e01f1bff70c033e0d0028fd02e502|29047086048|Qwen3.8-27B-Q8_0.gguf:29047086048:a680f44a06920e5d689774823782006aa3acc8db95750323373b24139b67e348|' ;;
     # the second shard is the PLE table alone and -lzm on-direct never allocates it, so 36.5 GiB of
     # this 63.3 GiB file is resident; -lm dio keeps a 68 GB mmap out of the load path
@@ -133,7 +134,7 @@ speed() {
     esac
 }
 
-# The MTP draft head a model needs, repo|revision|total bytes|file:bytes:sha256. The lane's GGUFs carry
+# The MTP draft head a model needs, repo|revision|total bytes|file:bytes:sha256. The flash-next GGUF carries
 # no MTP tensor (IQ2_XS checked 2026-10-30), so llama-server takes a sidecar with -md. A self-contained
 # head carries its own embeddings and LM head; a -shared- one borrows them from the target, which this
 # tree supports (src/llama-context.cpp). unsloth calls shared-Q8_0 the fastest of the set: swapping is
