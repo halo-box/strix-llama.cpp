@@ -20,8 +20,10 @@
 # It builds only test-backend-ops, runs the same subset, and keeps its own artifact, because a Vulkan
 # device reset there must not cost this lane a 6 h run.
 #
-# Recipe. Models, quants and flags come from bench-gfx1151.yml and its PR172 comparison variant,
-# which ran this model pair on the pool on 2026-10-16. Differences, on purpose:
+# Recipe. Flags, and the qwen38-27b model, come from bench-gfx1151.yml and its PR172 comparison variant,
+# which ran on the pool on 2026-10-16. qwen4-35b-a3b replaced the Qwen3.6-35B-A3B Q8_0 of that pair
+# on 2026-12-12; older runs keep it as qwen36-35b-a3b, and the site shows it as a series of its own.
+# Differences, on purpose:
 #   - pp4096 with -b 4096 instead of pp2048 with a batch list. With pp2048, ub4096 runs one
 #     2048-token ubatch and repeats the ub2048 cell. tg does not depend on ubatch, so the three tg
 #     cells at one depth are repeats of one measurement.
@@ -31,7 +33,8 @@
 #     instead of 2 h (the 27B model took 1 h 53 min on ROCm0 in run 39469034755).
 #
 #   key             repo                                 revision                                  file                            bytes        sha256
-#   qwen36-35b-a3b  bartowski/Qwen_Qwen3.6-35B-A3B-GGUF  5c2410d71524f4f72b023ce8daf7a80528226d5f  Qwen_Qwen3.6-35B-A3B-Q8_0.gguf  37812647552  bc57de096ec30e45773aa86103f35a8a32cea01f2193a53a3c636d618e4434e9
+#   qwen4-35b-a3b   unsloth/Qwen4-35B-A3B-GGUF           3260a77d6f04ad2a5b227b1915b6a1d148140fad  UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf  24719106144  df7f699db92f4950ec820c89925eb40d912ea6a4c3f0388610b37ffe8a9421e6
+#   qwen4-35b-a3b   unsloth/Qwen4-35B-A3B-GGUF           3260a77d6f04ad2a5b227b1915b6a1d148140fad  UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf  11520258240  419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4
 #   qwen38-27b      unsloth/Qwen3.8-27B-GGUF             4ca720788d1e01f1bff70c033e0d0028fd02e502  Qwen3.8-27B-Q8_0.gguf           29047086048  a680f44a06920e5d689774823782006aa3acc8db95750323373b24139b67e348
 #   flash-next-iq2xs  ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF  ed59f92082b1e93c0e96d60a8b11aab089b52f09  IQ2_XS/Qwen3.8-Flash-Next-GSQ-RCO-IQ2_XS-00001-of-00002.gguf  39225954592  92cee27ae5bbadcd732416a0f7a7f0acc092399dbbe8f5a5efa707c2ec0a49d7
 #   flash-next-iq2xs  ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF  ed59f92082b1e93c0e96d60a8b11aab089b52f09  IQ2_XS/Qwen3.8-Flash-Next-GSQ-RCO-IQ2_XS-00002-of-00002.gguf  28800138432  316b46f3a2dbd68c900f43136ab9449f9dcc3725dfd8c794847c204bc161e113
@@ -47,7 +50,7 @@
 # the llama-server this lane builds, for each model that has a SPEED-Bench config. The server runs -b/-ub
 # 4096, -c 40960 (a 32k prompt plus a 4096 token output), f16 KV, -fa on, one slot, -md with the model's
 # MTP draft head and --spec-type draft-mtp, so the decode number is MTP decode; without those the number is
-# plain decode and not comparable. The GGUF of this lane carries no MTP tensor, so the head comes from a
+# plain decode and not comparable. The flash-next GGUF carries no MTP tensor, so the head comes from a
 # pinned sidecar in draft_spec() of model.sh (unsloth/Qwen3.8-Flash-Next-GGUF, self-contained Q4_K_M,
 # 2.79 GB, verified by sha256). A model whose head cannot be downloaded is skipped with a `no-draft` row
 # rather than measured without MTP. The client runs throughput_1k and throughput_32k with --category all
@@ -75,9 +78,9 @@ on:
         required: false
         default: ''
       models:
-        description: 'Comma-separated subset of qwen36-35b-a3b,qwen38-27b,flash-next-iq2xs'
+        description: 'Comma-separated subset of qwen4-35b-a3b,qwen38-27b,flash-next-iq2xs'
         required: false
-        default: 'qwen36-35b-a3b,qwen38-27b,flash-next-iq2xs'
+        default: 'qwen4-35b-a3b,qwen38-27b,flash-next-iq2xs'
       ubatch:
         description: 'Comma-separated ubatch sizes (-ub), each 1..4096'
         required: false
@@ -207,7 +210,7 @@ jobs:
           case "$ref" in *[!A-Za-z0-9._/+@-]*) err "ref '$ref' has characters outside [A-Za-z0-9._/+@-]" ;; esac
           [ "${#ref}" -le 200 ] || err "ref is longer than 200 characters"
 
-          known="qwen36-35b-a3b qwen38-27b flash-next-iq2xs"
+          known="qwen4-35b-a3b qwen38-27b flash-next-iq2xs"
           models=""
           IFS=',' read -ra items <<< "$INPUT_MODELS"
           for m in "${items[@]}"; do
@@ -575,8 +578,8 @@ jobs:
                 fi
               done
             fi
-            # MTP decode on the same file, before this model is dropped for the Vulkan pass. The GGUFs of
-            # this lane carry no MTP head, so the server takes a sidecar head with -md; without one the
+            # MTP decode on the same file, before this model is dropped for the Vulkan pass. The flash-next
+            # GGUF carries no MTP head, so the server takes a sidecar head with -md; without one the
             # decode number would not be MTP and is not recorded.
             if [ "$RUN_SPEED_BENCH" = "true" ] && sb=$(bash "$model" speed "$name"); then
               if draft=$(bash "$model" draft "$name"); then
