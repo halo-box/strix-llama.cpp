@@ -31,15 +31,21 @@ static bool ggml_hrx_mul_mat_id_kquant(ggml_type type) {
 }
 
 // Q5_K gate and up projections (K > rows) through the 128-route kernel instead of the exact path, on gfx1151 with GGML_HRX_Q5_WMMA=1.
-// The f16 input holds the Q8_K values of the exact path (ggml_mul_mat_id_x16_q8k). Not for down: Qwen4-35B-A3B UD-Q4_K_XL, gfx1151,
-// 2026-12-11, mean KLD against the exact path (4 corpora, c 8192): Q5_K down of layer 0 alone 0.009, gate and up of layers 24-39 0.0011.
+// The f16 input holds the Q8_K values of the exact path (ggml_mul_mat_id_x16_q8k). Down (K < rows) too with GGML_HRX_Q5_DOWN_WMMA=1:
+// Qwen4-35B-A3B UD-Q4_K_XL, gfx1151, 2026-12-11, mean KLD against the exact path (4 corpora, c 8192) of layer 0 alone 0.009, but the
+// exact path itself is 0.017 from the llama.cpp CPU backend and early-layer changes of that size add ~0.0001 to it (2026-12-12).
 // Not in ggml_hrx_mul_mat_id_kquant: the GEMVs below the 128-route kernel have no Q5_K decode.
 static bool ggml_hrx_q5_wmma(const ggml_hrx_device_context * dev, const ggml_tensor * w) {
     static const bool enabled = [] {
         const char * v = std::getenv("GGML_HRX_Q5_WMMA");
         return v != nullptr && std::strcmp(v, "1") == 0;
     }();
-    return enabled && w != nullptr && w->type == GGML_TYPE_Q5_K && w->ne[0] > w->ne[1] && std::strcmp(dev->arch->name, "gfx1151") == 0;
+    static const bool down = [] {
+        const char * v = std::getenv("GGML_HRX_Q5_DOWN_WMMA");
+        return v != nullptr && std::strcmp(v, "1") == 0;
+    }();
+    return enabled && w != nullptr && w->type == GGML_TYPE_Q5_K && (w->ne[0] > w->ne[1] || down) &&
+           std::strcmp(dev->arch->name, "gfx1151") == 0;
 }
 
 // ggml_mul_mat_id_x16 with the Q8_K values for a Q5_K weight: rows of k f32 values (k % 256 == 0) at x_off, x_s1 and x_s2 (floats,
