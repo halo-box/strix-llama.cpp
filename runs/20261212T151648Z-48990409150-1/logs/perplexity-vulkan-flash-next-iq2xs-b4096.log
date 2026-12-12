@@ -1,0 +1,13 @@
+0.00.572.314 W model has unused tensor per_layer_token_embd.weight (size = 28800138240 bytes) -- ignoring
+0.02.248.629 W read_raw_unsafe: file '/mnt/scratch/actions-runner-01/_work/_temp/models/flash-next-iq2xs/IQ2_XS/Qwen3.8-Flash-Next-GSQ-RCO-IQ2_XS-00001-of-00002.gguf' falling back to buffered I/O due to Bad address
+0.12.960.224 I cmn          init: llama threadpool init, n_threads = 16
+0.13.092.437 I 
+0.13.092.597 I system_info: n_threads = 16 (n_threads_batch = 16) / 32 | CPU : SSE3 = 1 | SSSE3 = 1 | AVX = 1 | AVX_VNNI = 1 | AVX2 = 1 | F16C = 1 | FMA = 1 | BMI2 = 1 | AVX512 = 1 | AVX512_VBMI = 1 | AVX512_VNNI = 1 | AVX512_BF16 = 1 | LLAMAFILE = 1 | OPENMP = 1 | REPACK = 1 | 
+0.13.092.614 I perplexity: tokenizing the input ..
+0.13.438.247 I perplexity: tokenization took 345.623 ms
+0.13.438.335 I perplexity: calculating perplexity over 32 chunks, n_ctx=4096, batch_size=4096, n_seq=1
+0.18.016.566 I perplexity: 4.58 seconds per pass - ETA 2.43 minutes
+[1]1.5265,[2]2.4303,[3]2.2835,[4]2.4585,[5]2.8533,[6]3.1882,[7]3.4258,[8]3.6536,[9]3.7685,[10]3.6533,[11]3.4994,[12]3.3505,[13]3.2661,[14]3.5119,[15]3.5513,[16]3.5459,[17]3.6186,[18]3.6711,[19]3.6397,[20]3.6128,[21]3.6787,[22]3.8661,[23]3.8069,[24]3.9019,[25]3.9285,[26]3.9361,[27]3.9496,[28]3.9582,[29]3.9430,[30]3.9568,[31]4.0241,[32]4.1061,
+2.41.169.954 I Final estimate: PPL = 4.1061 +/- 0.03468
+
+2.41.171.783 W ~llama_context:    Vulkan0 compute buffer size of 6761.3638 MiB, does not match expectation of 6761.0005 MiB

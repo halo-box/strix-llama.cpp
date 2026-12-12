@@ -1,0 +1,27 @@
+87a536b Merge pull request #371 from pwilkin/ci/bench-history-qwen4
+Linux X2-LA03-S04-D01 7.0.0-43-generic #43~24.04.1-Ubuntu SMP PREEMPT_DYNAMIC Sat Oct 31 06:52:47 UTC 2 x86_64 x86_64 x86_64 GNU/Linux
+32
+               total        used        free      shared  buff/cache   available
+Mem:             124           2         119           0           3         121
+Swap:             31           5          26
+Filesystem      Size  Used Avail Use% Mounted on
+/dev/loop0      1.7T  1.2T  428G  74% /mnt/scratch
+/dev/loop0      1.7T  1.2T  428G  74% /mnt/scratch
+  Name:                    AMD RYZEN AI MAX+ 395 w/ Radeon 8060S
+  Marketing Name:          AMD RYZEN AI MAX+ 395 w/ Radeon 8060S
+  Name:                    gfx1151                            
+  Marketing Name:          AMD Radeon 8060S Graphics          
+  Name:                    aie2p                              
+  Marketing Name:          NPU Strix Halo                     
+
+
+========================= ROCm System Management Interface =========================
+=================================== Product Info ===================================
+GPU[0]		: Card series: 		0x1586
+GPU[0]		: Card model: 		0x801d
+GPU[0]		: Card vendor: 		Advanced Micro Devices, Inc. [AMD/ATI]
+GPU[0]		: Card SKU: 		STRXLGEN
+Exception ignored in: <_io.TextIOWrapper name='<stdout>' mode='w' encoding='utf-8'>
+BrokenPipeError: [Errno 32] Broken pipe
+cmake version 3.31.10
+7.16.26385-0000000

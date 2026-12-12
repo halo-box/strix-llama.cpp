@@ -1,0 +1,19 @@
+0.00.681.750 W model has unused tensor per_layer_token_embd.weight (size = 28800138240 bytes) -- ignoring
+0.15.807.850 W resolve_fused_ops: layer 0 is assigned to device ROCm0 but fused DeepSeek V4 HC pre is assigned to device CPU (usually due to missing support)
+0.15.807.855 W resolve_fused_ops: fused DeepSeek V4 HC pre not supported, set to disabled
+0.15.812.046 W resolve_fused_ops: layer 0 is assigned to device ROCm0 but fused DeepSeek V4 HC post is assigned to device CPU (usually due to missing support)
+0.15.812.048 W resolve_fused_ops: fused DeepSeek V4 HC post not supported, set to disabled
+0.15.814.275 W resolve_fused_ops: layer 0 is assigned to device ROCm0 but f16 MoE activations is assigned to device CPU (usually due to missing support)
+0.15.814.277 W resolve_fused_ops: f16 MoE activations not supported, set to disabled
+0.15.816.979 W resolve_fused_ops: layer 0 is assigned to device ROCm0 but f16 GDN output norm is assigned to device CPU (usually due to missing support)
+0.15.816.981 W resolve_fused_ops: f16 GDN output norm not supported, set to disabled
+0.17.074.826 I cmn          init: llama threadpool init, n_threads = 16
+0.17.252.133 I 
+0.17.252.265 I system_info: n_threads = 16 (n_threads_batch = 16) / 32 | ROCm : NO_VMM = 1 | FA_QUANTS = q4_0-q4_0,q8_0-q8_0,f16-f16,bf16-bf16,f8_e4m3-f8_e4m3 | CPU : SSE3 = 1 | SSSE3 = 1 | AVX = 1 | AVX_VNNI = 1 | AVX2 = 1 | F16C = 1 | FMA = 1 | BMI2 = 1 | AVX512 = 1 | AVX512_VBMI = 1 | AVX512_VNNI = 1 | AVX512_BF16 = 1 | LLAMAFILE = 1 | OPENMP = 1 | REPACK = 1 | 
+0.17.252.283 I perplexity: tokenizing the input ..
+0.17.566.154 I perplexity: tokenization took 313.86 ms
+0.17.566.473 I perplexity: calculating perplexity over 32 chunks, n_ctx=4096, batch_size=4096, n_seq=1
+0.22.524.467 I perplexity: 4.96 seconds per pass - ETA 2.63 minutes
+[1]1.5311,[2]2.4342,[3]2.2879,[4]2.4641,[5]2.8599,[6]3.1925,[7]3.4291,[8]3.6558,[9]3.7713,[10]3.6565,[11]3.5036,[12]3.3551,[13]3.2720,[14]3.5168,[15]3.5560,[16]3.5511,[17]3.6221,[18]3.6744,[19]3.6433,[20]3.6168,[21]3.6825,[22]3.8702,[23]3.8095,[24]3.9040,[25]3.9310,[26]3.9383,[27]3.9511,[28]3.9600,[29]3.9447,[30]3.9591,[31]4.0265,[32]4.1089,
+2.09.741.075 I Final estimate: PPL = 4.1089 +/- 0.03471
+

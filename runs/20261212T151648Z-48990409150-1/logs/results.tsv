@@ -1,0 +1,20 @@
+llama-bench	qwen4-35b-a3b	0	18
+perplexity	qwen4-35b-a3b	2048	0	64.4
+perplexity	qwen4-35b-a3b	4096	0	59.8
+llama-bench	qwen38-27b	0	18
+perplexity	qwen38-27b	2048	0	265.9
+perplexity	qwen38-27b	4096	0	267.6
+llama-bench	flash-next-iq2xs	0	18
+perplexity	flash-next-iq2xs	2048	0	142.1
+perplexity	flash-next-iq2xs	4096	0	130.4
+speed-bench	flash-next-iq2xs	throughput_1k	0	359.7
+speed-bench	flash-next-iq2xs	throughput_32k	0	424.3
+llama-bench-vulkan	qwen4-35b-a3b	0	18
+perplexity-vulkan	qwen4-35b-a3b	2048	0	79.3
+perplexity-vulkan	qwen4-35b-a3b	4096	0	73.6
+llama-bench-vulkan	qwen38-27b	0	18
+perplexity-vulkan	qwen38-27b	2048	0	382.5
+perplexity-vulkan	qwen38-27b	4096	0	369.6
+llama-bench-vulkan	flash-next-iq2xs	0	18
+perplexity-vulkan	flash-next-iq2xs	2048	0	175.9
+perplexity-vulkan	flash-next-iq2xs	4096	0	161.3

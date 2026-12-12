@@ -1,0 +1,20 @@
+0.00.614.830 W model has unused tensor per_layer_token_embd.weight (size = 28800138240 bytes) -- ignoring
+0.15.504.333 W resolve_fused_ops: layer 0 is assigned to device ROCm0 but fused DeepSeek V4 HC pre is assigned to device CPU (usually due to missing support)
+0.15.504.339 W resolve_fused_ops: fused DeepSeek V4 HC pre not supported, set to disabled
+0.15.508.314 W resolve_fused_ops: layer 0 is assigned to device ROCm0 but fused DeepSeek V4 HC post is assigned to device CPU (usually due to missing support)
+0.15.508.316 W resolve_fused_ops: fused DeepSeek V4 HC post not supported, set to disabled
+0.15.510.436 W resolve_fused_ops: layer 0 is assigned to device ROCm0 but f16 MoE activations is assigned to device CPU (usually due to missing support)
+0.15.510.437 W resolve_fused_ops: f16 MoE activations not supported, set to disabled
+0.15.513.003 W resolve_fused_ops: layer 0 is assigned to device ROCm0 but f16 GDN output norm is assigned to device CPU (usually due to missing support)
+0.15.513.004 W resolve_fused_ops: f16 GDN output norm not supported, set to disabled
+0.16.545.522 I cmn          init: llama threadpool init, n_threads = 16
+0.16.732.597 I 
+0.16.732.731 I system_info: n_threads = 16 (n_threads_batch = 16) / 32 | ROCm : NO_VMM = 1 | FA_QUANTS = q4_0-q4_0,q8_0-q8_0,f16-f16,bf16-bf16,f8_e4m3-f8_e4m3 | CPU : SSE3 = 1 | SSSE3 = 1 | AVX = 1 | AVX_VNNI = 1 | AVX2 = 1 | F16C = 1 | FMA = 1 | BMI2 = 1 | AVX512 = 1 | AVX512_VBMI = 1 | AVX512_VNNI = 1 | AVX512_BF16 = 1 | LLAMAFILE = 1 | OPENMP = 1 | REPACK = 1 | 
+0.16.732.747 I perplexity: tokenizing the input ..
+0.17.030.834 I perplexity: tokenization took 298.079 ms
+0.17.031.147 I perplexity: calculating perplexity over 32 chunks, n_ctx=4096, batch_size=2048, n_seq=1
+0.21.449.014 I perplexity: 4.42 seconds per pass - ETA 2.35 minutes
+[1]1.5364,[2]2.4315,[3]2.2854,[4]2.4647,[5]2.8611,[6]3.1961,[7]3.4330,[8]3.6625,[9]3.7756,[10]3.6611,[11]3.5046,[12]3.3562,[13]3.2718,[14]3.5177,[15]3.5569,[16]3.5517,[17]3.6230,[18]3.6748,[19]3.6432,[20]3.6162,[21]3.6831,[22]3.8704,[23]3.8102,[24]3.9053,[25]3.9326,[26]3.9395,[27]3.9531,[28]3.9621,[29]3.9466,[30]3.9607,[31]4.0280,[32]4.1102,
+2.21.411.610 I Final estimate: PPL = 4.1102 +/- 0.03475
+
+2.21.492.147 W ~llama_context:  ROCm_Host compute buffer size of 108.1094 MiB, does not match expectation of 100.1914 MiB

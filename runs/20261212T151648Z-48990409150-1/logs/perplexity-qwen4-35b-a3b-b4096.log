@@ -1,0 +1,52 @@
+0.00.622.443 W model has unused tensor per_layer_token_embd.weight (size = 11520258048 bytes) -- ignoring
+0.00.624.308 W model has unused tensor blk.40.hc_attn_norm.weight (size = 32768 bytes) -- ignoring
+0.00.624.311 W model has unused tensor blk.40.hc_attn_down.weight (size = 1441792 bytes) -- ignoring
+0.00.624.312 W model has unused tensor blk.40.hc_attn_up.weight (size = 1441792 bytes) -- ignoring
+0.00.624.314 W model has unused tensor blk.40.hc_attn_inject.weight (size = 22528 bytes) -- ignoring
+0.00.624.316 W model has unused tensor blk.40.hc_ffn_norm.weight (size = 32768 bytes) -- ignoring
+0.00.624.317 W model has unused tensor blk.40.hc_ffn_down.weight (size = 1441792 bytes) -- ignoring
+0.00.624.319 W model has unused tensor blk.40.hc_ffn_up.weight (size = 1441792 bytes) -- ignoring
+0.00.624.320 W model has unused tensor blk.40.hc_ffn_inject.weight (size = 22528 bytes) -- ignoring
+0.00.624.325 W model has unused tensor blk.40.attn_q.weight (size = 11534336 bytes) -- ignoring
+0.00.624.326 W model has unused tensor blk.40.attn_k.weight (size = 720896 bytes) -- ignoring
+0.00.624.328 W model has unused tensor blk.40.attn_v.weight (size = 720896 bytes) -- ignoring
+0.00.624.332 W model has unused tensor blk.40.attn_output.weight (size = 5767168 bytes) -- ignoring
+0.00.624.334 W model has unused tensor blk.40.attn_q_norm.weight (size = 1024 bytes) -- ignoring
+0.00.624.335 W model has unused tensor blk.40.attn_k_norm.weight (size = 1024 bytes) -- ignoring
+0.00.624.337 W model has unused tensor blk.40.indexer.q_proj.weight (size = 2097152 bytes) -- ignoring
+0.00.624.339 W model has unused tensor blk.40.indexer.k_proj.weight (size = 524288 bytes) -- ignoring
+0.00.624.340 W model has unused tensor blk.40.indexer.q_norm.weight (size = 512 bytes) -- ignoring
+0.00.624.341 W model has unused tensor blk.40.indexer.k_norm.weight (size = 512 bytes) -- ignoring
+0.00.624.343 W model has unused tensor blk.40.ffn_gate_inp.weight (size = 2097152 bytes) -- ignoring
+0.00.624.345 W model has unused tensor blk.40.ffn_down_exps.weight (size = 184549376 bytes) -- ignoring
+0.00.624.347 W model has unused tensor blk.40.ffn_gate_exps.weight (size = 184549376 bytes) -- ignoring
+0.00.624.349 W model has unused tensor blk.40.ffn_up_exps.weight (size = 184549376 bytes) -- ignoring
+0.00.624.350 W model has unused tensor blk.40.ffn_gate_inp_shexp.weight (size = 8192 bytes) -- ignoring
+0.00.624.352 W model has unused tensor blk.40.ffn_gate_shexp.weight (size = 720896 bytes) -- ignoring
+0.00.624.353 W model has unused tensor blk.40.ffn_up_shexp.weight (size = 720896 bytes) -- ignoring
+0.00.624.354 W model has unused tensor blk.40.ffn_down_shexp.weight (size = 720896 bytes) -- ignoring
+0.00.624.359 W model has unused tensor blk.40.nextn.enorm.weight (size = 8192 bytes) -- ignoring
+0.00.624.361 W model has unused tensor blk.40.nextn.hnorm.weight (size = 32768 bytes) -- ignoring
+0.00.624.366 W model has unused tensor blk.40.nextn.eh_proj.weight (size = 5767168 bytes) -- ignoring
+0.00.624.368 W model has unused tensor blk.40.nextn.hc_head_norm.weight (size = 32768 bytes) -- ignoring
+0.00.624.370 W model has unused tensor blk.40.nextn.hc_head_down.weight (size = 1441792 bytes) -- ignoring
+0.00.624.371 W model has unused tensor blk.40.nextn.hc_head_up.weight (size = 1441792 bytes) -- ignoring
+0.00.624.372 W load_arch_tensors: MTP block 40 has no nextn.hc_head_* mixer, using the trunk's output_hc_* mixer for the draft (reconvert for the draft's own)
+0.03.811.090 W resolve_fused_ops: layer 0 is assigned to device ROCm0 but fused DeepSeek V4 HC pre is assigned to device CPU (usually due to missing support)
+0.03.811.092 W resolve_fused_ops: fused DeepSeek V4 HC pre not supported, set to disabled
+0.03.814.686 W resolve_fused_ops: layer 0 is assigned to device ROCm0 but fused DeepSeek V4 HC post is assigned to device CPU (usually due to missing support)
+0.03.814.687 W resolve_fused_ops: fused DeepSeek V4 HC post not supported, set to disabled
+0.03.835.526 W resolve_fused_ops: layer 0 is assigned to device ROCm0 but f16 MoE activations is assigned to device CPU (usually due to missing support)
+0.03.835.528 W resolve_fused_ops: f16 MoE activations not supported, set to disabled
+0.03.837.971 W resolve_fused_ops: layer 0 is assigned to device ROCm0 but f16 GDN output norm is assigned to device CPU (usually due to missing support)
+0.03.837.973 W resolve_fused_ops: f16 GDN output norm not supported, set to disabled
+0.04.791.569 I cmn          init: llama threadpool init, n_threads = 16
+0.04.931.171 I 
+0.04.931.289 I system_info: n_threads = 16 (n_threads_batch = 16) / 32 | ROCm : NO_VMM = 1 | FA_QUANTS = q4_0-q4_0,q8_0-q8_0,f16-f16,bf16-bf16,f8_e4m3-f8_e4m3 | CPU : SSE3 = 1 | SSSE3 = 1 | AVX = 1 | AVX_VNNI = 1 | AVX2 = 1 | F16C = 1 | FMA = 1 | BMI2 = 1 | AVX512 = 1 | AVX512_VBMI = 1 | AVX512_VNNI = 1 | AVX512_BF16 = 1 | LLAMAFILE = 1 | OPENMP = 1 | REPACK = 1 | 
+0.04.931.305 I perplexity: tokenizing the input ..
+0.05.053.240 I perplexity: tokenization took 121.925 ms
+0.05.053.307 I perplexity: calculating perplexity over 32 chunks, n_ctx=4096, batch_size=4096, n_seq=1
+0.06.926.407 I perplexity: 1.87 seconds per pass - ETA 0.98 minutes
+[1]7.8645,[2]7.2959,[3]5.8228,[4]5.6369,[5]5.9368,[6]6.1100,[7]6.3343,[8]6.5432,[9]6.6155,[10]6.3722,[11]6.5360,[12]6.6047,[13]6.6858,[14]6.9059,[15]6.8348,[16]6.6723,[17]6.6382,[18]6.5484,[19]6.3457,[20]6.1454,[21]6.1642,[22]6.3463,[23]6.4298,[24]6.4691,[25]6.4181,[26]6.3370,[27]6.2694,[28]6.2074,[29]6.1101,[30]6.0642,[31]6.1245,[32]6.2166,
+0.59.352.203 I Final estimate: PPL = 6.2166 +/- 0.06128
+

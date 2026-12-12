@@ -1,0 +1,45 @@
+0.00.505.518 W model has unused tensor per_layer_token_embd.weight (size = 11520258048 bytes) -- ignoring
+0.00.507.439 W model has unused tensor blk.40.hc_attn_norm.weight (size = 32768 bytes) -- ignoring
+0.00.507.442 W model has unused tensor blk.40.hc_attn_down.weight (size = 1441792 bytes) -- ignoring
+0.00.507.443 W model has unused tensor blk.40.hc_attn_up.weight (size = 1441792 bytes) -- ignoring
+0.00.507.445 W model has unused tensor blk.40.hc_attn_inject.weight (size = 22528 bytes) -- ignoring
+0.00.507.446 W model has unused tensor blk.40.hc_ffn_norm.weight (size = 32768 bytes) -- ignoring
+0.00.507.448 W model has unused tensor blk.40.hc_ffn_down.weight (size = 1441792 bytes) -- ignoring
+0.00.507.449 W model has unused tensor blk.40.hc_ffn_up.weight (size = 1441792 bytes) -- ignoring
+0.00.507.451 W model has unused tensor blk.40.hc_ffn_inject.weight (size = 22528 bytes) -- ignoring
+0.00.507.455 W model has unused tensor blk.40.attn_q.weight (size = 11534336 bytes) -- ignoring
+0.00.507.456 W model has unused tensor blk.40.attn_k.weight (size = 720896 bytes) -- ignoring
+0.00.507.458 W model has unused tensor blk.40.attn_v.weight (size = 720896 bytes) -- ignoring
+0.00.507.462 W model has unused tensor blk.40.attn_output.weight (size = 5767168 bytes) -- ignoring
+0.00.507.463 W model has unused tensor blk.40.attn_q_norm.weight (size = 1024 bytes) -- ignoring
+0.00.507.465 W model has unused tensor blk.40.attn_k_norm.weight (size = 1024 bytes) -- ignoring
+0.00.507.467 W model has unused tensor blk.40.indexer.q_proj.weight (size = 2097152 bytes) -- ignoring
+0.00.507.468 W model has unused tensor blk.40.indexer.k_proj.weight (size = 524288 bytes) -- ignoring
+0.00.507.470 W model has unused tensor blk.40.indexer.q_norm.weight (size = 512 bytes) -- ignoring
+0.00.507.471 W model has unused tensor blk.40.indexer.k_norm.weight (size = 512 bytes) -- ignoring
+0.00.507.473 W model has unused tensor blk.40.ffn_gate_inp.weight (size = 2097152 bytes) -- ignoring
+0.00.507.474 W model has unused tensor blk.40.ffn_down_exps.weight (size = 184549376 bytes) -- ignoring
+0.00.507.477 W model has unused tensor blk.40.ffn_gate_exps.weight (size = 184549376 bytes) -- ignoring
+0.00.507.478 W model has unused tensor blk.40.ffn_up_exps.weight (size = 184549376 bytes) -- ignoring
+0.00.507.480 W model has unused tensor blk.40.ffn_gate_inp_shexp.weight (size = 8192 bytes) -- ignoring
+0.00.507.482 W model has unused tensor blk.40.ffn_gate_shexp.weight (size = 720896 bytes) -- ignoring
+0.00.507.483 W model has unused tensor blk.40.ffn_up_shexp.weight (size = 720896 bytes) -- ignoring
+0.00.507.484 W model has unused tensor blk.40.ffn_down_shexp.weight (size = 720896 bytes) -- ignoring
+0.00.507.487 W model has unused tensor blk.40.nextn.enorm.weight (size = 8192 bytes) -- ignoring
+0.00.507.489 W model has unused tensor blk.40.nextn.hnorm.weight (size = 32768 bytes) -- ignoring
+0.00.507.493 W model has unused tensor blk.40.nextn.eh_proj.weight (size = 5767168 bytes) -- ignoring
+0.00.507.495 W model has unused tensor blk.40.nextn.hc_head_norm.weight (size = 32768 bytes) -- ignoring
+0.00.507.497 W model has unused tensor blk.40.nextn.hc_head_down.weight (size = 1441792 bytes) -- ignoring
+0.00.507.498 W model has unused tensor blk.40.nextn.hc_head_up.weight (size = 1441792 bytes) -- ignoring
+0.00.507.499 W load_arch_tensors: MTP block 40 has no nextn.hc_head_* mixer, using the trunk's output_hc_* mixer for the draft (reconvert for the draft's own)
+0.06.302.828 I cmn          init: llama threadpool init, n_threads = 16
+0.06.377.913 I 
+0.06.378.065 I system_info: n_threads = 16 (n_threads_batch = 16) / 32 | CPU : SSE3 = 1 | SSSE3 = 1 | AVX = 1 | AVX_VNNI = 1 | AVX2 = 1 | F16C = 1 | FMA = 1 | BMI2 = 1 | AVX512 = 1 | AVX512_VBMI = 1 | AVX512_VNNI = 1 | AVX512_BF16 = 1 | LLAMAFILE = 1 | OPENMP = 1 | REPACK = 1 | 
+0.06.378.082 I perplexity: tokenizing the input ..
+0.06.500.294 I perplexity: tokenization took 122.202 ms
+0.06.500.362 I perplexity: calculating perplexity over 32 chunks, n_ctx=4096, batch_size=4096, n_seq=1
+0.08.929.643 I perplexity: 2.43 seconds per pass - ETA 1.28 minutes
+[1]7.8586,[2]7.2916,[3]5.8228,[4]5.6446,[5]5.9524,[6]6.1163,[7]6.3407,[8]6.5445,[9]6.6162,[10]6.3735,[11]6.5312,[12]6.5983,[13]6.6805,[14]6.8999,[15]6.8283,[16]6.6637,[17]6.6263,[18]6.5381,[19]6.3367,[20]6.1377,[21]6.1535,[22]6.3348,[23]6.4164,[24]6.4556,[25]6.4066,[26]6.3250,[27]6.2574,[28]6.1961,[29]6.0986,[30]6.0534,[31]6.1125,[32]6.2056,
+1.13.459.047 I Final estimate: PPL = 6.2056 +/- 0.06113
+
+1.13.460.763 W ~llama_context:    Vulkan0 compute buffer size of 6345.2915 MiB, does not match expectation of 6312.9067 MiB
