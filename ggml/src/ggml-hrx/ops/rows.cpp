@@ -159,7 +159,7 @@ bool ggml_hrx_supports_get_rows(const ggml_hrx_device_context * dev, const ggml_
     if (src->type == GGML_TYPE_IQ4_NL) {
         static const char * embedding = std::getenv("GGML_HRX_IQ4_NL_GET_ROWS");
         static const char * ple = std::getenv("LLAMA_HRX_PLE_PACKED");
-        const char * mode = src->ne[0] == 2048 ? embedding : src->ne[0] == 128 ? ple : nullptr;
+        const char * mode = src->ne[0] == 2048 ? (embedding ? embedding : "1") : src->ne[0] == 128 ? ple : nullptr;
         if (!mode || std::strcmp(mode, "1") != 0 || std::strcmp(dev->arch->name, "gfx1151") != 0) {
             return false;
         }
