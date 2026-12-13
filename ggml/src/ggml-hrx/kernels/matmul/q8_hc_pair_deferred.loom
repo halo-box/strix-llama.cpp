@@ -399,7 +399,9 @@ kernel.def target(@ggml_wave32) export("ggml_mul_mat_wmma_q8_hc_pair_invrms_reg"
   %d_load, %q0_first, %q1_first, %x0_first, %x1_first = func.call @ggml_hrx_mmq8_loads(%weight_noalias, %w_span, %w_offset, %input_noalias, %x_span, %x_offset, %w_k0, %x_k0) : (buffer, index, index, buffer, index, index, index, index) -> (i16, vector<8xi16>, vector<8xi16>, vector<8xf32>, vector<8xf32>)
   %deferred_first_0, %deferred_first_1 = func.call @ggml_hrx_hc_pair_norm8_reg(%x0_first, %x1_first, %invr, %gamma, %x_k0) : (vector<8xf32>, vector<8xf32>, vector<4xf32>, buffer, index) -> (vector<8xf32>, vector<8xf32>)
   %d_first, %xh0_first, %xh1_first = func.call @ggml_hrx_mmq8_mask(%k_size, %w_k0, %x_k0, %d_load, %deferred_first_0, %deferred_first_1) : (index, index, index, i16, vector<8xf32>, vector<8xf32>) -> (i16, vector<8xf16>, vector<8xf16>)
-  %acc00, %acc01, %acc10, %acc11, %acci, %d_last, %q0_last, %q1_last, %xh0_last, %xh1_last = scf.for %k0 = [%c0 to %k_size step %c64](%a00 = %init : vector<8xf32>, %a01 = %init : vector<8xf32>, %a10 = %init : vector<8xf32>, %a11 = %init : vector<8xf32>, %ai = %init : vector<8xf32>, %d = %d_first : i16, %q0 = %q0_first : vector<8xi16>, %q1 = %q1_first : vector<8xi16>, %xh0 = %xh0_first : vector<8xf16>, %xh1 = %xh1_first : vector<8xf16>) -> (vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, i16, vector<8xi16>, vector<8xi16>, vector<8xf16>, vector<8xf16>) {
+  %wi_base = index.madd %w_part, %wi_block_halves, %wi_row_base : index
+  %di_first, %qi0_first, %qi1_first = func.call @ggml_hrx_mmq8_block_at(%wi_noalias, %wi_span, %wi_base) : (buffer, index, index) -> (i16, vector<8xi16>, vector<8xi16>)
+  %acc00, %acc01, %acc10, %acc11, %acci, %d_last, %q0_last, %q1_last, %xh0_last, %xh1_last, %di_last, %qi0_last, %qi1_last = scf.for %k0 = [%c0 to %k_size step %c64](%a00 = %init : vector<8xf32>, %a01 = %init : vector<8xf32>, %a10 = %init : vector<8xf32>, %a11 = %init : vector<8xf32>, %ai = %init : vector<8xf32>, %d = %d_first : i16, %q0 = %q0_first : vector<8xi16>, %q1 = %q1_first : vector<8xi16>, %xh0 = %xh0_first : vector<8xf16>, %xh1 = %xh1_first : vector<8xf16>, %di = %di_first : i16, %qi0 = %qi0_first : vector<8xi16>, %qi1 = %qi1_first : vector<8xi16>) -> (vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, i16, vector<8xi16>, vector<8xi16>, vector<8xf16>, vector<8xf16>, i16, vector<8xi16>, vector<8xi16>) {
     %v0, %v1, %v2, %v3 = template.apply<@ggml.q8_0.decode32_f16>(%d, %q0, %q1) : (i16, vector<8xi16>, vector<8xi16>) -> (vector<8xf16>, vector<8xf16>, vector<8xf16>, vector<8xf16>)
     vector.store %v0, %w_view[%w_local, %w_k0] : vector<8xf16>, view<128x72xf16>
     vector.store %v1, %w_view[%w_local, %w_k1] : vector<8xf16>, view<128x72xf16>
@@ -408,10 +410,6 @@ kernel.def target(@ggml_wave32) export("ggml_mul_mat_wmma_q8_hc_pair_invrms_reg"
     vector.store %xh0, %x_view[%x_local, %x_k0] : vector<8xf16>, view<64x72xf16>
     vector.store %xh1, %x_view[%x_local, %x_k1] : vector<8xf16>, view<64x72xf16>
     scf.if %wi_loader {
-      %ki = index.add %k0, %w_k0 : index
-      %bi = index.div %ki, %c32 : index
-      %wi_at = index.madd %bi, %wi_block_halves, %wi_row_base : index
-      %di, %qi0, %qi1 = func.call @ggml_hrx_mmq8_block_at(%wi_noalias, %wi_span, %wi_at) : (buffer, index, index) -> (i16, vector<8xi16>, vector<8xi16>)
       %i0, %i1, %i2, %i3 = template.apply<@ggml.q8_0.decode32_f16>(%di, %qi0, %qi1) : (i16, vector<8xi16>, vector<8xi16>) -> (vector<8xf16>, vector<8xf16>, vector<8xf16>, vector<8xf16>)
       vector.store %i0, %wi_view[%w_local, %w_k0] : vector<8xf16>, view<16x72xf16>
       vector.store %i1, %wi_view[%w_local, %w_k1] : vector<8xf16>, view<16x72xf16>
@@ -419,8 +417,17 @@ kernel.def target(@ggml_wave32) export("ggml_mul_mat_wmma_q8_hc_pair_invrms_reg"
       vector.store %i3, %wi_view[%w_local, %w_k3] : vector<8xf16>, view<16x72xf16>
     }
     kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
-    // The loads after the last step read valid memory. Their values are not used.
-    %k_next = index.add %k0, %c64 : index
+    // Wrap the unused final prefetch to the first full K tile.
+    %next_tile = index.add %k0, %c64 : index
+    %k_next = index.rem %next_tile, %k_size : index
+    %din, %qi0n, %qi1n = scf.if %wi_loader -> (i16, vector<8xi16>, vector<8xi16>) {
+      %bi = index.div %k_next, %c32 : index
+      %wi_at = index.madd %bi, %wi_block_halves, %wi_base : index
+      %id, %iq0, %iq1 = func.call @ggml_hrx_mmq8_block_at(%wi_noalias, %wi_span, %wi_at) : (buffer, index, index) -> (i16, vector<8xi16>, vector<8xi16>)
+      scf.yield %id, %iq0, %iq1 : i16, vector<8xi16>, vector<8xi16>
+    } else {
+      scf.yield %di, %qi0, %qi1 : i16, vector<8xi16>, vector<8xi16>
+    }
     %w_k_next = index.add %k_next, %w_k0 : index
     %x_k_next = index.add %k_next, %x_k0 : index
     %d_raw, %q0n, %q1n, %x0n, %x1n = func.call @ggml_hrx_mmq8_loads(%weight_noalias, %w_span, %w_offset, %input_noalias, %x_span, %x_offset, %w_k_next, %x_k_next) : (buffer, index, index, buffer, index, index, index, index) -> (i16, vector<8xi16>, vector<8xi16>, vector<8xf32>, vector<8xf32>)
@@ -442,7 +449,7 @@ kernel.def target(@ggml_wave32) export("ggml_mul_mat_wmma_q8_hc_pair_invrms_reg"
     %dn, %xh0n, %xh1n = func.call @ggml_hrx_mmq8_mask(%k_size, %w_k_next, %x_k_next, %d_raw, %deferred_next_0, %deferred_next_1) : (index, index, index, i16, vector<8xf32>, vector<8xf32>) -> (i16, vector<8xf16>, vector<8xf16>)
     // The next K step overwrites the stages.
     kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
-    scf.yield %n00, %n01, %n10, %n11, %ni, %dn, %q0n, %q1n, %xh0n, %xh1n : vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, i16, vector<8xi16>, vector<8xi16>, vector<8xf16>, vector<8xf16>
+    scf.yield %n00, %n01, %n10, %n11, %ni, %dn, %q0n, %q1n, %xh0n, %xh1n, %din, %qi0n, %qi1n : vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, i16, vector<8xi16>, vector<8xi16>, vector<8xf16>, vector<8xf16>, i16, vector<8xi16>, vector<8xi16>
   }
 
   %out_col0 = index.add %tile_col0, %sub_col0 : index

@@ -17009,7 +17009,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     }
     test_cases.emplace_back(new test_hc_qwen4_block(33, 1, false));
     test_cases.emplace_back(new test_hc_qwen4_block(2060, 1, true, GGML_TYPE_Q8_0));
-    for (int tokens : {255, 256, 257, 954, 1023, 1024}) {
+    for (int tokens : {255, 256, 257, 954, 1023, 1024, 4096}) {
         test_cases.emplace_back(new test_hc_qwen4_block(tokens, 2, true, GGML_TYPE_Q8_0));
     }
 
