@@ -1598,6 +1598,9 @@ public:
         res &= score_strip == next_strip;
         res &= score_key_limits == next_limits;
         res &= clip_begin == qsa_score_clip_begin(mctx, params.ubatch, blk_bias && causal_attn && ratio == 4);
+        if (device_mask) {
+            res &= mctx->qsa_score_clip_prefix(params.ubatch, true);
+        }
         res &= padding_split == qwen4exp_qsa_padding_split(mctx, params.ubatch, params.cparams);
 
         return res;
@@ -1620,6 +1623,8 @@ public:
     std::vector<ggml_tensor *> bias_strips;
     std::vector<ggml_tensor *> mask_strips;
     int32_t clip_begin = -1;
+    ggml_tensor * device_mask = nullptr;
+    ggml_tensor * device_bias = nullptr;
     int64_t score_strip = 0;
     std::vector<int64_t> score_key_limits;   // per strip, empty = no bound
 
@@ -1950,6 +1955,28 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_top_k(
         }
     }
 
+    // Only a linear text prefix has cell == position and complete blocks [0, end/4).
+    if (rank_bitmap && !inp->device_mask && inp->clip_begin >= 0 && hparams.n_swa == 0 &&
+            n_blocks*4 == n_kv && cparams.n_seq_max == 1 && mctx_hyb->qsa_score_clip_prefix(ubatch, true)) {
+        using visibility_fn = ggml_tensor * (*)(ggml_context *, int32_t, int64_t, int64_t, bool);
+        auto make = reinterpret_cast<visibility_fn>(ggml_backend_reg_get_proc_address(reg, "ggml_backend_hrx_qsa_visibility"));
+        if (make) {
+            for (int i = 0; i < ggml_backend_sched_get_n_backends(sched); ++i) {
+                auto backend = ggml_backend_sched_get_backend(sched, i);
+                if (ggml_backend_get_device(backend) == dev) {
+                    inp->device_mask = make(ctx0, inp->clip_begin, n_kv, n_tps, false);
+                    inp->device_bias = make(ctx0, inp->clip_begin, n_kv, n_tps, true);
+                    ggml_backend_sched_set_tensor_backend(sched, inp->device_mask, backend);
+                    ggml_backend_sched_set_tensor_backend(sched, inp->device_bias, backend);
+                    break;
+                }
+            }
+        }
+    }
+    if (inp->device_mask) {
+        kq_mask = inp->device_mask;
+        bias_all = inp->device_bias;
+    }
     std::vector<ggml_tensor *> selected;
     for (int64_t first = q_first; first < n_tps; first += strip) {
         const int64_t n_query = std::min(strip, n_tps - first);
@@ -2145,6 +2172,9 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
     // complete-block selection lists only the cells a query may see (-1 elsewhere), so the selected-key kernels
     // need no mask; the dispatcher aborts if such an op ever reaches a dense kernel (ggml-cuda fattn.cu)
     const auto shared_qsa = qsa_inps.find((uint32_t) hparams.dsv4_compress_ratios[il]);
+    if (shared_qsa != qsa_inps.end() && shared_qsa->second->device_mask) {
+        kq_mask = shared_qsa->second->device_mask;
+    }
     const bool maskless = shared_qsa != qsa_inps.end() && shared_qsa->second->maskless;
     if (maskless) {
         ggml_tensor * q = q_cur;

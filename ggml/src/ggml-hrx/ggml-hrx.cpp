@@ -895,7 +895,7 @@ static bool ggml_hrx_compute_node(ggml_backend_hrx_context * ctx, const ggml_ten
         case GGML_OP_SUM_ROWS:       return ggml_hrx_op_sum_rows(ctx, node);
         case GGML_OP_ARGSORT:        return ggml_hrx_op_argsort(ctx, node);
         case GGML_OP_TOP_K:          return ggml_hrx_op_top_k(ctx, node);
-        case GGML_OP_CUSTOM:         return ggml_hrx_op_qsa_rank_bitmap(ctx, node);
+        case GGML_OP_CUSTOM:         return ggml_hrx_supports_qsa_visibility(ctx->device, node) ? ggml_hrx_op_qsa_visibility(ctx, node) : ggml_hrx_op_qsa_rank_bitmap(ctx, node);
         case GGML_OP_ARGMAX:         return ggml_hrx_op_argmax(ctx, node);
         case GGML_OP_CUMSUM:         return ggml_hrx_op_cumsum(ctx, node);
         case GGML_OP_SUM:            return ggml_hrx_op_sum(ctx, node);
@@ -1303,7 +1303,7 @@ static bool ggml_backend_hrx_device_supports_op(ggml_backend_dev_t dev, const gg
         case GGML_OP_SUM_ROWS:       return ggml_hrx_supports_sum_rows(ctx, op);
         case GGML_OP_ARGSORT:        return ggml_hrx_supports_argsort(ctx, op);
         case GGML_OP_TOP_K:          return ggml_hrx_supports_top_k(ctx, op);
-        case GGML_OP_CUSTOM:         return ggml_hrx_supports_qsa_rank_bitmap(ctx, op);
+        case GGML_OP_CUSTOM:         return ggml_hrx_supports_qsa_rank_bitmap(ctx, op) || ggml_hrx_supports_qsa_visibility(ctx, op);
         case GGML_OP_ARGMAX:         return ggml_hrx_supports_argmax(ctx, op);
         case GGML_OP_CUMSUM:         return ggml_hrx_supports_cumsum(ctx, op);
         case GGML_OP_SUM:            return ggml_hrx_supports_sum(ctx, op);
@@ -1674,6 +1674,9 @@ static void * ggml_backend_hrx_get_proc_address(ggml_backend_reg_t reg, const ch
     }
     if (strcmp(name, "ggml_backend_hrx_qsa_value_cache_sync") == 0) {
         return reinterpret_cast<void *>(ggml_backend_hrx_qsa_value_cache_sync);
+    }
+    if (strcmp(name, "ggml_backend_hrx_qsa_visibility") == 0) {
+        return reinterpret_cast<void *>(ggml_hrx_qsa_visibility);
     }
     if (strcmp(name, "ggml_backend_hrx_qsa_rank_bitmap") == 0) {
         return reinterpret_cast<void *>(ggml_hrx_qsa_rank_bitmap);

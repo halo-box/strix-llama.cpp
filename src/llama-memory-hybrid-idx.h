@@ -280,7 +280,7 @@ public:
     bool qsa_scalar_visibility(const llama_ubatch & ubatch, uint32_t ratio) const;
     // scalar visibility and the cached cells form a single-sequence prefix with unique positions
     bool qsa_position_prefix(const llama_ubatch & ubatch, uint32_t ratio) const;
-    bool qsa_score_clip_prefix(const llama_ubatch & ubatch) const;
+    bool qsa_score_clip_prefix(const llama_ubatch & ubatch, bool linear = false) const;
     // the cells the two rules above look at: none in a reservation context (the route of an empty cache)
     uint32_t qsa_n_cells_seen() const;
 

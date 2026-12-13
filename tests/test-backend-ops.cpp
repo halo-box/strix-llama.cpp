@@ -16917,8 +16917,32 @@ struct test_topk_moe_lifetime : public test_topk_moe {
     }
 };
 
+struct test_qsa_visibility : public test_case {
+    using make_fn = ggml_tensor * (*)(ggml_context *, int32_t, int64_t, int64_t, bool);
+    make_fn make;
+    int begin;
+    bool bias;
+
+    test_qsa_visibility(make_fn make, int begin, bool bias) : make(make), begin(begin), bias(bias) {}
+    std::string op_desc(ggml_tensor *) override { return "QSA_VISIBILITY"; }
+    std::string vars() override { return VARS_TO_STR2(begin, bias); }
+    double max_nmse_err() override { return 0.0; }
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        return make(ctx, begin, 8192, 512, bias);
+    }
+};
+
 static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     std::vector<std::unique_ptr<test_case>> test_cases;
+    auto * hrx = ggml_backend_reg_by_name("HRX");
+    auto visibility = hrx ? reinterpret_cast<test_qsa_visibility::make_fn>(
+            ggml_backend_reg_get_proc_address(hrx, "ggml_backend_hrx_qsa_visibility")) : nullptr;
+    if (visibility) {
+        for (int begin : {7425, 7679, 7680}) {
+            test_cases.emplace_back(new test_qsa_visibility(visibility, begin, false));
+            test_cases.emplace_back(new test_qsa_visibility(visibility, begin, true));
+        }
+    }
     for (auto type : {GGML_TYPE_F16, GGML_TYPE_F32}) {
         for (int tokens : {255,256,257,383,384,385}) test_cases.emplace_back(new test_ple_conv(type,256,tokens));
         test_cases.emplace_back(new test_ple_conv(type,256,256,1));

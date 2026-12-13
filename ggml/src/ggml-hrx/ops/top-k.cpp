@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <climits>
+#include <cmath>
 #include <cstdlib>
 #include <cstring>
 #include <string>
@@ -189,4 +190,51 @@ bool ggml_hrx_op_qsa_rank_bitmap(ggml_backend_hrx_context * ctx, const ggml_tens
     return ggml_hrx_dispatch(ctx, ggml_hrx_get_kernel(ctx->device, desc), { score->ne[1] },
         { cells, score->ne[0], ggml_nelements(score), ggml_nelements(mask), ggml_nelements(node) },
         { score, map, mask, node });
+}
+
+static constexpr int visibility_tag = 0x51535649;
+
+static void ggml_hrx_visibility_cpu(ggml_tensor * dst, int ith, int nth, void *) {
+    const int64_t begin = dst->op_params[rank_bitmap_visible_slot];
+    const int64_t complete = (begin + dst->ne[1])/4;
+    for (int64_t q = ith; q < dst->ne[1]; q += nth) {
+        const int64_t limit = begin + q + 1;
+        if (dst->type == GGML_TYPE_F16) {
+            auto * row = static_cast<ggml_fp16_t *>(dst->data) + q*dst->ne[0];
+            for (int64_t x = 0; x < dst->ne[0]; ++x) {
+                row[x] = ggml_fp32_to_fp16(x < limit ? 0.0f : -INFINITY);
+            }
+        } else {
+            auto * row = static_cast<float *>(dst->data) + q*dst->ne[0];
+            for (int64_t b = 0; b < dst->ne[0]; ++b) {
+                row[b] = b > complete ? -INFINITY : b < limit/4 ? 0.0f : 1e9f;
+            }
+        }
+    }
+}
+
+ggml_tensor * ggml_hrx_qsa_visibility(ggml_context * ctx, int32_t begin, int64_t cells, int64_t queries, bool bias) {
+    auto * op = ggml_custom_4d(ctx, bias ? GGML_TYPE_F32 : GGML_TYPE_F16, bias ? cells/4 : cells, queries, 1, 1,
+            nullptr, 0, ggml_hrx_visibility_cpu, GGML_N_TASKS_MAX, nullptr);
+    op->op_params[rank_bitmap_tag_slot] = visibility_tag;
+    op->op_params[rank_bitmap_visible_slot] = begin;
+    return op;
+}
+
+bool ggml_hrx_supports_qsa_visibility(const ggml_hrx_device_context * dev, const ggml_tensor * op) {
+    const int32_t begin = op->op_params[rank_bitmap_visible_slot];
+    const bool bias = op->type == GGML_TYPE_F32;
+    return op->op == GGML_OP_CUSTOM && op->op_params[rank_bitmap_tag_slot] == visibility_tag &&
+           std::strcmp(dev->arch->name, "gfx1151") == 0 && (bias || op->type == GGML_TYPE_F16) &&
+           ggml_is_matrix(op) && ggml_is_contiguous(op) && op->ne[0] % 64 == 0 &&
+           op->ne[0] >= (bias ? 2048 : 8192) && op->ne[0] <= (bias ? 12288 : 49152) &&
+           op->ne[1] >= 128 && op->ne[1] <= 32768 && begin >= 0 && begin + op->ne[1] <= op->ne[0]*(bias ? 4 : 1);
+}
+
+bool ggml_hrx_op_qsa_visibility(ggml_backend_hrx_context * ctx, const ggml_tensor * node) {
+    ggml_hrx_kernel_desc desc;
+    desc.file = "sort/qsa_visibility.loom";
+    desc.symbol = "ggml_qsa_visibility";
+    return ggml_hrx_dispatch(ctx, ggml_hrx_get_kernel(ctx->device, desc), { node->ne[0]/64, node->ne[1] },
+            { node->ne[0], node->ne[1], node->op_params[rank_bitmap_visible_slot], node->type == GGML_TYPE_F32 }, { node });
 }

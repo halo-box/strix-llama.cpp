@@ -565,7 +565,7 @@ bool llama_memory_hybrid_idx::set_input_qsa_prefix(
     int32_t * dst_blk_pos   = (int32_t *) blk_pos->data;
     float   * dst_bias      = (float   *) bias->data;
     // the incremental key-cache graph leaves the member and position arrays unallocated, as the scan expects
-    if (!dst_cell_blk || !dst_bias) {
+    if (!dst_cell_blk) {
         return false;
     }
 
@@ -589,6 +589,10 @@ bool llama_memory_hybrid_idx::set_input_qsa_prefix(
                 dst_blk_pos[sec*n_blocks + b] = tracked ? qsa_prefix.block_axis(b, (int) sec) : (int32_t) (b*r);
             }
         }
+    }
+    // A device-generated block bias leaves the host input unallocated.
+    if (!dst_bias) {
+        return true;
     }
     for (int64_t i = 0; i < n_tokens; ++i) {
         const int64_t tail_start = tracked ? qsa_prefix.tail_start(qsa_prefix.begin + i) : ((int64_t) qsa_prefix.begin + i + 1)/r*r;
@@ -1747,7 +1751,7 @@ bool llama_memory_hybrid_idx_context::qsa_position_prefix(const llama_ubatch & u
     return qsa_single_sequence_prefix(mem->get_mem_idx()->get_cells(seq),qsa_n_cells_seen(),seq);
 }
 
-bool llama_memory_hybrid_idx_context::qsa_score_clip_prefix(const llama_ubatch & u) const {
+bool llama_memory_hybrid_idx_context::qsa_score_clip_prefix(const llama_ubatch & u, bool linear) const {
     if (reserve || !qsa_prefix_matches(u) || !mem->qsa_prefix_identity()) {
         return false;
     }
@@ -1759,7 +1763,16 @@ bool llama_memory_hybrid_idx_context::qsa_score_clip_prefix(const llama_ubatch &
     if (u.pos[0] < 0 || end > n_kv || index.get_used() != end || n_kv > index.size() || n_kv > attn.size()) {
         return false;
     }
+    if (linear && (attn.get_used() != end || get_attn()->get_n_kv() != n_kv)) {
+        return false;
+    }
     for (uint32_t slot = 0; slot < n_kv; ++slot) {
+        if (linear && slot < end &&
+                (index.is_empty(slot) || attn.is_empty(slot) || index.pos_get(slot) != (llama_pos) slot ||
+                 index.seq_count(slot) != 1 || attn.seq_count(slot) != 1 || !index.seq_has(slot, seq) ||
+                 !attn.seq_has(slot, seq) || attn.ext_get(slot).is_2d_gt(slot, slot))) {
+            return false;
+        }
         if (!index.is_empty(slot) && (attn.is_empty(slot) ||
                 index.pos_get(slot) != attn.pos_get(slot))) {
             return false;
