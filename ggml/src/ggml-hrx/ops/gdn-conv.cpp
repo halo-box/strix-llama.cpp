@@ -249,7 +249,7 @@ int ggml_hrx_fuse_gdn_conv(ggml_backend_hrx_context * ctx, const ggml_cgraph * c
 }
 
 struct ggml_hrx_gdn_panel_match {
-    const ggml_tensor * past  = nullptr;
+    ggml_tensor *       past  = nullptr;
     const ggml_tensor * taps  = nullptr;
     const ggml_tensor * state = nullptr;
     const ggml_tensor * silu  = nullptr;
@@ -270,7 +270,7 @@ static bool ggml_hrx_gdn_panel_match_at(const ggml_backend_hrx_context * ctx, co
         return false;
     }
     const ggml_tensor * cur  = x->src[1];
-    const ggml_tensor * past = x->src[0];
+    ggml_tensor *       past = x->src[0];
     const ggml_tensor * qkv  = cur->src[0];
     if (!ggml_hrx_gconv_f32(past) || !ggml_is_contiguous(past) || past->ne[0] != 3 || past->ne[1] != C ||
         past->ne[2] != 1 || past->ne[3] != 1 || cur->op != GGML_OP_TRANSPOSE || cur->view_src != mm || qkv == nullptr ||
@@ -306,11 +306,15 @@ static bool ggml_hrx_gdn_panel_match_at(const ggml_backend_hrx_context * ctx, co
     if (!ggml_hrx_gconv_read_by(g, i, mm, x, nullptr) || !ggml_hrx_gconv_read_by(g, k_x, x, store, conv)) {
         return false;
     }
-    const ggml_tensor * live[] = { mm->src[0], mm->src[1], past, taps, store };
+    const ggml_tensor * live[] = { mm->src[0], mm->src[1], taps, store };
     for (const ggml_tensor * t : live) {
         if (ggml_hrx_overlap(silu, t)) {
             return false;
         }
+    }
+    if (ggml_hrx_overlap(silu, past) && (mm->src[0]->type != GGML_TYPE_Q8_0 || past->data != silu->data ||
+        ggml_hrx_overlap(store, mm->src[0]) || ggml_hrx_overlap(store, mm->src[1]))) {
+        return false;
     }
     if ((ggml_hrx_overlap(past, store) && past->data != store->data) || ggml_hrx_overlap(taps, store) ||
         ggml_hrx_overlap(mm->src[0], mm->src[1]) || ggml_hrx_overlap(mm->src[0], taps) || ggml_hrx_overlap(mm->src[1], taps)) {
@@ -349,8 +353,18 @@ int ggml_hrx_fuse_gdn_conv_panel(ggml_backend_hrx_context * ctx, const ggml_cgra
     }
     const std::vector<const ggml_tensor *> writes = { match.silu, match.state };
     ctx->dispatch_writes = &writes;
+    // The projection can overwrite the history. Panel zero reads each channel before it updates the same state slot.
+    const ggml_tensor * history = match.past;
+    if (ggml_hrx_overlap(match.silu, history)) {
+        ggml_tensor copy = *match.state;
+        copy.src[0] = match.past;
+        if (!ggml_hrx_op_cpy(ctx, &copy)) {
+            GGML_ABORT("%s: failed to save convolution history", __func__);
+        }
+        history = match.state;
+    }
     const bool ok = ggml_hrx_gdn_panel_mul_mat(ctx, project, mm, match.taps, edges, match.silu) &&
-                    ggml_hrx_dispatch(ctx, repair, { n }, { n }, { match.past, match.taps, edges, match.silu, match.state });
+                    ggml_hrx_dispatch(ctx, repair, { n }, { n }, { history, match.taps, edges, match.silu, match.state });
     ctx->dispatch_writes = nullptr;
     if (!ok) {
         GGML_ABORT("%s: failed to run node %d (%s)", __func__, i, mm->name);

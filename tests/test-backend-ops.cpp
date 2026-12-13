@@ -8236,10 +8236,12 @@ struct test_gdn_conv_panel : public test_case {
     const ggml_type type;
     const bool inplace;
     const int64_t n;
+    const bool alias;
 
-    test_gdn_conv_panel(ggml_type type, bool inplace, int64_t n = 0) : type(type), inplace(inplace), n(n) {}
+    test_gdn_conv_panel(ggml_type type, bool inplace, int64_t n = 0, bool alias = false)
+        : type(type), inplace(inplace), n(n), alias(alias) {}
     std::string op_desc(ggml_tensor *) override { return "GDN_CONV_PANEL"; }
-    std::string vars() override { return VARS_TO_STR3(type, inplace, n); }
+    std::string vars() override { return VARS_TO_STR3(type, inplace, n) + (alias ? ",alias=1" : ""); }
     bool run_whole_graph() override { return true; }
     bool use_scheduler_allocation() override { return true; }
     std::vector<ggml_tensor *> fusion_test_nodes() override { return outputs; }
@@ -8276,6 +8278,11 @@ struct test_gdn_conv_panel : public test_case {
         auto chain = [&](bool reference) {
             ggml_tensor * cache = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 3 * C);
             ggml_tensor * src = inplace ? ggml_cpy(ctx, history, cache) : history;
+            ggml_tensor * backing = nullptr;
+            if (alias && !reference) {
+                backing = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, C * T);
+                src = ggml_cpy(ctx, history, ggml_view_1d(ctx, backing, 3 * C, 0));
+            }
             ggml_build_forward_expand(gf, src);
             ggml_tensor * z = nullptr;
             ggml_tensor * qkv;
@@ -8302,6 +8309,10 @@ struct test_gdn_conv_panel : public test_case {
             ggml_tensor * state = ggml_cpy(ctx, tail, cache);
             ggml_build_forward_expand(gf, state);
             ggml_tensor * out = ggml_silu(ctx, ggml_ssm_conv(ctx, in, taps));
+            if (backing) {
+                out->view_src = backing;
+                out->view_offs = 0;
+            }
             ggml_build_forward_expand(gf, out);
             return std::array<ggml_tensor *, 3>{ out, state, z };
         };
@@ -21616,6 +21627,8 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_gdn_conv_panel(GGML_TYPE_Q8_0, true, 2049));
     test_cases.emplace_back(new test_gdn_conv_panel(GGML_TYPE_Q8_0, false, 2050));
     test_cases.emplace_back(new test_gdn_conv_panel(GGML_TYPE_Q8_0, true, 4092));
+    test_cases.emplace_back(new test_gdn_conv_panel(GGML_TYPE_Q8_0, false, 257, true));
+    test_cases.emplace_back(new test_gdn_conv_panel(GGML_TYPE_Q8_0, false, 4096, true));
     for (int tokens : {255, 256, 257, 954, 1023}) {
         test_cases.emplace_back(new test_gdn_conv_panel(GGML_TYPE_Q8_0, true, tokens));
     }
