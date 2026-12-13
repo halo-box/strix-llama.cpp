@@ -271,6 +271,37 @@ func.def inline @ggml_hrx_hc_pair_norm8_reg(%x0: vector<8xf32>, %x1: vector<8xf3
   func.return %y0, %y1 : vector<8xf32>, vector<8xf32>
 }
 
+// Each gfx11 WMMA lane holds eight alternate tokens of one output channel.
+func.def inline @ggml_hrx_hc_stage(%dst: buffer, %col0: index, %cols: index, %row0: index, %acc: vector<8xf32>, %scale: f32) {
+  %zero = index.constant 0 : offset
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c2 = index.constant 2 : index
+  %c8 = index.constant 8 : index
+  %c16 = index.constant 16 : index
+  %lane = kernel.subgroup.lane.id : index
+  %x = index.rem %lane, %c16 : index
+  %y = index.div %lane, %c16 : index
+  %r = index.add %row0, %x : index
+  %row = index.assume %r [range(%r, 0, 255)] : index
+  %start = index.add %col0, %y : index
+  %out = buffer.view %dst[%zero] : buffer -> view<[%cols]x256xf16>
+  scf.for %i = [%c0 to %c8 step %c1] unroll {
+    %col = index.madd %i, %c2, %start : index
+    %valid = index.cmp ult, %col, %cols : index
+    scf.if %valid {
+      %v = vector.extract %acc[%i] : vector<8xf32> -> f32
+      %scaled = scalar.mulf %v, %scale : f32
+      %z = scalar.constant 0.0 : f32
+      %input = scalar.addf %scaled, %z : f32
+      %silu = scalar.siluf %input : f32
+      %h = scalar.fptrunc %silu : f32 to f16
+      view.store %h, %out[%col, %row] : f16, view<[%cols]x256xf16>
+    }
+  }
+  func.return
+}
+
 kernel.def target(@ggml_wave32) export("ggml_mul_mat_wmma_q8_hc_pair_invrms_reg") @ggml_mul_mat_wmma_q8_hc_pair_invrms_reg(%n_rows: index, %n_cols: index, %n_batch: index) {
   %one = index.constant 1 : index
   %wg_size = index.constant 256 : index
@@ -283,7 +314,7 @@ kernel.def target(@ggml_wave32) export("ggml_mul_mat_wmma_q8_hc_pair_invrms_reg"
   %cols_round = index.add %n_cols, %c63 : index
   %col_tiles = index.div %cols_round, %c64 : index
   kernel.launch.config workgroups(%row_tiles, %col_tiles, %n_batch) workgroup_size(%wg_size, %one, %one) : index
-} launch(%n_cols_in: index, %weight: buffer, %inject: buffer, %input: buffer, %dst: buffer, %dst_inject: buffer, %inv_rms: buffer, %gamma: buffer) {
+} launch(%n_cols_in: index, %scale_bits: index, %weight: buffer, %inject: buffer, %input: buffer, %dst: buffer, %dst_inject: buffer, %inv_rms: buffer, %gamma: buffer) {
   %k_size = index.constant 8192 : index
   %n_rows = index.constant 256 : index
   %n_cols = index.assume %n_cols_in [range(%n_cols_in, 256, 32768)] : index
@@ -291,8 +322,8 @@ kernel.def target(@ggml_wave32) export("ggml_mul_mat_wmma_q8_hc_pair_invrms_reg"
   %w_span = index.constant 1114112 : index
   %x_s1 = index.constant 8192 : index
   %x_span = index.mul %n_cols, %x_s1 : index
-  %d_s1 = index.constant 256 : index
-  %d_span = index.mul %n_cols, %d_s1 : index
+  %bits = index.cast %scale_bits : index to i32
+  %scale = scalar.bitcast %bits : i32 to f32
   %c0 = index.constant 0 : index
   %c1 = index.constant 1 : index
   %c2 = index.constant 2 : index
@@ -418,10 +449,10 @@ kernel.def target(@ggml_wave32) export("ggml_mul_mat_wmma_q8_hc_pair_invrms_reg"
   %out_col1 = index.add %out_col0, %c16 : index
   %out_row0 = index.add %tile_row0, %sub_row0 : index
   %out_row1 = index.add %out_row0, %c16 : index
-  func.call @ggml_hrx_mm_wmma_store(%dst_noalias, %d_span, %c0, %d_s1, %out_col0, %n_cols, %out_row0, %n_rows, %acc00) : (buffer, index, index, index, index, index, index, index, vector<8xf32>)
-  func.call @ggml_hrx_mm_wmma_store(%dst_noalias, %d_span, %c0, %d_s1, %out_col0, %n_cols, %out_row1, %n_rows, %acc01) : (buffer, index, index, index, index, index, index, index, vector<8xf32>)
-  func.call @ggml_hrx_mm_wmma_store(%dst_noalias, %d_span, %c0, %d_s1, %out_col1, %n_cols, %out_row0, %n_rows, %acc10) : (buffer, index, index, index, index, index, index, index, vector<8xf32>)
-  func.call @ggml_hrx_mm_wmma_store(%dst_noalias, %d_span, %c0, %d_s1, %out_col1, %n_cols, %out_row1, %n_rows, %acc11) : (buffer, index, index, index, index, index, index, index, vector<8xf32>)
+  func.call @ggml_hrx_hc_stage(%dst_noalias, %out_col0, %n_cols, %out_row0, %acc00, %scale) : (buffer, index, index, index, vector<8xf32>, f32)
+  func.call @ggml_hrx_hc_stage(%dst_noalias, %out_col0, %n_cols, %out_row1, %acc01, %scale) : (buffer, index, index, index, vector<8xf32>, f32)
+  func.call @ggml_hrx_hc_stage(%dst_noalias, %out_col1, %n_cols, %out_row0, %acc10, %scale) : (buffer, index, index, index, vector<8xf32>, f32)
+  func.call @ggml_hrx_hc_stage(%dst_noalias, %out_col1, %n_cols, %out_row1, %acc11, %scale) : (buffer, index, index, index, vector<8xf32>, f32)
   scf.if %wi_compute {
     %out_col = index.add %tile_col0, %wi_col : index
     func.call @ggml_hrx_mm_wmma_store(%yi_noalias, %di_span, %c0, %c4, %out_col, %n_cols, %c0, %c4, %acci) : (buffer, index, index, index, index, index, index, index, vector<8xf32>)

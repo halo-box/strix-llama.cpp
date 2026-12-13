@@ -1075,7 +1075,6 @@ int ggml_hrx_fuse_dsv4_hc_deferred(ggml_backend_hrx_context * ctx, const ggml_cg
         ggml_hrx_fuse_dsv4_hc_q8_up(ctx, g, up_index, &unused) != m.last) {
         return -1;
     }
-    const bool staged = ggml_hrx_overlap(m.pre, m.silu);
     const bool ragged = nt % 128 != 0;
     ggml_hrx_kernel_desc pair;
     pair.file = "matmul/q8_hc_pair_deferred.loom";
@@ -1088,18 +1087,11 @@ int ggml_hrx_fuse_dsv4_hc_deferred(ggml_backend_hrx_context * ctx, const ggml_cg
     up.libs = {"motifs/common.loom", "motifs/float.loom", "motifs/q8_0.loom", "motifs/wmma.loom",
                "matmul/lib/mm_core.loom", "matmul/lib/mm_wmma.loom", "matmul/mul_mat_wmma_q8_0.loom",
                "matmul/mul_mat_wmma_bf16.loom", "fused/dsv4_hc.loom"};
-    up.config = {{"ggml.dsv4_hc.q8_input_f16", staged ? "1" : "0"},
+    up.config = {{"ggml.dsv4_hc.q8_input_f16", "1"},
                  {"ggml.dsv4_hc.q8_tail", ragged ? "1" : "0"}};
     auto * kp = ggml_hrx_get_kernel(ctx->device, pair);
     auto * ku = ggml_hrx_get_kernel(ctx->device, up);
-    ggml_hrx_kernel * cvt = nullptr;
-    if (staged) {
-        ggml_hrx_kernel_desc desc;
-        desc.file = "matmul/mul_mat_q8_staged.loom";
-        desc.symbol = "ggml_q8_stage_f16";
-        cvt = ggml_hrx_get_kernel(ctx->device, desc);
-    }
-    if (!kp || !ku || (staged && !cvt)) {
+    if (!kp || !ku) {
         return -1;
     }
     std::vector<int> back;
@@ -1126,7 +1118,7 @@ int ggml_hrx_fuse_dsv4_hc_deferred(ggml_backend_hrx_context * ctx, const ggml_cg
     }
     const size_t inv_bytes = nt * 4 * sizeof(float);
     const size_t stage_offset = (inv_bytes + 63) & ~size_t(63);
-    const size_t stage_bytes = staged ? ggml_nelements(m.silu) * sizeof(ggml_fp16_t) : 0;
+    const size_t stage_bytes = ggml_nelements(m.silu) * sizeof(ggml_fp16_t);
     const auto * scratch = ggml_hrx_scratch(ctx, stage_offset + stage_bytes);
     if (!scratch) {
         return -1;
@@ -1143,29 +1135,18 @@ int ggml_hrx_fuse_dsv4_hc_deferred(ggml_backend_hrx_context * ctx, const ggml_cg
     if (ggml_hrx_fuse_dsv4_hc_post_norm_impl(ctx, g, i, nullptr, expert, true, &inv) < i) {
         return -1;
     }
-    const std::vector<const ggml_tensor *> pair_writes = {m.down, m.inject};
+    const std::vector<const ggml_tensor *> pair_writes = {&stage, m.inject};
     ctx->cur_node = m.down;
     ctx->dispatch_writes = &pair_writes;
-    bool ok = ggml_hrx_dispatch(ctx, kp, {256, nt, 1}, {nt}, {wd, wi, post, m.down, m.inject, &inv, m.gamma});
+    bool ok = ggml_hrx_dispatch(ctx, kp, {256, nt, 1},
+        {nt, ggml_hrx_hc_bits(ggml_get_op_params_f32(m.scale, 0))}, {wd, wi, post, &stage, m.inject, &inv, m.gamma});
     ctx->dispatch_writes = nullptr;
-    ctx->cur_node = m.scale;
-    ok = ok && ggml_hrx_op_scale(ctx, m.scale);
-    ctx->cur_node = m.silu;
-    ok = ok && ggml_hrx_op_unary(ctx, m.silu);
-    if (staged) {
-        const int64_t v = ggml_nelements(m.silu) / 4;
-        const std::vector<const ggml_tensor *> stage_writes = {&stage};
-        ctx->cur_node = nullptr;
-        ctx->dispatch_writes = &stage_writes;
-        ok = ok && ggml_hrx_dispatch(ctx, cvt, {v}, {v}, {m.silu, &stage});
-        ctx->dispatch_writes = nullptr;
-    }
     ctx->cur_node = m.pre;
     ok = ok && ggml_hrx_dispatch(ctx, ku, {2048, nt},
         {256, 8192, nt, int64_t(ggml_nbytes(wu) / 2), ggml_hrx_hc_span(m.silu), int64_t(wu->nb[1] / 2),
          256, ggml_hrx_hc_bits(ggml_get_op_params_f32(m.pre, 0)), 2048, 8192, ggml_hrx_hc_span(post),
          2048, ggml_hrx_hc_span(m.pre)},
-        {wu, staged ? &stage : m.silu, post, m.pre, &inv, m.gamma});
+        {wu, &stage, post, m.pre, &inv, m.gamma});
     ctx->dispatch_writes = nullptr;
     ctx->cur_node = post;
     if (!ok) {
