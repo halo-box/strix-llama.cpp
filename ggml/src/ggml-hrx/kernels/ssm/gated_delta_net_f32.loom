@@ -15,6 +15,8 @@ config.decl @ggml.gdn.gather : %value: index where [range(%value, 0, 1)]
 
 config.decl @ggml.gdn.window4 : %value: index where [range(%value, 0, 1)]
 
+config.decl @ggml.gdn.verify4 : %value: index where [range(%value, 0, 1)]
+
 target.decl @ggml_wave32
 
 // One token for 4 value columns. A lane has rows 16 r .. 16 r + 15 of each column, the 8 lanes of a group have all 128 rows.
@@ -80,10 +82,10 @@ kernel.def target(@ggml_wave32) export("ggml_gated_delta_net_f32") @ggml_gated_d
   kernel.launch.config workgroups(%tiles, %n_heads, %n_seqs) workgroup_size(%wg, %c1, %c1) : index
 } launch(%n_tokens_in: index, %n_heads_in: index, %n_kheads_in: index, %n_slots_in: index, %q_s1_in: index, %q_s2_in: index, %q_s3_in: index, %q_span_in: index, %k_s1_in: index, %k_s2_in: index, %k_s3_in: index, %k_span_in: index, %v_s1_in: index, %v_s2_in: index, %v_s3_in: index, %v_span_in: index, %gb_span_in: index, %state_span_in: index, %attn_elems_in: index, %snap_elems_in: index, %dst_span_in: index, %cache_s1_in: index, %cache_s2_in: index, %cache_span_in: index, %n_rows_in: index, %rows_span_in: index, %q: buffer, %k: buffer, %v: buffer, %g: buffer, %beta: buffer, %state: buffer, %dst: buffer, %cache: buffer, %rows: buffer) {
   // supports_gated_delta_net checks these ranges. The strides and the spans are multiples of 4.
-  %n_tokens = index.assume %n_tokens_in [range(%n_tokens_in, 1, 2147483647)] : index
+  %tokens_arg = index.assume %n_tokens_in [range(%n_tokens_in, 1, 2147483647)] : index
   %n_heads = index.assume %n_heads_in [range(%n_heads_in, 1, 65535)] : index
   %n_kheads = index.assume %n_kheads_in [range(%n_kheads_in, 1, 65535)] : index
-  %n_slots = index.assume %n_slots_in [range(%n_slots_in, 1, 2147483647)] : index
+  %slots_arg = index.assume %n_slots_in [range(%n_slots_in, 1, 2147483647)] : index
   %q_s1 = index.assume %q_s1_in [range(%q_s1_in, 0, 2147483647), multiple_of(%q_s1_in, 4)] : index
   %q_s2 = index.assume %q_s2_in [range(%q_s2_in, 0, 2147483647), multiple_of(%q_s2_in, 4)] : index
   %q_s3 = index.assume %q_s3_in [range(%q_s3_in, 0, 2147483647), multiple_of(%q_s3_in, 4)] : index
@@ -125,6 +127,11 @@ kernel.def target(@ggml_wave32) export("ggml_gated_delta_net_f32") @ggml_gated_d
   %c16384 = index.constant 16384 : index
   %zero = index.constant 0 : offset
   %tile_raw = kernel.workgroup.id<x> : index
+  // Fix both loop bounds so all four states take the snapshot path.
+  %verify_flag = config.get @ggml.gdn.verify4 : index
+  %verify = index.cmp eq, %verify_flag, %c1 : index
+  %n_tokens = scf.select %verify, %c4, %tokens_arg : index
+  %n_slots = scf.select %verify, %c4, %slots_arg : index
   %window_flag = config.get @ggml.gdn.window4 : index
   %has_window = index.cmp eq, %window_flag, %c1 : index
   %head = kernel.workgroup.id<y> : index

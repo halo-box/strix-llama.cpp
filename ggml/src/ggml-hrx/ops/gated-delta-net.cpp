@@ -46,12 +46,12 @@ bool ggml_hrx_supports_gated_delta_net(const ggml_hrx_device_context * dev, cons
     return ggml_nbytes(g) < INT_MAX && ggml_nbytes(state) < INT_MAX && ggml_nbytes(op) < INT_MAX;
 }
 
-static ggml_hrx_kernel * ggml_hrx_gdn_kernel(const ggml_backend_hrx_context * ctx, bool cache, bool gather, bool window) {
+static ggml_hrx_kernel * ggml_hrx_gdn_kernel(const ggml_backend_hrx_context * ctx, bool cache, bool gather, bool window, bool verify = false) {
     ggml_hrx_kernel_desc desc;
     desc.file   = "ssm/gated_delta_net_f32.loom";
     desc.symbol = "ggml_gated_delta_net_f32";
     desc.config = { { "ggml.gdn.cache", cache ? "1" : "0" }, { "ggml.gdn.gather", gather ? "1" : "0" },
-                    { "ggml.gdn.window4", window ? "1" : "0" } };
+                    { "ggml.gdn.window4", window ? "1" : "0" }, { "ggml.gdn.verify4", verify ? "1" : "0" } };
     return ggml_hrx_get_kernel(ctx->device, desc);
 }
 
@@ -187,8 +187,11 @@ static bool ggml_hrx_gdn_run(ggml_backend_hrx_context * ctx, const ggml_tensor *
     const char * mode = std::getenv("GGML_HRX_GDN_WINDOW4");
     const bool window = n_tokens >= 256 && n_seqs == 1 && std::strcmp(ctx->device->arch->name, "gfx1151") == 0 &&
                         mode != nullptr && std::strcmp(mode, "1") == 0;
-    ggml_hrx_kernel * kernel = ggml_hrx_gdn_kernel(ctx, cache != nullptr, gather != nullptr, window);
-    if (kernel == nullptr && window) {
+    static const char * verify_mode = std::getenv("GGML_HRX_GDN_VERIFY4");
+    const bool verify = n_tokens == 4 && n_slots == 4 && n_seqs == 1 && std::strcmp(ctx->device->arch->name, "gfx1151") == 0 &&
+                        verify_mode && std::strcmp(verify_mode, "1") == 0;
+    ggml_hrx_kernel * kernel = ggml_hrx_gdn_kernel(ctx, cache != nullptr, gather != nullptr, window, verify);
+    if (kernel == nullptr && (window || verify)) {
         kernel = ggml_hrx_gdn_kernel(ctx, cache != nullptr, gather != nullptr, false);
     }
 
