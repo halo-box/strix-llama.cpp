@@ -286,7 +286,7 @@ kernel.def target(@ggml_wave32) export("ggml_mul_mat_wmma_q8_hc_pair_invrms_reg"
 } launch(%n_cols_in: index, %weight: buffer, %inject: buffer, %input: buffer, %dst: buffer, %dst_inject: buffer, %inv_rms: buffer, %gamma: buffer) {
   %k_size = index.constant 8192 : index
   %n_rows = index.constant 256 : index
-  %n_cols = index.assume %n_cols_in [range(%n_cols_in, 1024, 32768)] : index
+  %n_cols = index.assume %n_cols_in [range(%n_cols_in, 256, 32768)] : index
   %w_s1 = index.constant 4352 : index
   %w_span = index.constant 1114112 : index
   %x_s1 = index.constant 8192 : index

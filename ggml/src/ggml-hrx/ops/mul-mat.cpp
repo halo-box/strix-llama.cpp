@@ -701,7 +701,7 @@ bool ggml_hrx_hc_q8_up_mat_ok(const ggml_hrx_device_context * dev, const ggml_te
            w->ne[0] == 256 && w->ne[1] == 8192 && w->ne[2] == 1 && w->ne[3] == 1 &&
            x->ne[0] == 256 && x->ne[2] == 1 && x->ne[3] == 1 &&
            node->ne[0] == 8192 && node->ne[1] == nt && node->ne[2] == 1 && node->ne[3] == 1 &&
-           nt >= 1024 && nt <= 32768 && (nt % 256 == 0 || (tail && std::strcmp(tail, "1") == 0)) &&
+           nt >= 256 && nt <= 32768 && (nt % 256 == 0 || (tail && std::strcmp(tail, "1") == 0)) &&
            ggml_is_contiguous(w) && ggml_is_contiguous(x) && ggml_is_contiguous(node) &&
            (!mode || (std::strcmp(mode, "bf16") != 0 && std::strcmp(mode, "bf16-k32") != 0)) &&
            ggml_get_op_params_i32(node, 1) != GGML_HINT_EXACT_BATCH && ggml_hrx_supports_mul_mat(dev, node) &&
@@ -926,7 +926,7 @@ static bool ggml_hrx_hc_q8_pair_mat(const ggml_hrx_device_context * dev, const g
     const ggml_tensor * w = y->src[0];
     const ggml_tensor * x = y->src[1];
     if (w->type != GGML_TYPE_Q8_0 || w->ne[0] != 8192 || w->ne[1] != rows ||
-        x->type != GGML_TYPE_F32 || y->type != GGML_TYPE_F32 || x->ne[1] < 1024 || x->ne[1] > 32768 ||
+        x->type != GGML_TYPE_F32 || y->type != GGML_TYPE_F32 || x->ne[1] < 256 || x->ne[1] > 32768 ||
         x->ne[1] <= dev->tune->mul_mat_vec[GGML_TYPE_Q8_0].max_cols ||
         ggml_get_op_params_i32(y, 1) == GGML_HINT_EXACT_BATCH ||
         !ggml_is_matrix(w) || !ggml_is_matrix(x) || !ggml_is_matrix(y) ||

@@ -334,7 +334,7 @@ static bool ggml_hrx_hc_expert8_match(const ggml_cgraph * g, int i, const ggml_t
         result.nodes.push_back(node);
         return true;
     };
-    if (nt < 1024 || nt > 32768 || !ggml_hrx_hc_expert8_shape(branch, 2048, nt, 1, allocated) || !single_node(branch, GGML_OP_ADD)) {
+    if (nt < 256 || nt > 32768 || !ggml_hrx_hc_expert8_shape(branch, 2048, nt, 1, allocated) || !single_node(branch, GGML_OP_ADD)) {
         return false;
     }
     const ggml_tensor * acc = branch->src[0];
@@ -661,7 +661,7 @@ void ggml_hrx_dsv4_hc_post_norm_alloc_deps(ggml_cgraph * g, ggml_backend_graph_o
     }
     for (int i = 0; i < g->n_nodes; ++i) {
         const ggml_tensor * post = g->nodes[i];
-        if (post->op != GGML_OP_DSV4_HC_POST || post->src[3] != nullptr || post->ne[0] != 2048 || post->ne[2] < 1024 ||
+        if (post->op != GGML_OP_DSV4_HC_POST || post->src[3] != nullptr || post->ne[0] != 2048 || post->ne[2] < 256 ||
             (post->flags & GGML_TENSOR_FLAG_COMPUTE) == 0 || !ggml_hrx_supports_hc_post(post)) {
             continue;
         }
@@ -1003,7 +1003,7 @@ int ggml_hrx_fuse_dsv4_hc_deferred_census(ggml_backend_hrx_context * ctx, const 
     static const char * mode = std::getenv("GGML_HRX_HC_DEFERRED_CENSUS");
     const ggml_tensor * post = g->nodes[i];
     if (!mode || std::strcmp(mode, "1") != 0 || !absorbed || ctx->npu != nullptr ||
-        post->op != GGML_OP_DSV4_HC_POST || post->ne[2] < 1024 || post->ne[2] > 32768) {
+        post->op != GGML_OP_DSV4_HC_POST || post->ne[2] < 256 || post->ne[2] > 32768) {
         return -1;
     }
     ggml_hrx_hc_deferred_match m{};
@@ -1034,7 +1034,7 @@ int ggml_hrx_fuse_dsv4_hc_deferred(ggml_backend_hrx_context * ctx, const ggml_cg
     const ggml_tensor * post = g->nodes[i];
     const int64_t nt = post->ne[2];
     if (!ggml_hrx_hc_defer_enabled() || ctx->npu != nullptr || post->op != GGML_OP_DSV4_HC_POST ||
-        nt < 1024 || nt > 32768 || std::strcmp(ctx->device->arch->name, "gfx1151") != 0) {
+        nt < 256 || nt > 32768 || std::strcmp(ctx->device->arch->name, "gfx1151") != 0) {
         return -1;
     }
     ggml_hrx_hc_deferred_match m{};
