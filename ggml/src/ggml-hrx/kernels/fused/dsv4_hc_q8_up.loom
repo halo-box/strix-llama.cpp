@@ -20,7 +20,7 @@ func.def inline @ggml_hrx_hc_q8_input8(%input: buffer, %span: index, %base: inde
     %zero = index.constant 0 : offset
     %c7 = index.constant 7 : index
     %c8 = index.constant 8 : index
-    %extent = index.assume %span [range(%span, 524288, 8388608)] : index
+    %extent = index.assume %span [range(%span, 65536, 8388608)] : index
     %limit = index.sub %extent, %c7 : index
     %last = index.sub %extent, %c8 : index
     %off = index.add %base, %k : index
