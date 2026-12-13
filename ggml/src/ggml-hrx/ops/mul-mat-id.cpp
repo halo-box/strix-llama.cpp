@@ -402,19 +402,22 @@ static bool ggml_hrx_mmid128_run(ggml_backend_hrx_context * ctx, const ggml_tens
 static bool ggml_hrx_q5_route_pair_match(ggml_backend_hrx_context * ctx, const ggml_tensor * w, const ggml_tensor * x,
                                         const ggml_tensor * ids, const ggml_tensor * dst) {
     static const char * mode = std::getenv("GGML_HRX_Q5_ROUTE_PAIR");
-    return mode != nullptr && (std::strcmp(mode, "1") == 0 || (w->ne[0] == 512 && std::strcmp(mode, "down") == 0)) &&
+    const bool two = ids->ne[1] == 2 && mode && (std::strcmp(mode, "1") == 0 || (w->ne[0] == 512 && std::strcmp(mode, "down") == 0));
+    const bool four = ids->ne[1] == 4 && mode && (std::strcmp(mode, "4") == 0 || (w->ne[0] == 512 && std::strcmp(mode, "down4") == 0));
+    return (two || four) &&
            std::strcmp(ctx->device->arch->name, "gfx1151") == 0 &&
-           ids->ne[0] == 8 && ids->ne[1] == 2 && ids->ne[2] == 1 && ids->ne[3] == 1 &&
-           x->ne[2] == 2 && x->ne[3] == 1 && w->ne[2] >= 1 && w->ne[2] <= 1024 &&
-           dst->ne[0] == w->ne[1] && dst->ne[1] == 8 && dst->ne[2] == 2 && dst->ne[3] == 1 &&
+           ids->ne[0] == 8 && ids->ne[2] == 1 && ids->ne[3] == 1 &&
+           x->ne[2] == ids->ne[1] && x->ne[3] == 1 && w->ne[2] >= 1 && w->ne[2] <= 1024 &&
+           dst->ne[0] == w->ne[1] && dst->ne[1] == 8 && dst->ne[2] == ids->ne[1] && dst->ne[3] == 1 &&
            ggml_is_contiguous(dst) && !ggml_hrx_overlap(dst, w);
 }
 
 static bool ggml_hrx_q5_route_pair(ggml_backend_hrx_context * ctx, const ggml_tensor * w, const ggml_tensor * u,
                                   const ggml_tensor * x, const ggml_tensor * ids, const ggml_tensor * dst) {
-    constexpr int64_t route_bytes = 256;
+    constexpr int64_t route_bytes = 512; // 32 records of three i32 values, padded to 256 bytes
+    const int64_t n_routes = 8 * ids->ne[1];
     const int64_t n_k = w->ne[0] / 256;
-    const int64_t blocks = n_k * x->ne[1] * 2;
+    const int64_t blocks = n_k * x->ne[1] * ids->ne[1];
     const ggml_tensor * scratch = ggml_hrx_scratch(ctx, route_bytes + blocks * 292);
     if (scratch == nullptr) {
         return false;
@@ -423,6 +426,7 @@ static bool ggml_hrx_q5_route_pair(ggml_backend_hrx_context * ctx, const ggml_te
     ggml_hrx_kernel_desc desc;
     desc.file = "matmul/mul_mat_id_q5_exact.loom";
     desc.libs = { "matmul/lib/mm_id.loom", "motifs/q4_k_moe.loom" };
+    desc.config = { { "ggml.mul_mat_id.pair_routes", std::to_string(n_routes) } };
     desc.symbol = "ggml_q5_exact_pair_routes";
     auto * routes = ggml_hrx_get_kernel(ctx->device, desc);
     desc.symbol = "ggml_q5_exact_quantize";

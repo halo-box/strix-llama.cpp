@@ -19005,7 +19005,9 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_moe_swiglu(GGML_TYPE_Q4_K, GGML_TYPE_Q6_K, 256, 8, 2048, 512, 16));
     test_cases.emplace_back(new test_moe_swiglu(GGML_TYPE_Q4_K, GGML_TYPE_Q6_K, 256, 8, 2048, 512, 1));
     // Q5_K down or gate/up (Qwen4-35B-A3B layers 0-15 and 24-39)
-    for (int n : {64, 512, 4096}) {
+    test_cases.emplace_back(new test_moe_swiglu(GGML_TYPE_Q5_K, GGML_TYPE_Q5_K, 8, 8, 2048, 512, 4, false));
+    test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q5_K, GGML_TYPE_F32, 256, 8, false, 2048, 4, 512));
+    for (int n : {4, 64, 512, 4096}) {
         test_cases.emplace_back(new test_moe_swiglu(GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, 256, 8, 2048, 512, n));
         test_cases.emplace_back(new test_moe_swiglu(GGML_TYPE_Q5_K, GGML_TYPE_Q6_K, 256, 8, 2048, 512, n));
     }

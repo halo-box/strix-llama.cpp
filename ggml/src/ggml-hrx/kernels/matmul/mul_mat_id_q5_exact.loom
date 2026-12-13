@@ -1,5 +1,7 @@
 config.decl @ggml.mul_mat_id.q5_route32 : %value: index where [range(%value, 0, 1)]
 
+config.decl @ggml.mul_mat_id.pair_routes : %value: index where [range(%value, 16, 32)]
+
 target.decl @ggml_wave32
 
 func.decl @ggml_hrx_swiglu(%x: f32, %g: f32) -> (f32)
@@ -676,60 +678,61 @@ kernel.def target(@ggml_wave32) export("ggml_q5_exact_pair_routes") @ggml_q5_exa
   %wg = index.constant 32 : index
   kernel.launch.config workgroups(%one, %one, %one) workgroup_size(%wg, %one, %one) : index
 } launch(%n_as_in: index, %i_s0_in: index, %i_s1_in: index, %i_span_in: index, %ids: buffer, %scratch: buffer) {
+  %routes = config.get @ggml.mul_mat_id.pair_routes : index
   %n_as = index.assume %n_as_in [range(%n_as_in, 1, 1024)] : index
   %i_s0 = index.assume %i_s0_in [range(%i_s0_in, 0, 2147483647)] : index
   %i_s1 = index.assume %i_s1_in [range(%i_s1_in, 0, 2147483647)] : index
   %i_span = index.assume %i_span_in [range(%i_span_in, 1, 2147483647)] : index
   %b0 = index.constant 0 : offset
-  %b64 = index.constant 64 : offset
+  %b128 = index.constant 128 : offset
   %c0 = index.constant 0 : index
   %c1 = index.constant 1 : index
   %c8 = index.constant 8 : index
-  %c16 = index.constant 16 : index
   %z = scalar.constant 0 : i32
   %none = scalar.constant -1 : i32
   %consumed = scalar.constant -2 : i32
-  %two = scalar.constant 2 : i32
   %one = scalar.constant 1 : i32
   %t0 = kernel.workitem.id<x> : index
-  %live = index.cmp ult, %t0, %c16 : index
-  %lds = buffer.alloca<workgroup> align(16) %b64 : buffer
-  %local = buffer.view %lds[%b0] : buffer -> view<16xi32>
+  %live = index.cmp ult, %t0, %routes : index
+  %lds = buffer.alloca<workgroup> align(16) %b128 : buffer
+  %local = buffer.view %lds[%b0] : buffer -> view<32xi32>
   scf.if %live {
-    %t = index.assume %t0 [range(%t0, 0, 15)] : index
+    %t = index.assume %t0 [range(%t0, 0, 31)] : index
     %expert, %valid = func.call @ggml_hrx_mmid_expert(%ids, %i_span, %i_s0, %i_s1, %c8, %n_as, %t) : (buffer, index, index, index, index, index, index) -> (index, i1)
     %ei = index.cast %expert : index to i32
     %e = scf.select %valid, %ei, %none : i32
-    view.store %e, %local[%t] : i32, view<16xi32>
+    view.store %e, %local[%t] : i32, view<32xi32>
   }
   kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
   scf.if %live {
-    %t = index.assume %t0 [range(%t0, 0, 15)] : index
-    %e = view.load %local[%t] : view<16xi32> -> i32
+    %t = index.assume %t0 [range(%t0, 0, 31)] : index
+    %e = view.load %local[%t] : view<32xi32> -> i32
     %valid = scalar.cmpi sge, %e, %z : i32
-    %first = index.cmp ult, %t, %c8 : index
-    %n, %other = scf.for %j = [%c0 to %c16 step %c1](%count = %z : i32, %peer = %none : i32) -> (i32, i32) unroll {
-      %ej = view.load %local[%j] : view<16xi32> -> i32
+    // Pair consecutive occurrences of each expert. The even rank owns both stores.
+    %n, %rank, %next = scf.for %j = [%c0 to %routes step %c1](%count = %z : i32, %before = %z : i32, %peer = %none : i32) -> (i32, i32, i32) {
+      %ej = view.load %local[%j] : view<32xi32> -> i32
       %same = scalar.cmpi eq, %e, %ej : i32
       %equal = scalar.andi %same, %valid : i1
-      %side = index.cmp ult, %j, %c8 : index
-      %cross = scalar.xori %first, %side : i1
-      %matched = scalar.andi %equal, %cross : i1
       %inc = scf.select %equal, %one, %z : i32
       %new_count = scalar.addi %count, %inc : i32
+      %earlier = index.cmp ult, %j, %t : index
+      %add = scf.select %earlier, %inc, %z : i32
+      %new_rank = scalar.addi %before, %add : i32
+      %later = index.cmp ult, %t, %j : index
+      %candidate = scalar.andi %later, %equal : i1
+      %empty = scalar.cmpi eq, %peer, %none : i32
+      %take = scalar.andi %candidate, %empty : i1
       %ji = index.cast %j : index to i32
-      %mate = scf.select %matched, %ji, %peer : i32
-      scf.yield %new_count, %mate : i32, i32
+      %mate = scf.select %take, %ji, %peer : i32
+      scf.yield %new_count, %new_rank, %mate : i32, i32, i32
     }
-    %unique = scalar.cmpi eq, %n, %two : i32
-    %found = scalar.cmpi sge, %other, %z : i32
-    %paired = scalar.andi %unique, %found : i1
-    %peer_id = scf.select %first, %other, %consumed : i32
-    %peer = scf.select %paired, %peer_id, %none : i32
-    %out = buffer.view %scratch[%b0] : buffer -> view<16x3xi32>
-    view.store %e, %out[%t, %c0] : i32, view<16x3xi32>
-    view.store %n, %out[%t, %c1] : i32, view<16x3xi32>
-    view.store %peer, %out[%t, 2] : i32, view<16x3xi32>
+    %parity = scalar.andi %rank, %one : i32
+    %odd = scalar.cmpi eq, %parity, %one : i32
+    %peer = scf.select %odd, %consumed, %next : i32
+    %out = buffer.view %scratch[%b0] : buffer -> view<32x3xi32>
+    view.store %e, %out[%t, %c0] : i32, view<32x3xi32>
+    view.store %n, %out[%t, %c1] : i32, view<32x3xi32>
+    view.store %peer, %out[%t, 2] : i32, view<32x3xi32>
   }
   kernel.return
 }
@@ -885,12 +888,12 @@ func.def inline @ggml_q5_pair_row_values(%n_k: index, %w_bytes: offset, %q_bytes
 }
 
 kernel.def target(@ggml_wave32) export("ggml_q5_exact_pair_down") @ggml_q5_exact_pair_down(%m: index) {
+  %routes = config.get @ggml.mul_mat_id.pair_routes : index
   %c1 = index.constant 1 : index
-  %c16 = index.constant 16 : index
   %c32 = index.constant 32 : index
   %c256 = index.constant 256 : index
   %gx = index.div %m, %c32 : index
-  kernel.launch.config workgroups(%gx, %c16, %c1) workgroup_size(%c256, %c1, %c1) : index
+  kernel.launch.config workgroups(%gx, %routes, %c1) workgroup_size(%c256, %c1, %c1) : index
 } launch(%w_s1_in: index, %w_s2_in: index, %tiled_min_in: index, %weight: buffer, %scratch: buffer, %dst: buffer) {
   %m = index.constant 2048 : index
   %n_k = index.constant 2 : index
@@ -903,7 +906,7 @@ kernel.def target(@ggml_wave32) export("ggml_q5_exact_pair_down") @ggml_q5_exact
   %c32 = index.constant 32 : index
   %b0 = index.constant 0 : offset
   %b4 = index.constant 4 : offset
-  %q_off = index.constant 256 : offset
+  %q_off = index.constant 512 : offset
   %w_bytes = index.constant 176 : offset
   %q_bytes = index.constant 292 : offset
   %zero_i = scalar.constant 0 : i32
@@ -912,19 +915,19 @@ kernel.def target(@ggml_wave32) export("ggml_q5_exact_pair_down") @ggml_q5_exact
   %q6 = scalar.constant false : i1
   %gx = kernel.workgroup.id<x> : index
   %route0 = kernel.workgroup.id<y> : index
-  %route = index.assume %route0 [range(%route0, 0, 15)] : index
+  %route = index.assume %route0 [range(%route0, 0, 31)] : index
   %t = kernel.workitem.id<x> : index
   %rr = index.div %t, %c8 : index
   %r_base = index.mul %gx, %c32 : index
   %row = index.add %r_base, %rr : index
   %lane = index.rem %t, %c8 : index
   %is_lead = index.cmp eq, %lane, %c0 : index
-  %rec = buffer.view %scratch[%b0] : buffer -> view<16x3xi32>
-  %peer_i = view.load %rec[%route, 2] : view<16x3xi32> -> i32
+  %rec = buffer.view %scratch[%b0] : buffer -> view<32x3xi32>
+  %peer_i = view.load %rec[%route, 2] : view<32x3xi32> -> i32
   %do_route = scalar.cmpi ne, %peer_i, %consumed : i32
   scf.if %do_route {
-    %e_i = view.load %rec[%route, 0] : view<16x3xi32> -> i32
-    %n = view.load %rec[%route, 1] : view<16x3xi32> -> i32
+    %e_i = view.load %rec[%route, 0] : view<32x3xi32> -> i32
+    %n = view.load %rec[%route, 1] : view<32x3xi32> -> i32
     %valid = scalar.cmpi sge, %e_i, %zero_i : i32
     %q0, %dst0 = func.call @ggml_q5_pair_slot_offsets(%route, %m, %n_k, %ne11, %q_off) : (index, index, index, index, offset) -> (offset, offset)
     %row_bytes = index.scale %row, %b4 : index, offset -> offset
@@ -940,7 +943,7 @@ kernel.def target(@ggml_wave32) export("ggml_q5_exact_pair_down") @ggml_q5_exact
       %paired = scalar.cmpi sge, %peer_i, %zero_i : i32
       scf.if %paired {
         %peer0 = index.cast %peer_i : i32 to index
-        %peer = index.assume %peer0 [range(%peer0, 8, 15)] : index
+        %peer = index.assume %peer0 [range(%peer0, 0, 31)] : index
         %q1, %dst1 = func.call @ggml_q5_pair_slot_offsets(%peer, %m, %n_k, %ne11, %q_off) : (index, index, index, index, offset) -> (offset, offset)
         %y0, %y1 = func.call @ggml_q5_pair_row_values(%n_k, %w_bytes, %q_bytes, %wo, %q0, %q1, %lane, %tiled, %weight, %scratch) : (index, offset, offset, offset, offset, offset, index, i1, buffer, buffer) -> (f32, f32)
         scf.if %is_lead {
@@ -968,12 +971,12 @@ kernel.def target(@ggml_wave32) export("ggml_q5_exact_pair_down") @ggml_q5_exact
 }
 
 kernel.def target(@ggml_wave32) export("ggml_q5_exact_pair_gate_up") @ggml_q5_exact_pair_gate_up(%m: index) {
+  %routes = config.get @ggml.mul_mat_id.pair_routes : index
   %c1 = index.constant 1 : index
-  %c16 = index.constant 16 : index
   %c32 = index.constant 32 : index
   %c256 = index.constant 256 : index
   %gx = index.div %m, %c32 : index
-  kernel.launch.config workgroups(%gx, %c16, %c1) workgroup_size(%c256, %c1, %c1) : index
+  kernel.launch.config workgroups(%gx, %routes, %c1) workgroup_size(%c256, %c1, %c1) : index
 } launch(%w_s1_in: index, %w_s2_in: index, %tiled_min_in: index, %weight: buffer, %up_weight: buffer, %scratch: buffer, %dst: buffer) {
   %m = index.constant 512 : index
   %n_k = index.constant 8 : index
@@ -986,7 +989,7 @@ kernel.def target(@ggml_wave32) export("ggml_q5_exact_pair_gate_up") @ggml_q5_ex
   %c32 = index.constant 32 : index
   %b0 = index.constant 0 : offset
   %b4 = index.constant 4 : offset
-  %q_off = index.constant 256 : offset
+  %q_off = index.constant 512 : offset
   %w_bytes = index.constant 176 : offset
   %q_bytes = index.constant 292 : offset
   %zero_i = scalar.constant 0 : i32
@@ -995,19 +998,19 @@ kernel.def target(@ggml_wave32) export("ggml_q5_exact_pair_gate_up") @ggml_q5_ex
   %q6 = scalar.constant false : i1
   %gx = kernel.workgroup.id<x> : index
   %route0 = kernel.workgroup.id<y> : index
-  %route = index.assume %route0 [range(%route0, 0, 15)] : index
+  %route = index.assume %route0 [range(%route0, 0, 31)] : index
   %t = kernel.workitem.id<x> : index
   %rr = index.div %t, %c8 : index
   %r_base = index.mul %gx, %c32 : index
   %row = index.add %r_base, %rr : index
   %lane = index.rem %t, %c8 : index
   %is_lead = index.cmp eq, %lane, %c0 : index
-  %rec = buffer.view %scratch[%b0] : buffer -> view<16x3xi32>
-  %peer_i = view.load %rec[%route, 2] : view<16x3xi32> -> i32
+  %rec = buffer.view %scratch[%b0] : buffer -> view<32x3xi32>
+  %peer_i = view.load %rec[%route, 2] : view<32x3xi32> -> i32
   %do_route = scalar.cmpi ne, %peer_i, %consumed : i32
   scf.if %do_route {
-    %e_i = view.load %rec[%route, 0] : view<16x3xi32> -> i32
-    %n = view.load %rec[%route, 1] : view<16x3xi32> -> i32
+    %e_i = view.load %rec[%route, 0] : view<32x3xi32> -> i32
+    %n = view.load %rec[%route, 1] : view<32x3xi32> -> i32
     %valid = scalar.cmpi sge, %e_i, %zero_i : i32
     %q0, %dst0 = func.call @ggml_q5_pair_slot_offsets(%route, %m, %n_k, %ne11, %q_off) : (index, index, index, index, offset) -> (offset, offset)
     %row_bytes = index.scale %row, %b4 : index, offset -> offset
@@ -1023,7 +1026,7 @@ kernel.def target(@ggml_wave32) export("ggml_q5_exact_pair_gate_up") @ggml_q5_ex
       %paired = scalar.cmpi sge, %peer_i, %zero_i : i32
       scf.if %paired {
         %peer0 = index.cast %peer_i : i32 to index
-        %peer = index.assume %peer0 [range(%peer0, 8, 15)] : index
+        %peer = index.assume %peer0 [range(%peer0, 0, 31)] : index
         %q1, %dst1 = func.call @ggml_q5_pair_slot_offsets(%peer, %m, %n_k, %ne11, %q_off) : (index, index, index, index, offset) -> (offset, offset)
         %g0, %g1 = func.call @ggml_q5_pair_row_values(%n_k, %w_bytes, %q_bytes, %wo, %q0, %q1, %lane, %tiled, %weight, %scratch) : (index, offset, offset, offset, offset, offset, index, i1, buffer, buffer) -> (f32, f32)
         %u0, %u1 = func.call @ggml_q5_pair_row_values(%n_k, %w_bytes, %q_bytes, %wo, %q0, %q1, %lane, %tiled, %up_weight, %scratch) : (index, offset, offset, offset, offset, offset, index, i1, buffer, buffer) -> (f32, f32)
