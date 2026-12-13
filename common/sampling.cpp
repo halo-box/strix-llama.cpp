@@ -11,10 +11,15 @@
 #include <cctype>
 #include <climits>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <random>
 #include <unordered_map>
 #include <vector>
+
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+#include <immintrin.h>
+#endif
 
 // the ring buffer works similarly to std::deque, but with a fixed capacity
 // TODO: deduplicate with llama-impl.h
@@ -109,6 +114,81 @@ struct ring_buffer {
     std::vector<T> data;
 };
 
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+__attribute__((target("avx512f")))
+static int common_sampler_unique_max(const float * logits, int n) {
+    auto best = _mm512_set1_ps(-INFINITY);
+    auto ids  = _mm512_setzero_si512();
+    auto pos  = _mm512_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15);
+    __mmask16 ties = 0;
+    __mmask16 invalid = 0;
+    for (int i = 0; i < n; i += 16) {
+        const auto row = _mm512_loadu_ps(logits + i);
+        const auto better = _mm512_cmp_ps_mask(row, best, _CMP_GT_OQ);
+        invalid |= _mm512_cmp_ps_mask(_mm512_abs_ps(row), _mm512_set1_ps(INFINITY), _CMP_NLT_UQ);
+        ties = (ties | _mm512_cmp_ps_mask(row, best, _CMP_EQ_OQ)) & ~better;
+        best = _mm512_mask_mov_ps(best, better, row);
+        ids = _mm512_mask_mov_epi32(ids, better, pos);
+        pos = _mm512_add_epi32(pos, _mm512_set1_epi32(16));
+    }
+    const auto winners = _mm512_cmp_ps_mask(best, _mm512_set1_ps(_mm512_reduce_max_ps(best)), _CMP_EQ_OQ);
+    if (invalid || !winners || (winners & (winners - 1)) || (winners & ties)) {
+        return -1;
+    }
+    alignas(64) int indices[16];
+    _mm512_store_si512(indices, ids);
+    return indices[__builtin_ctz(winners)];
+}
+#endif
+
+// Keep the first excluded score so a tie at the cut also takes the original partial_sort path.
+static bool common_sampler_prefilter(const float * logits, int n, int k, const std::vector<float> & bias, std::vector<llama_token_data> & cur) {
+    auto better = [](const llama_token_data & a, const llama_token_data & b) { return a.logit > b.logit; };
+    cur.clear();
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+    if (k == 1 && bias.empty() && n % 16 == 0 && __builtin_cpu_supports("avx512f")) {
+        const int id = common_sampler_unique_max(logits, n);
+        if (id < 0) {
+            return false;
+        }
+        cur.push_back({id, logits[id], 0.0f});
+        return true;
+    }
+#endif
+    float excluded = -INFINITY;
+    for (int i = 0; i < n; ++i) {
+        const float score = bias.empty() ? logits[i] : logits[i] + bias[i];
+        if (!std::isfinite(score) && score != -INFINITY) {
+            return false;
+        }
+        if ((int) cur.size() == k) {
+            if (score <= cur.front().logit) {
+                excluded = std::max(excluded, score);
+                continue;
+            }
+            excluded = cur.front().logit;
+            std::pop_heap(cur.begin(), cur.end(), better);
+            cur.pop_back();
+        }
+        cur.push_back({i, score, 0.0f});
+        std::push_heap(cur.begin(), cur.end(), better);
+    }
+    if (cur.front().logit <= excluded) {
+        return false;
+    }
+    std::sort_heap(cur.begin(), cur.end(), better);
+    for (int i = 0; i < k; ++i) {
+        if (i > 0 && cur[i].logit == cur[i - 1].logit) {
+            return false;
+        }
+    }
+    // The bias sampler still runs on this shorter list.
+    for (auto & item : cur) {
+        item.logit = logits[item.id];
+    }
+    return true;
+}
+
 struct common_sampler {
     common_params_sampling params;
 
@@ -126,6 +206,9 @@ struct common_sampler {
 
     // for rejection sampling; independent of the draft, or the target distribution is not preserved
     std::mt19937 rng;
+
+    int prefilter_k = 0;
+    std::vector<float> prefilter_bias = {};
 
     void reset() {
         prev.clear();
@@ -161,6 +244,11 @@ struct common_sampler {
         } else {
             const auto * logits = llama_get_logits_ith(ctx, idx);
             GGML_ASSERT(logits != nullptr);
+            if (prefilter_k > 0 && prefilter_k < n_vocab && !grmr && !rbudget &&
+                common_sampler_prefilter(logits, n_vocab, prefilter_k, prefilter_bias, cur)) {
+                cur_p = { cur.data(), cur.size(), -1, true };
+                return;
+            }
             cur.resize(n_vocab);
             for (llama_token token_id = 0; token_id < n_vocab; token_id++) {
                 cur[token_id] = llama_token_data{token_id, logits[token_id], 0.0f};
@@ -403,8 +491,8 @@ struct common_sampler * common_sampler_init(
     std::vector<llama_sampler *> samplers;
 
     // logit bias: user biases + model suppress tokens (-INFINITY)
+    std::vector<llama_logit_bias> merged = params.logit_bias;
     {
-        std::vector<llama_logit_bias> merged = params.logit_bias;
 
         int32_t n_suppress = 0;
         const llama_token * suppress = llama_vocab_get_suppress_tokens(vocab, &n_suppress);
@@ -516,6 +604,28 @@ struct common_sampler * common_sampler_init(
         /* .rng     = */ std::mt19937(common_sampler_rng_seed(chain)),
     };
 
+    const char * fast = std::getenv("LLAMA_HRX_HOST_TOP_K");
+    if (fast && std::strcmp(fast, "1") == 0 && !params.backend_sampling && !params.n_probs &&
+        params.samplers == common_params_sampling{}.samplers && params.mirostat == 0 &&
+        params.penalty_repeat == 1.0f && params.penalty_freq == 0.0f && params.penalty_present == 0.0f &&
+        params.dry_multiplier == 0.0f && params.top_n_sigma <= 0.0f && params.top_k > 0 && params.top_k <= 128) {
+        const bool greedy = params.temp == 0.0f && params.dynatemp_range == 0.0f &&
+            params.typ_p == 1.0f && params.xtc_probability == 0.0f && params.top_p > 0.0f && params.min_p <= 1.0f;
+        result->prefilter_k = greedy ? 1 : params.top_k;
+        if (!merged.empty()) {
+            const int n = llama_vocab_n_tokens(vocab);
+            result->prefilter_bias.resize(n);
+            std::vector<bool> seen(n);
+            for (const auto & b : merged) {
+                if (b.token < 0 || b.token >= n || seen[b.token]) {
+                    result->prefilter_k = 0;
+                    break;
+                }
+                seen[b.token] = true;
+                result->prefilter_bias[b.token] = b.bias;
+            }
+        }
+    }
     return result;
 }
 
@@ -732,6 +842,8 @@ struct common_sampler * common_sampler_clone(common_sampler * gsmpl) {
         /* .cur     = */ gsmpl->cur,
         /* .cur_p   = */ gsmpl->cur_p,
         /* .rng     = */ gsmpl->rng,
+        /* .prefilter_k    = */ gsmpl->prefilter_k,
+        /* .prefilter_bias = */ gsmpl->prefilter_bias,
     };
 }
 
@@ -752,6 +864,8 @@ void common_sampler_copy(const common_sampler * src, common_sampler * dst) {
     dst->cur        = src->cur;
     dst->cur_p      = src->cur_p;
     dst->cur_p.data = src->cur_p.data ? dst->cur.data() : nullptr; // re-point to dst's buffer
+    dst->prefilter_k    = src->prefilter_k;
+    dst->prefilter_bias = src->prefilter_bias;
     dst->rng        = src->rng;
     dst->t_total_us = src->t_total_us;
 }
