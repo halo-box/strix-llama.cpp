@@ -726,10 +726,11 @@ llama_context::llama_context(
 
         cparams.pipeline_parallel = pipeline_parallel;
 
-        const char * verifier_cache = std::getenv("LLAMA_HRX_MTP_VERIFY_CACHE");
+        const bool is_draft = cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP;
+        const char * verifier_cache = std::getenv(is_draft ? "LLAMA_HRX_MTP_DRAFT_CACHE" : "LLAMA_HRX_MTP_VERIFY_CACHE");
         if (verifier_cache && std::strcmp(verifier_cache, "1") == 0 &&
             !graph_reuse_disable && model.arch == LLM_ARCH_QWEN4EXP && model.n_devices() == 1 &&
-            cparams.n_seq_max == 1 && cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT &&
+            cparams.n_seq_max == 1 && (cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT || is_draft) &&
             cparams.offload_kqv && !pipeline_parallel && cparams.moe_cache_size == 0 && !model.no_alloc()) {
             auto * reg = ggml_backend_dev_backend_reg(model.devices[0].dev);
             verifier_graphs_enabled = reg && std::strcmp(ggml_backend_reg_name(reg), "HRX") == 0;
@@ -2232,7 +2233,10 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         const bool cacheable = gtype == LLM_GRAPH_TYPE_DEFAULT && mctx && !opt_ctx &&
             cparams.embeddings_nextn && !cparams.embeddings && ubatch.n_seqs == 1 && ubatch.n_seqs_unq == 1 &&
             n_outputs == ubatch.n_tokens && ubatch.n_tokens <= verifier_graph_cache::max_width;
-        sched_select_verifier(cacheable ? ubatch.n_tokens : 0);
+        // Keep the one-token proposal allocated while the draft catches up without outputs.
+        const bool proposal = gtype == LLM_GRAPH_TYPE_DECODER_MTP && mctx && !opt_ctx &&
+            ubatch.n_tokens == 1 && n_outputs == 1 && ubatch.n_seqs == 1 && ubatch.n_seqs_unq == 1;
+        sched_select_verifier(cacheable || proposal ? ubatch.n_tokens : 0);
     }
 
     auto * res = get_gf_res_prev();
