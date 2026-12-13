@@ -21592,6 +21592,9 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_gdn_conv_panel(GGML_TYPE_Q8_0, true, 2049));
     test_cases.emplace_back(new test_gdn_conv_panel(GGML_TYPE_Q8_0, false, 2050));
     test_cases.emplace_back(new test_gdn_conv_panel(GGML_TYPE_Q8_0, true, 4092));
+    for (int tokens : {255, 256, 257, 954, 1023}) {
+        test_cases.emplace_back(new test_gdn_conv_panel(GGML_TYPE_Q8_0, true, tokens));
+    }
     test_cases.emplace_back(new test_gdn_conv_panel(GGML_TYPE_Q8_0, true, 1024));
     test_cases.emplace_back(new test_gdn_conv_panel(GGML_TYPE_Q8_0, false, 1935));
     test_cases.emplace_back(new test_gdn_conv_panel(GGML_TYPE_Q8_0, true, 8193));

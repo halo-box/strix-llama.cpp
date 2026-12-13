@@ -722,7 +722,7 @@ bool ggml_hrx_gdn_panel_mul_mat_ok(const ggml_hrx_device_context * dev, const gg
            w->ne[0] == 2048 && w->ne[1] == 8192 && w->ne[2] == 1 && w->ne[3] == 1 &&
            x->ne[0] == 2048 && x->ne[1] == n && x->ne[2] == 1 && x->ne[3] == 1 &&
            node->ne[0] == 8192 && node->ne[2] == 1 && node->ne[3] == 1 &&
-           n >= 1024 && (q8 ? n <= 32768 : n <= 8192 && n % 256 == 0) && n > dev->tune->mul_mat_vec[w->type].max_cols &&
+           (q8 ? n >= 256 && n <= 32768 : n >= 1024 && n <= 8192 && n % 256 == 0) && n > dev->tune->mul_mat_vec[w->type].max_cols &&
            ggml_get_op_params_i32(node, 1) != GGML_HINT_EXACT_BATCH && ggml_hrx_supports_mul_mat(dev, node) &&
            ggml_hrx_elem_strides(x, xs) && ggml_hrx_mul_mat_use_wmma(node, w, xs) &&
            ggml_is_contiguous(w) && ggml_is_contiguous(x) && ggml_is_contiguous(node);

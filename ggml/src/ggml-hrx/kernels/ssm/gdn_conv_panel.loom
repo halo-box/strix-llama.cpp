@@ -249,7 +249,7 @@ kernel.def target(@ggml_wave32) export("ggml_gdn_conv_panel_q8_wide") @ggml_gdn_
   %tiles = index.div %padded, %c128 : index
   kernel.launch.config workgroups(%c64, %tiles, %c1) workgroup_size(%c256, %c1, %c1) : index
 } launch(%n_tokens_in: index, %w_s1_in: index, %w_span_in: index, %x_s1_in: index, %x_span_in: index, %weight: buffer, %input: buffer, %taps: buffer, %raw: buffer, %out: buffer) {
-  %n_cols_in = index.assume %n_tokens_in [range(%n_tokens_in, 1024, 2047)] : index
+  %n_cols_in = index.assume %n_tokens_in [range(%n_tokens_in, 256, 2047)] : index
   %k_size_in = index.constant 2048 : index
   %n_rows_in = index.constant 8192 : index
   %c0 = index.constant 0 : index
@@ -268,7 +268,7 @@ kernel.def target(@ggml_wave32) export("ggml_gdn_conv_panel_q8_wide") @ggml_gdn_
 
 // One lane owns the first three outputs and the history update of its channel.
 func.def inline @ggml_hrx_gdn_panel_edges(%n_tokens_in: index, %past: buffer, %weight: buffer, %raw: buffer, %out: buffer, %state: buffer, %allow_tail: i1) {
-  %n_tokens = index.assume %n_tokens_in [range(%n_tokens_in, 1024, 32768)] : index
+  %n_tokens = index.assume %n_tokens_in [range(%n_tokens_in, 256, 32768)] : index
   %zero = index.constant 0 : offset
   %c0 = index.constant 0 : index
   %c1 = index.constant 1 : index

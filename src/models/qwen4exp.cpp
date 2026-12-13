@@ -1251,7 +1251,7 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
 }
 
 static bool qwen4exp_gdn_panel_q8_tokens(int64_t n) {
-    return n >= 1024 && n <= 32768;
+    return n >= 256 && n <= 32768;
 }
 
 static bool qwen4exp_gdn_panel_q8_enabled(const ggml_tensor * w) {
@@ -2529,9 +2529,9 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn(
 
 static bool qwen4exp_gdn_panel_prefill(const ggml_tensor * qkv) {
     const ggml_tensor * mm = qkv->src[0];
-    return qkv->op == GGML_OP_RESHAPE && qkv->ne[0] == 8192 && qkv->ne[1] >= 1024 &&
+    return qkv->op == GGML_OP_RESHAPE && qkv->ne[0] == 8192 &&
            qkv->ne[2] == 1 && mm->op == GGML_OP_MUL_MAT && mm->src[0]->ne[0] == 2048 &&
-           ((qkv->ne[1] <= 8192 && qkv->ne[1] % 256 == 0 && (mm->src[0]->type == GGML_TYPE_Q4_K || mm->src[0]->type == GGML_TYPE_Q6_K)) ||
+           ((qkv->ne[1] >= 1024 && qkv->ne[1] <= 8192 && qkv->ne[1] % 256 == 0 && (mm->src[0]->type == GGML_TYPE_Q4_K || mm->src[0]->type == GGML_TYPE_Q6_K)) ||
             (mm->src[0]->type == GGML_TYPE_Q8_0 && qwen4exp_gdn_panel_q8_tokens(qkv->ne[1]) &&
              qwen4exp_gdn_panel_q8_enabled(mm->src[0])));
 }
