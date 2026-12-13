@@ -467,6 +467,147 @@ kernel.def target(@ggml_wave32) export("ggml_mul_mat_wmma_q8_hc_pair_invrms_reg"
   kernel.return
 }
 
+// Use the Loom HC tile with one K range. All waves read the same normalized activations in K order.
+kernel.def target(@ggml_wave32) export("ggml_mul_mat_wmma_q8_hc_pair_invrms_wide") @ggml_mul_mat_wmma_q8_hc_pair_invrms_wide(%n_rows: index, %n_cols: index, %n_batch: index) {
+  %one = index.constant 1 : index
+  %wg_size = index.constant 288 : index
+  %c63 = index.constant 63 : index
+  %c64 = index.constant 64 : index
+  %cols_round = index.add %n_cols, %c63 : index
+  %col_tiles = index.div %cols_round, %c64 : index
+  kernel.launch.config workgroups(%one, %col_tiles, %n_batch) workgroup_size(%wg_size, %one, %one) : index
+} launch(%n_cols_in: index, %scale_bits: index, %weight: buffer, %inject: buffer, %input: buffer, %dst: buffer, %dst_inject: buffer, %inv_rms: buffer, %gamma: buffer) {
+  %k_size = index.constant 8192 : index
+  %n_cols = index.assume %n_cols_in [range(%n_cols_in, 2048, 32768)] : index
+  %w_s1 = index.constant 4352 : index
+  %w_span = index.constant 1114112 : index
+  %x_s1 = index.constant 8192 : index
+  %x_span = index.mul %n_cols, %x_s1 : index
+  %bits = index.cast %scale_bits : index to i32
+  %scale = scalar.bitcast %bits : i32 to f32
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c2 = index.constant 2 : index
+  %c4 = index.constant 4 : index
+  %c8 = index.constant 8 : index
+  %c16 = index.constant 16 : index
+  %c32 = index.constant 32 : index
+  %c64 = index.constant 64 : index
+  %c0_offset = index.constant 0 : offset
+
+  %x_stage_bytes = index.constant 9216 : offset
+  %x_stage = buffer.alloca<workgroup> align(16) %x_stage_bytes : buffer
+  %x_view = buffer.view %x_stage[%c0_offset] : buffer -> view<64x72xf16>
+  %wi = kernel.workitem.id<x> : index
+  %wave = kernel.subgroup.id : index
+  %lane = kernel.subgroup.lane.id : index
+  %half = index.div %lane, %c16 : index
+  %first = index.cmp eq, %half, %c0 : index
+  %exchange = scalar.constant 16 : i32
+  %width = scalar.constant 32 : i32
+  // Eight waves each own 32 down rows. Wave eight repeats the four injection rows.
+  %down = index.cmp ult, %wave, %c8 : index
+  %safe = scf.select %down, %wi, %c0 : index
+  %t = index.assume %safe [range(%safe, 0, 255)] : index
+  %ir = index.rem %lane, %c4 : index
+  %r = scf.select %down, %t, %ir : index
+  %wbase = index.mul %r, %w_s1 : index
+  %wi_span = index.constant 17408 : index
+  %tile = kernel.workgroup.id<y> : index
+  %col0 = index.mul %tile, %c64 : index
+  %local = index.div %t, %c4 : index
+  %part = index.rem %t, %c4 : index
+  %k0 = index.mul %part, %c16 : index
+  %k1 = index.add %k0, %c8 : index
+  %col = index.add %col0, %local : index
+  %last = index.sub %n_cols, %c1 : index
+  %token = index.min %col, %last : index
+  %xbase = index.mul %token, %x_s1 : index
+  %invr = func.call @ggml_hrx_hc_pair_load_scales(%inv_rms, %n_cols, %token) : (buffer, index, index) -> (vector<4xf32>)
+  %init = vector.splatf 0.0 : vector<8x8xf32>
+  %c17 = index.constant 17 : index
+  %acc = scf.for %k = [%c0 to %k_size step %c64](%p = %init : vector<8x8xf32>) -> (vector<8x8xf32>) pipeline(%c2) {
+    %kk = index.add %k, %k0 : index
+    %kt = index.add %kk, %xbase : index
+    %kt1 = index.add %kt, %c8 : index
+    %x0 = func.call @ggml_hrx_mmq8_input8_at(%input, %x_span, %kt) : (buffer, index, index) -> (vector<8xf32>)
+    %x1 = func.call @ggml_hrx_mmq8_input8_at(%input, %x_span, %kt1) : (buffer, index, index) -> (vector<8xf32>)
+    %n0, %n1 = func.call @ggml_hrx_hc_pair_norm8_reg(%x0, %x1, %invr, %gamma, %kk) : (vector<8xf32>, vector<8xf32>, vector<4xf32>, buffer, index) -> (vector<8xf32>, vector<8xf32>)
+    scf.if %down {
+      %h0 = vector.fptrunc %n0 : vector<8xf32> to vector<8xf16>
+      %h1 = vector.fptrunc %n1 : vector<8xf32> to vector<8xf16>
+      vector.store %h0, %x_view[%local, %k0] : vector<8xf16>, view<64x72xf16>
+      vector.store %h1, %x_view[%local, %k1] : vector<8xf16>, view<64x72xf16>
+    }
+    kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+    %bn = index.div %k, %c32 : index
+    %next = scf.for %i = [%c0 to %c2 step %c1](%z = %p : vector<8x8xf32>) -> (vector<8x8xf32>) unroll schedule(linear) {
+      %block = index.add %bn, %i : index
+      %at = index.madd %block, %c17, %wbase : index
+      %d, %q0, %q1 = scf.if %down -> (i16, vector<8xi16>, vector<8xi16>) {
+        %dd, %a, %b = func.call @ggml_hrx_mmq8_block_at(%weight, %w_span, %at) : (buffer, index, index) -> (i16, vector<8xi16>, vector<8xi16>)
+        scf.yield %dd, %a, %b : i16, vector<8xi16>, vector<8xi16>
+      } else {
+        %di, %ia, %ib = func.call @ggml_hrx_mmq8_block_at(%inject, %wi_span, %at) : (buffer, index, index) -> (i16, vector<8xi16>, vector<8xi16>)
+        scf.yield %di, %ia, %ib : i16, vector<8xi16>, vector<8xi16>
+      }
+      %v0, %v1, %v2, %v3 = template.apply<@ggml.q8_0.decode32_f16>(%d, %q0, %q1) : (i16, vector<8xi16>, vector<8xi16>) -> (vector<8xf16>, vector<8xf16>, vector<8xf16>, vector<8xf16>)
+      %lo = vector.concat<0> %v0, %v1 : vector<8xf16>, vector<8xf16> -> vector<16xf16>
+      %hi = vector.concat<0> %v2, %v3 : vector<8xf16>, vector<8xf16> -> vector<16xf16>
+      %own = vector.concat<0> %lo, %hi : vector<16xf16>, vector<16xf16> -> vector<32xf16>
+      // Each lane needs the same weight rows in both halves of a wave.
+      %peer, %ok = kernel.subgroup.shuffle<xor> %own, %exchange, %width : vector<32xf16>, i32, i32
+      %wa = scf.select %first, %own, %peer : vector<32xf16>
+      %wb = scf.select %first, %peer, %own : vector<32xf16>
+      %base = index.mul %i, %c32 : index
+      %tile2 = scf.for %j = [%c0 to %c2 step %c1](%u = %z : vector<8x8xf32>) -> (vector<8x8xf32>) unroll schedule(linear) {
+        %off = index.mul %j, %c16 : index
+        %kh = index.add %base, %off : index
+        %va = vector.slice %wa[%off] : vector<32xf16> -> vector<16xf16>
+        %vb = vector.slice %wb[%off] : vector<32xf16> -> vector<16xf16>
+        %ra = vector.fragment<rhs> %va shape [%c16, %c16] : vector<16xf16>
+        %rb = vector.fragment<rhs> %vb shape [%c16, %c16] : vector<16xf16>
+        %upd = scf.for %f = [%c0 to %c4 step %c1](%m = %u : vector<8x8xf32>) -> (vector<8x8xf32>) unroll schedule(linear) {
+          %row = index.mul %f, %c16 : index
+          %lhs = vector.fragment.load<lhs> %x_view[%row, %kh] shape [%c16, %c16] : view<64x72xf16> -> vector<16xf16>
+          %a0 = index.mul %f, %c2 : index
+          %a1 = index.add %a0, %c1 : index
+          %ma = vector.extract %m[%a0] : vector<8x8xf32> -> vector<8xf32>
+          %mb = vector.extract %m[%a1] : vector<8x8xf32> -> vector<8xf32>
+          %ma_init = vector.fragment<init> %ma shape [%c16, %c16] : vector<8xf32>
+          %mb_init = vector.fragment<init> %mb shape [%c16, %c16] : vector<8xf32>
+          %na = vector.mma %lhs, %ra, %ma_init : vector<16xf16>, vector<16xf16>, vector<8xf32>
+          %nb = vector.mma %lhs, %rb, %mb_init : vector<16xf16>, vector<16xf16>, vector<8xf32>
+          %ua = vector.insert %na into %m[%a0] : vector<8xf32>, vector<8x8xf32>
+          %ub = vector.insert %nb into %ua[%a1] : vector<8xf32>, vector<8x8xf32>
+          scf.yield %ub : vector<8x8xf32>
+        }
+        scf.yield %upd : vector<8x8xf32>
+      }
+      scf.yield %tile2 : vector<8x8xf32>
+    }
+    kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+    scf.yield %next : vector<8x8xf32>
+  }
+  %row0 = index.mul %wave, %c32 : index
+  %row1 = index.add %row0, %c16 : index
+  %span = index.mul %n_cols, %c4 : index
+  scf.for %l = [%c0 to %c4 step %c1] unroll {
+    %cc = index.madd %l, %c16, %col0 : index
+    %ix = index.mul %l, %c2 : index
+    %iy = index.add %ix, %c1 : index
+    %aa = vector.extract %acc[%ix] : vector<8x8xf32> -> vector<8xf32>
+    %ab = vector.extract %acc[%iy] : vector<8x8xf32> -> vector<8xf32>
+    scf.if %down {
+      func.call @ggml_hrx_hc_stage(%dst, %cc, %n_cols, %row0, %aa, %scale) : (buffer, index, index, index, vector<8xf32>, f32)
+      func.call @ggml_hrx_hc_stage(%dst, %cc, %n_cols, %row1, %ab, %scale) : (buffer, index, index, index, vector<8xf32>, f32)
+    } else {
+      func.call @ggml_hrx_mm_wmma_store(%dst_inject, %span, %c0, %c4, %cc, %n_cols, %c0, %c4, %aa) : (buffer, index, index, index, index, index, index, index, vector<8xf32>)
+    }
+  }
+  kernel.return
+}
+
 // Same as ggml_mul_mat_wmma_q8_0 with 128 input columns for each workgroup. The weights are read fewer times.
 func.def inline @ggml_hrx_mmq8_wide(%k_size_in: index, %n_rows_in: index, %n_cols_in: index, %ne12_in: index, %r2_in: index, %r3_in: index, %w_s1_in: index, %w_s2_in: index, %w_s3_in: index, %w_span_in: index, %x_s1_in: index, %x_s2_in: index, %x_s3_in: index, %x_span_in: index, %weight_noalias: buffer, %input_noalias: buffer, %w_stage: buffer, %x_stage: buffer) -> (vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, index, index, index, index) {
   // supports_mul_mat checks these ranges. The caller makes sure that K is at least 32.

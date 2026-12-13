@@ -1078,7 +1078,9 @@ int ggml_hrx_fuse_dsv4_hc_deferred(ggml_backend_hrx_context * ctx, const ggml_cg
     const bool ragged = nt % 128 != 0;
     ggml_hrx_kernel_desc pair;
     pair.file = "matmul/q8_hc_pair_deferred.loom";
-    pair.symbol = "ggml_mul_mat_wmma_q8_hc_pair_invrms_reg";
+    // gfx1151, Qwen4, 78 pairs at 4096 tokens: 136 ms with one group per 64 tokens vs 171 ms with two.
+    // At 932 tokens the times were within 1 ms. Keep two groups for short prompts.
+    pair.symbol = nt >= 2048 ? "ggml_mul_mat_wmma_q8_hc_pair_invrms_wide" : "ggml_mul_mat_wmma_q8_hc_pair_invrms_reg";
     pair.libs = {"motifs/common.loom", "motifs/float.loom", "motifs/q8_0.loom", "motifs/wmma.loom",
                  "matmul/lib/mm_core.loom", "matmul/lib/mm_wmma.loom"};
     ggml_hrx_kernel_desc up;
