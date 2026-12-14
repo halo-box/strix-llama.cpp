@@ -1,4 +1,6 @@
-// Shared-expert SwiGLU of two Q8_0 projections of one F32 input: silu(gate) * up, without the gate and up outputs.
+config.decl @ggml.shexp.out16 : %v: index where [range(%v, 0, 1)]
+
+// Shared-expert SwiGLU of two Q8_0 projections of one F32 or F16 input: silu(gate) * up, without the gate and up outputs.
 // A workgroup computes the 256 x 128 tile of ggml_mul_mat_wmma_q8_0_r256 for the gate weight, then for the up weight, with the
 // sums of ggml_mul_mat_wmma_q8_0. Then each value takes the F32 ops of ggml_swiglu_f32_rows. gate and up have the same strides.
 
@@ -94,13 +96,42 @@ kernel.def target(@ggml_wave32) export("ggml_mul_mat_wmma_q8_glu_r256") @ggml_mu
   %out_col3 = index.add %tile_col0, %col3 : index
   %out_row0 = index.add %tile_row0, %row0 : index
   %out_row1 = index.add %tile_row0, %row1 : index
-  func.call @ggml_hrx_mm_wmma_store(%dst_noalias, %d_span, %c0, %d_s1, %out_col0, %n_cols, %out_row0, %n_rows, %r00) : (buffer, index, index, index, index, index, index, index, vector<8xf32>)
-  func.call @ggml_hrx_mm_wmma_store(%dst_noalias, %d_span, %c0, %d_s1, %out_col0, %n_cols, %out_row1, %n_rows, %r01) : (buffer, index, index, index, index, index, index, index, vector<8xf32>)
-  func.call @ggml_hrx_mm_wmma_store(%dst_noalias, %d_span, %c0, %d_s1, %out_col1, %n_cols, %out_row0, %n_rows, %r10) : (buffer, index, index, index, index, index, index, index, vector<8xf32>)
-  func.call @ggml_hrx_mm_wmma_store(%dst_noalias, %d_span, %c0, %d_s1, %out_col1, %n_cols, %out_row1, %n_rows, %r11) : (buffer, index, index, index, index, index, index, index, vector<8xf32>)
-  func.call @ggml_hrx_mm_wmma_store(%dst_noalias, %d_span, %c0, %d_s1, %out_col2, %n_cols, %out_row0, %n_rows, %r20) : (buffer, index, index, index, index, index, index, index, vector<8xf32>)
-  func.call @ggml_hrx_mm_wmma_store(%dst_noalias, %d_span, %c0, %d_s1, %out_col2, %n_cols, %out_row1, %n_rows, %r21) : (buffer, index, index, index, index, index, index, index, vector<8xf32>)
-  func.call @ggml_hrx_mm_wmma_store(%dst_noalias, %d_span, %c0, %d_s1, %out_col3, %n_cols, %out_row0, %n_rows, %r30) : (buffer, index, index, index, index, index, index, index, vector<8xf32>)
-  func.call @ggml_hrx_mm_wmma_store(%dst_noalias, %d_span, %c0, %d_s1, %out_col3, %n_cols, %out_row1, %n_rows, %r31) : (buffer, index, index, index, index, index, index, index, vector<8xf32>)
+  %mode = config.get @ggml.shexp.out16 : index
+  %half = index.cmp ne, %mode, %c0 : index
+  scf.if %half {
+    %c1 = index.constant 1 : index
+    %two = index.constant 2 : offset
+    %stride = index.constant 512 : index
+    %layout = encoding.layout.strided [%stride, %c1] : encoding<layout>
+    %top = index.mul %tile_col0, %d_s1 : index
+    %tile = index.add %top, %tile_row0 : index
+    %offset = index.scale %tile, %two : index, offset -> offset
+    %view = buffer.view %dst_noalias[%offset] : buffer -> view<128x256xf16, %layout>
+    %h00 = vector.fptrunc %r00 : vector<8xf32> to vector<8xf16>
+    vector.fragment.store<result> %h00, %view[%col0, %row0] shape [%c16, %c16] : vector<8xf16>, view<128x256xf16, %layout>
+    %h01 = vector.fptrunc %r01 : vector<8xf32> to vector<8xf16>
+    vector.fragment.store<result> %h01, %view[%col0, %row1] shape [%c16, %c16] : vector<8xf16>, view<128x256xf16, %layout>
+    %h10 = vector.fptrunc %r10 : vector<8xf32> to vector<8xf16>
+    vector.fragment.store<result> %h10, %view[%col1, %row0] shape [%c16, %c16] : vector<8xf16>, view<128x256xf16, %layout>
+    %h11 = vector.fptrunc %r11 : vector<8xf32> to vector<8xf16>
+    vector.fragment.store<result> %h11, %view[%col1, %row1] shape [%c16, %c16] : vector<8xf16>, view<128x256xf16, %layout>
+    %h20 = vector.fptrunc %r20 : vector<8xf32> to vector<8xf16>
+    vector.fragment.store<result> %h20, %view[%col2, %row0] shape [%c16, %c16] : vector<8xf16>, view<128x256xf16, %layout>
+    %h21 = vector.fptrunc %r21 : vector<8xf32> to vector<8xf16>
+    vector.fragment.store<result> %h21, %view[%col2, %row1] shape [%c16, %c16] : vector<8xf16>, view<128x256xf16, %layout>
+    %h30 = vector.fptrunc %r30 : vector<8xf32> to vector<8xf16>
+    vector.fragment.store<result> %h30, %view[%col3, %row0] shape [%c16, %c16] : vector<8xf16>, view<128x256xf16, %layout>
+    %h31 = vector.fptrunc %r31 : vector<8xf32> to vector<8xf16>
+    vector.fragment.store<result> %h31, %view[%col3, %row1] shape [%c16, %c16] : vector<8xf16>, view<128x256xf16, %layout>
+  } else {
+    func.call @ggml_hrx_mm_wmma_store(%dst_noalias, %d_span, %c0, %d_s1, %out_col0, %n_cols, %out_row0, %n_rows, %r00) : (buffer, index, index, index, index, index, index, index, vector<8xf32>)
+    func.call @ggml_hrx_mm_wmma_store(%dst_noalias, %d_span, %c0, %d_s1, %out_col0, %n_cols, %out_row1, %n_rows, %r01) : (buffer, index, index, index, index, index, index, index, vector<8xf32>)
+    func.call @ggml_hrx_mm_wmma_store(%dst_noalias, %d_span, %c0, %d_s1, %out_col1, %n_cols, %out_row0, %n_rows, %r10) : (buffer, index, index, index, index, index, index, index, vector<8xf32>)
+    func.call @ggml_hrx_mm_wmma_store(%dst_noalias, %d_span, %c0, %d_s1, %out_col1, %n_cols, %out_row1, %n_rows, %r11) : (buffer, index, index, index, index, index, index, index, vector<8xf32>)
+    func.call @ggml_hrx_mm_wmma_store(%dst_noalias, %d_span, %c0, %d_s1, %out_col2, %n_cols, %out_row0, %n_rows, %r20) : (buffer, index, index, index, index, index, index, index, vector<8xf32>)
+    func.call @ggml_hrx_mm_wmma_store(%dst_noalias, %d_span, %c0, %d_s1, %out_col2, %n_cols, %out_row1, %n_rows, %r21) : (buffer, index, index, index, index, index, index, index, vector<8xf32>)
+    func.call @ggml_hrx_mm_wmma_store(%dst_noalias, %d_span, %c0, %d_s1, %out_col3, %n_cols, %out_row0, %n_rows, %r30) : (buffer, index, index, index, index, index, index, index, vector<8xf32>)
+    func.call @ggml_hrx_mm_wmma_store(%dst_noalias, %d_span, %c0, %d_s1, %out_col3, %n_cols, %out_row1, %n_rows, %r31) : (buffer, index, index, index, index, index, index, index, vector<8xf32>)
+  }
   kernel.return
 }

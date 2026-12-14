@@ -2749,12 +2749,32 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_ffn(ggml_tensor * cur, co
     ggml_tensor * shexp_act = nullptr;
     if (model.layers[il].ffn_up_shexp != nullptr && model.layers[il].ffn_gate_shexp != nullptr &&
             !(il >= 0 && hparams.swiglu_clamp_shexp[il] > 1e-6f)) {
-        ggml_tensor * up = build_lora_mm(model.layers[il].ffn_up_shexp, cur, model.layers[il].ffn_up_shexp_s);
+        const auto & layer = model.layers[il];
+        static const bool stage_glu = [] {
+            const char * glu = getenv("GGML_HRX_SHEXP_GLU");
+            const char * mode = getenv("GGML_HRX_Q8_PREFILL_STAGE");
+            return glu && strcmp(glu, "1") == 0 && mode && strcmp(mode, "f16") == 0;
+        }();
+        // gfx1151, Qwen4 at 4096 tokens: the shared GLU and down projection took 51 ms vs 64 ms with separate staging.
+        const bool stage = stage_glu && layer.ffn_down_shexp && n_tokens >= 512 && n_tokens <= 32768 && n_tokens % 128 == 0 &&
+            cur->type == GGML_TYPE_F32 && ggml_is_matrix(cur) && ggml_is_contiguous(cur) && cur->ne[0] == 2048 && cur->ne[1] == n_tokens &&
+            loras->empty() && !layer.ffn_up_shexp_s && !layer.ffn_gate_shexp_s && !layer.ffn_down_shexp_s &&
+            ggml_are_same_shape(layer.ffn_up_shexp, layer.ffn_gate_shexp) && layer.ffn_up_shexp->ne[1] == 512 &&
+            layer.ffn_down_shexp->ne[0] == 512 && layer.ffn_down_shexp->ne[1] == 2048 && layer.ffn_up_shexp->type == GGML_TYPE_Q8_0 &&
+            layer.ffn_gate_shexp->type == GGML_TYPE_Q8_0 && layer.ffn_down_shexp->type == GGML_TYPE_Q8_0 &&
+            qwen4exp_gdn_panel_q8_enabled(layer.ffn_up_shexp) && qwen4exp_gdn_panel_q8_enabled(layer.ffn_gate_shexp) &&
+            qwen4exp_gdn_panel_q8_enabled(layer.ffn_down_shexp);
+        ggml_tensor * input = stage ? ggml_cast(ctx0, cur, GGML_TYPE_F16) : cur;
+        ggml_tensor * up = build_lora_mm(layer.ffn_up_shexp, input, layer.ffn_up_shexp_s);
         cb(up, "ffn_up", il);
-        ggml_tensor * gate = build_lora_mm(model.layers[il].ffn_gate_shexp, cur, model.layers[il].ffn_gate_shexp_s);
+        ggml_tensor * gate = build_lora_mm(layer.ffn_gate_shexp, input, layer.ffn_gate_shexp_s);
         cb(gate, "ffn_gate", il);
         shexp_act = ggml_swiglu_split(ctx0, gate, up);
         cb(shexp_act, "ffn_swiglu", il);
+        if (stage) {
+            // Keep the GLU destination separate from the staged input. The down projection reads it before the next layer.
+            shexp_act = ggml_cpy(ctx0, shexp_act, pad_buf(&shexp_buf, 512, n_tokens, "ffn_swiglu-stage"));
+        }
         ggml_build_forward_expand(gf, shexp_act);
     }
 

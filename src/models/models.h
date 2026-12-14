@@ -3022,6 +3022,7 @@ struct llama_model_qwen4exp : public llama_model_base {
         // first node, so per-layer buffers would all stay resident (2.8 GB of Flash-Next's 5.3 GB compute buffer at ub 2048)
         ggml_tensor * hc_xn_pad_buf    = nullptr;
         ggml_tensor * gdn_norm_pad_buf = nullptr;
+        ggml_tensor * shexp_buf        = nullptr;
         ggml_tensor * pad_buf(ggml_tensor ** slot, int64_t ne0, int64_t ne1, const char * name);
 
         // one conv history per cache tensor: delta-net and PLE each have their own

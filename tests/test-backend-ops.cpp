@@ -5292,20 +5292,23 @@ struct test_hc_f32_consumer : public test_case {
 // ggml-hrx runs the three nodes as one kernel with GGML_HRX_SHEXP_GLU=1.
 struct test_shexp_glu : public test_case {
     const int tokens;
+    const bool stage;
 
-    test_shexp_glu(int tokens) : tokens(tokens) {}
+    test_shexp_glu(int tokens, bool stage = false) : tokens(tokens), stage(stage) {}
     std::string op_desc(ggml_tensor *) override { return "SHEXP_GLU"; }
-    std::string vars() override { return VARS_TO_STR1(tokens); }
+    std::string vars() override { return VARS_TO_STR2(tokens, stage); }
     bool run_whole_graph() override { return true; }
     double max_nmse_err() override { return 5e-4; }
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
         auto * x  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 2048, tokens);
+        if (stage) { x = ggml_cast(ctx, x, GGML_TYPE_F16); }
         auto * wu = ggml_new_tensor_2d(ctx, GGML_TYPE_Q8_0, 2048, 512);
         auto * wg = ggml_new_tensor_2d(ctx, GGML_TYPE_Q8_0, 2048, 512);
         auto * up   = ggml_mul_mat(ctx, wu, x);
         auto * gate = ggml_mul_mat(ctx, wg, x);
-        return ggml_swiglu_split(ctx, gate, up);
+        auto * act = ggml_swiglu_split(ctx, gate, up);
+        return stage ? ggml_cpy(ctx, act, ggml_new_tensor_2d(ctx, GGML_TYPE_F16, 512, tokens)) : act;
     }
 };
 
@@ -17044,6 +17047,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
 
     for (int tokens : {512, 1000, 4096}) {
         test_cases.emplace_back(new test_shexp_glu(tokens));
+        if (tokens % 128 == 0) { test_cases.emplace_back(new test_shexp_glu(tokens, true)); }
     }
     for (int tokens : {1, 2, 4096}) {
         test_cases.emplace_back(new test_attn_gate_rows(tokens));
