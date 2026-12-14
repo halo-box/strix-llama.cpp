@@ -226,6 +226,83 @@ kernel.def target(@ggml_wave32) export("ggml_mul_mat_wmma_q8_0") @ggml_mul_mat_w
   kernel.return
 }
 
+// One wave computes a 16 x 16 tile. The last wave writes the four injection rows.
+kernel.def target(@ggml_wave32) export("ggml_mul_mat_wmma_q8_hc_pair_s16") @ggml_mul_mat_wmma_q8_hc_pair_s16(%n_rows: index, %n_cols: index, %n_batch: index) {
+  %one = index.constant 1 : index
+  %waves = index.constant 17 : index
+  %size = index.constant 32 : index
+  kernel.launch.config workgroups(%waves, %one, %one) workgroup_size(%size, %one, %one) : index
+} launch(%n_cols_in: index, %weight: buffer, %inject: buffer, %input: buffer, %dst: buffer, %dst_inject: buffer) {
+  %n_cols = index.assume %n_cols_in [range(%n_cols_in, 9, 16)] : index
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c2 = index.constant 2 : index
+  %c4 = index.constant 4 : index
+  %c8 = index.constant 8 : index
+  %c16 = index.constant 16 : index
+  %c17 = index.constant 17 : index
+  %c32 = index.constant 32 : index
+  %c256 = index.constant 256 : index
+  %stride = index.constant 4352 : index
+  %k = index.constant 8192 : index
+  %wi_span = index.constant 17408 : index
+  %wd_span = index.constant 1114112 : index
+  %tile = kernel.workgroup.id<x> : index
+  %lane = kernel.subgroup.lane.id : index
+  %id = index.rem %lane, %c16 : index
+  %down = index.cmp ult, %tile, %c16 : index
+  %row0 = index.mul %tile, %c16 : index
+  %row = index.add %row0, %id : index
+  %inj = index.rem %id, %c4 : index
+  %r = scf.select %down, %row, %inj : index
+  %w = scf.select %down, %weight, %inject : buffer
+  %span = scf.select %down, %wd_span, %wi_span : index
+  %wbase = index.mul %r, %stride : index
+  %last = index.sub %n_cols, %c1 : index
+  %col = index.min %id, %last : index
+  %xbase = index.mul %col, %k : index
+  %xspan = index.mul %n_cols, %k : index
+  %init = template.apply<@ggml.mma.zero_acc>() : () -> (vector<8xf32>)
+  %acc = scf.for %b = [%c0 to %c256 step %c1](%a = %init : vector<8xf32>) -> (vector<8xf32>) pipeline(%c2) {
+    %at = index.madd %b, %c17, %wbase : index
+    %d, %q0, %q1 = func.call @ggml_hrx_mmq8_block_at(%w, %span, %at) : (buffer, index, index) -> (i16, vector<8xi16>, vector<8xi16>)
+    %v0, %v1, %v2, %v3 = template.apply<@ggml.q8_0.decode32_f16>(%d, %q0, %q1) : (i16, vector<8xi16>, vector<8xi16>) -> (vector<8xf16>, vector<8xf16>, vector<8xf16>, vector<8xf16>)
+    %lo = vector.concat<0> %v0, %v1 : vector<8xf16>, vector<8xf16> -> vector<16xf16>
+    %hi = vector.concat<0> %v2, %v3 : vector<8xf16>, vector<8xf16> -> vector<16xf16>
+    %off0 = index.madd %b, %c32, %xbase : index
+    %x0 = func.call @ggml_hrx_mmq8_input8_at(%input, %xspan, %off0) : (buffer, index, index) -> (vector<8xf32>)
+    %h0 = vector.fptrunc %x0 : vector<8xf32> to vector<8xf16>
+    %off1 = index.add %off0, %c8 : index
+    %x1 = func.call @ggml_hrx_mmq8_input8_at(%input, %xspan, %off1) : (buffer, index, index) -> (vector<8xf32>)
+    %h1 = vector.fptrunc %x1 : vector<8xf32> to vector<8xf16>
+    %off2 = index.add %off1, %c8 : index
+    %x2 = func.call @ggml_hrx_mmq8_input8_at(%input, %xspan, %off2) : (buffer, index, index) -> (vector<8xf32>)
+    %h2 = vector.fptrunc %x2 : vector<8xf32> to vector<8xf16>
+    %off3 = index.add %off2, %c8 : index
+    %x3 = func.call @ggml_hrx_mmq8_input8_at(%input, %xspan, %off3) : (buffer, index, index) -> (vector<8xf32>)
+    %h3 = vector.fptrunc %x3 : vector<8xf32> to vector<8xf16>
+    %xv0 = vector.concat<0> %h0, %h1 : vector<8xf16>, vector<8xf16> -> vector<16xf16>
+    %lhs0 = vector.fragment<lhs> %xv0 shape [%c16, %c16] : vector<16xf16>
+    %rhs0 = vector.fragment<rhs> %lo shape [%c16, %c16] : vector<16xf16>
+    %prev0 = vector.fragment<init> %a shape [%c16, %c16] : vector<8xf32>
+    %mid = vector.mma %lhs0, %rhs0, %prev0 : vector<16xf16>, vector<16xf16>, vector<8xf32>
+    %xv2 = vector.concat<0> %h2, %h3 : vector<8xf16>, vector<8xf16> -> vector<16xf16>
+    %lhs2 = vector.fragment<lhs> %xv2 shape [%c16, %c16] : vector<16xf16>
+    %rhs2 = vector.fragment<rhs> %hi shape [%c16, %c16] : vector<16xf16>
+    %prev2 = vector.fragment<init> %mid shape [%c16, %c16] : vector<8xf32>
+    %next = vector.mma %lhs2, %rhs2, %prev2 : vector<16xf16>, vector<16xf16>, vector<8xf32>
+    scf.yield %next : vector<8xf32>
+  }
+  scf.if %down {
+    %dspan = index.mul %n_cols, %c256 : index
+    func.call @ggml_hrx_mm_wmma_store(%dst, %dspan, %c0, %c256, %c0, %n_cols, %row0, %c256, %acc) : (buffer, index, index, index, index, index, index, index, vector<8xf32>) -> ()
+  } else {
+    %ispan = index.mul %n_cols, %c4 : index
+    func.call @ggml_hrx_mm_wmma_store(%dst_inject, %ispan, %c0, %c4, %c0, %n_cols, %c0, %c4, %acc) : (buffer, index, index, index, index, index, index, index, vector<8xf32>) -> ()
+  }
+  kernel.return
+}
+
 // Split inject tokens over the down workgroups. Both projections use the same LDS input.
 kernel.def target(@ggml_wave32) export("ggml_mul_mat_wmma_q8_hc_pair") @ggml_mul_mat_wmma_q8_hc_pair(%n_rows: index, %n_cols: index, %n_batch: index) {
   %one = index.constant 1 : index

@@ -925,8 +925,10 @@ static bool ggml_hrx_hc_q8_pair_mat(const ggml_hrx_device_context * dev, const g
     }
     const ggml_tensor * w = y->src[0];
     const ggml_tensor * x = y->src[1];
+    // gfx1151, Qwen4 at the 13-token checkpoint: 80 pairs took 6.57 ms vs 18.39 ms separately. Use one wave per tile up to 16 columns.
+    const bool narrow = x->ne[1] >= 9 && x->ne[1] <= 16;
     if (w->type != GGML_TYPE_Q8_0 || w->ne[0] != 8192 || w->ne[1] != rows ||
-        x->type != GGML_TYPE_F32 || y->type != GGML_TYPE_F32 || x->ne[1] < 256 || x->ne[1] > 32768 ||
+        x->type != GGML_TYPE_F32 || y->type != GGML_TYPE_F32 || (!narrow && x->ne[1] < 256) || x->ne[1] > 32768 ||
         x->ne[1] <= dev->tune->mul_mat_vec[GGML_TYPE_Q8_0].max_cols ||
         ggml_get_op_params_i32(y, 1) == GGML_HINT_EXACT_BATCH ||
         !ggml_is_matrix(w) || !ggml_is_matrix(x) || !ggml_is_matrix(y) ||
@@ -976,7 +978,7 @@ int ggml_hrx_fuse_mul_mat_hc_q8_pair(ggml_backend_hrx_context * ctx, const ggml_
     }
     ggml_hrx_kernel_desc desc;
     desc.file   = "matmul/mul_mat_wmma_q8_0.loom";
-    desc.symbol = "ggml_mul_mat_wmma_q8_hc_pair";
+    desc.symbol = down->ne[1] <= 16 ? "ggml_mul_mat_wmma_q8_hc_pair_s16" : "ggml_mul_mat_wmma_q8_hc_pair";
     desc.libs   = ggml_hrx_mul_mat_libs;
     desc.libs.push_back("matmul/lib/mm_wmma.loom");
     desc.libs.push_back("motifs/wmma.loom");
