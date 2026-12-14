@@ -110,6 +110,7 @@ static void ggml_hrx_rank_bitmap_cpu(ggml_tensor * dst, int ith, int nth, void *
     const auto * score = dst->src[0];
     const auto * map = dst->src[1];
     const auto * mask = dst->src[2];
+    const auto * bias = dst->src[3];
     const bool visible = dst->op_params[rank_bitmap_visible_slot] != 0;
     const int64_t cells = map->ne[0];
     const int64_t words = cells/32;
@@ -118,9 +119,14 @@ static void ggml_hrx_rank_bitmap_cpu(ggml_tensor * dst, int ith, int nth, void *
     std::vector<std::pair<uint32_t, uint32_t>> ranks(cells);
     for (int64_t q = ith; q < dst->ne[1]; q += nth) {
         const auto * row = reinterpret_cast<const float *>(static_cast<const char *>(score->data) + q*score->nb[1]);
+        const auto * add = bias ? static_cast<const float *>(bias->data) + q*score->ne[0] : nullptr;
         const auto * m = reinterpret_cast<const ggml_fp16_t *>(static_cast<const char *>(mask->data) + q*mask->nb[1]);
         for (int64_t x = 0; x < cells; ++x) {
-            const float s = ids[x] >= 0 && ids[x] < score->ne[0] ? row[ids[x]] : 0.0f;
+            const bool valid = ids[x] >= 0 && ids[x] < score->ne[0];
+            float s = valid ? row[ids[x]] : 0.0f;
+            if (valid && add) {
+                s += add[ids[x]];
+            }
             const float z = s + ggml_fp16_to_fp32(m[x]);
             uint32_t bits = 0;
             if (z != 0.0f) {
@@ -142,8 +148,17 @@ static void ggml_hrx_rank_bitmap_cpu(ggml_tensor * dst, int ith, int nth, void *
 }
 
 ggml_tensor * ggml_hrx_qsa_rank_bitmap(ggml_context * ctx, ggml_tensor * score, ggml_tensor * map, ggml_tensor * mask, bool visible) {
-    ggml_tensor * args[] = { score, map, mask };
-    auto * op = ggml_custom_4d(ctx, GGML_TYPE_I32, map->ne[0]/32, score->ne[1], 1, 1, args, 3,
+    ggml_tensor * bias = nullptr;
+    // Keep the block add before the cell mask. Do not remove an in-place write or a requested output.
+    if (score->op == GGML_OP_ADD && !score->view_src && !(score->flags & GGML_TENSOR_FLAG_OUTPUT) &&
+        score->type == GGML_TYPE_F32 && score->src[0]->type == GGML_TYPE_F32 &&
+        score->src[1]->type == GGML_TYPE_F32 && ggml_are_same_shape(score->src[0], score->src[1]) &&
+        ggml_is_contiguous(score->src[0]) && ggml_is_contiguous(score->src[1])) {
+        bias = score->src[1];
+        score = score->src[0];
+    }
+    ggml_tensor * args[] = { score, map, mask, bias };
+    auto * op = ggml_custom_4d(ctx, GGML_TYPE_I32, map->ne[0]/32, score->ne[1], 1, 1, args, bias ? 4 : 3,
             ggml_hrx_rank_bitmap_cpu, GGML_N_TASKS_MAX, nullptr);
     op->op_params[rank_bitmap_tag_slot] = rank_bitmap_tag;
     op->op_params[rank_bitmap_visible_slot] = visible;
@@ -158,7 +173,9 @@ bool ggml_hrx_supports_qsa_rank_bitmap(const ggml_hrx_device_context * dev, cons
     const auto * score = op->src[0];
     const auto * map = op->src[1];
     const auto * mask = op->src[2];
+    const auto * bias = op->src[3];
     return score && map && mask && score->type == GGML_TYPE_F32 && map->type == GGML_TYPE_I32 &&
+           (!bias || (bias->type == GGML_TYPE_F32 && ggml_is_contiguous(bias) && ggml_are_same_shape(score, bias))) &&
            mask->type == GGML_TYPE_F16 && op->type == GGML_TYPE_I32 && ggml_is_vector(map) &&
            ggml_is_matrix(score) && ggml_is_matrix(mask) && ggml_is_matrix(op) &&
            ggml_is_contiguous(score) && ggml_is_contiguous(map) && ggml_is_contiguous(mask) && ggml_is_contiguous(op) &&
@@ -175,6 +192,7 @@ bool ggml_hrx_op_qsa_rank_bitmap(ggml_backend_hrx_context * ctx, const ggml_tens
     const auto * score = node->src[0];
     const auto * map = node->src[1];
     const auto * mask = node->src[2];
+    const auto * bias = node->src[3];
     const int64_t cells = map->ne[0];
     const int64_t cap = cells <= 8192 ? 2048 : cells <= 16384 ? 4096 : cells <= 32768 ? 8192 : 12288;
     ggml_hrx_kernel_desc desc;
@@ -182,6 +200,7 @@ bool ggml_hrx_op_qsa_rank_bitmap(ggml_backend_hrx_context * ctx, const ggml_tens
     desc.symbol = "ggml_qsa_rank_bitmap";
     static const char * sample = std::getenv("GGML_HRX_QSA_RANK_SAMPLE");
     desc.config = {
+        { "ggml.qsa_rank.bias", bias ? "1" : "0" },
         { "ggml.qsa_rank.groups", std::to_string(cap) },
         { "ggml.qsa_rank.wg", cells <= 16384 ? "256" : "512" },
         { "ggml.qsa_rank.visible", node->op_params[rank_bitmap_visible_slot] ? "1" : "0" },
@@ -189,7 +208,7 @@ bool ggml_hrx_op_qsa_rank_bitmap(ggml_backend_hrx_context * ctx, const ggml_tens
     };
     return ggml_hrx_dispatch(ctx, ggml_hrx_get_kernel(ctx->device, desc), { score->ne[1] },
         { cells, score->ne[0], ggml_nelements(score), ggml_nelements(mask), ggml_nelements(node) },
-        { score, map, mask, node });
+        { score, map, mask, bias ? bias : score, node });
 }
 
 static constexpr int visibility_tag = 0x51535649;

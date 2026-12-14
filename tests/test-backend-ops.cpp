@@ -12586,14 +12586,15 @@ struct test_topk_qsa : public test_case {
     }
 
     std::string vars() override {
-        return VARS_TO_STR6(n_blocks, n_kv, n_tps, n_stream, width, tied);
+        return VARS_TO_STR6(n_blocks, n_kv, n_tps, n_stream, width, tied) + (biased ? ",biased=1" : "");
     }
 
     using bitmap_fn = ggml_tensor * (*)(ggml_context *, ggml_tensor *, ggml_tensor *, ggml_tensor *, bool);
     const bitmap_fn bitmap;
     const bool tied;
-    test_topk_qsa(int64_t n_blocks = 512, int64_t n_kv = 2048, int64_t n_tps = 2, int64_t n_stream = 1, int width = 1500, bool tied = false, bitmap_fn bitmap = nullptr)
-        : n_blocks(n_blocks), n_kv(n_kv), n_tps(n_tps), n_stream(n_stream), width(width), bitmap(bitmap), tied(tied) {}
+    const bool biased;
+    test_topk_qsa(int64_t n_blocks = 512, int64_t n_kv = 2048, int64_t n_tps = 2, int64_t n_stream = 1, int width = 1500, bool tied = false, bitmap_fn bitmap = nullptr, bool biased = false)
+        : n_blocks(n_blocks), n_kv(n_kv), n_tps(n_tps), n_stream(n_stream), width(width), bitmap(bitmap), tied(tied), biased(biased) {}
 
     double max_err() override { return 0.0; }
     bool run_whole_graph() override { return true; }
@@ -12607,6 +12608,11 @@ struct test_topk_qsa : public test_case {
         ggml_set_name(kq_mask, "kq_mask");
 
         if (bitmap) {
+            if (biased) {
+                auto * bias = ggml_dup_tensor(ctx, score);
+                ggml_set_name(bias, "block_bias");
+                score = ggml_add(ctx, score, bias);
+            }
             out = bitmap(ctx, score, cell_blk, kq_mask, true);
             return out;
         }
@@ -12636,12 +12642,20 @@ struct test_topk_qsa : public test_case {
                 std::vector<ggml_fp16_t> data(ggml_nelements(t));
                 for (int64_t r = 0; r < ggml_nrows(t); r++) {
                     for (int64_t i = 0; i < n_kv; i++) {
-                        data[r * n_kv + i] = ggml_fp32_to_fp16(bitmap && i >= 2000 + r ? -INFINITY : (tied ? 0.0f : (float) i));
+                        data[r * n_kv + i] = ggml_fp32_to_fp16(bitmap && i >= (biased ? 4096 : 2000 + r) ? -INFINITY : (tied ? 0.0f : (float) i));
                     }
                 }
                 ggml_backend_tensor_set(t, data.data(), 0, data.size() * sizeof(ggml_fp16_t));
             } else {
-                init_tensor_uniform(t, 0.0f, bitmap ? 0.0f : 0.5f);
+                if (biased && strcmp(t->name, "block_bias") == 0) {
+                    std::vector<float> bias(ggml_nelements(t));
+                    for (int64_t r = 0; r < n_tps; ++r) {
+                        std::fill_n(bias.data() + r*n_blocks, r + 1, -1.0f);
+                    }
+                    ggml_backend_tensor_set(t, bias.data(), 0, bias.size()*sizeof(float));
+                } else {
+                    init_tensor_uniform(t, 0.0f, bitmap ? 0.0f : 0.5f);
+                }
             }
         }
     }
@@ -12652,9 +12666,10 @@ struct test_topk_qsa : public test_case {
             std::vector<uint32_t> words(n);
             ggml_backend_tensor_get(out, words.data(), 0, n*sizeof(uint32_t));
             for (int64_t row = 0; row < n_tps; ++row) {
-                const int64_t end = std::min<int64_t>(width, 2000 + row);
+                const int64_t begin = biased ? 4*(row + 1) : 0;
+                const int64_t end = biased ? begin + width : std::min<int64_t>(width, 2000 + row);
                 for (int64_t cell = 0; cell < n_kv; ++cell) {
-                    if (((words[(row*n_kv + cell)/32] >> (cell%32)) & 1u) != (cell < end)) {
+                    if (((words[(row*n_kv + cell)/32] >> (cell%32)) & 1u) != (cell >= begin && cell < end)) {
                         return 1.0;
                     }
                 }
@@ -16978,6 +16993,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         for (int cells : {4096, 4352, 7936}) {
             test_cases.emplace_back(new test_topk_qsa(cells / 4, cells, 128, 1, 2051, true, bitmap));
         }
+        test_cases.emplace_back(new test_topk_qsa(2048, 8192, 128, 1, 2051, true, bitmap, true));
     }
     auto visibility = hrx ? reinterpret_cast<test_qsa_visibility::make_fn>(
             ggml_backend_reg_get_proc_address(hrx, "ggml_backend_hrx_qsa_visibility")) : nullptr;

@@ -7,6 +7,8 @@ config.decl @ggml.qsa_rank.visible : %value: index where [range(%value, 0, 1)]
 
 config.decl @ggml.qsa_rank.sample : %value: index where [range(%value, 0, 1)]
 
+config.decl @ggml.qsa_rank.bias : %value: index where [range(%value, 0, 1)]
+
 target.decl @ggml_wave32
 
 func.def inline @ggml_hrx_top_k_key(%x: f32) -> (i32) {
@@ -36,7 +38,7 @@ func.def inline @ggml_top_k_weight_digit(%key: i32, %weight: i32, %mask: i32, %p
   func.return
 }
 
-func.def inline @ggml_qsa_read_score(%scores: view<[%span]xf32>, %span: index, %base: index, %blocks: index, %bid: i32) -> (f32) {
+func.def inline @ggml_qsa_read_score(%scores: view<[%span]xf32>, %block_bias: view<[%span]xf32>, %span: index, %base: index, %blocks: index, %bid: i32) -> (f32) {
   %zero = scalar.constant 0.0 : f32
   %c1 = index.constant 1 : index
   %b = index.cast %bid : i32 to index
@@ -46,11 +48,20 @@ func.def inline @ggml_qsa_read_score(%scores: view<[%span]xf32>, %span: index, %
   %ic = index.min %i0, %top : index
   %i = index.assume %ic [range(%ic, 0, 8388607), lt(%ic, %span)] : index
   %x = view.load %scores[%i] : view<[%span]xf32> -> f32
-  %value = scf.select %valid, %x, %zero : f32
+  %cfg = config.get @ggml.qsa_rank.bias : index
+  %enabled = index.cmp eq, %cfg, %c1 : index
+  %score = scf.if %enabled -> (f32) {
+    %bval = view.load %block_bias[%i] : view<[%span]xf32> -> f32
+    %sum = scalar.addf %x, %bval : f32
+    scf.yield %sum : f32
+  } else {
+    scf.yield %x : f32
+  }
+  %value = scf.select %valid, %score, %zero : f32
   func.return %value : f32
 }
 
-func.def inline @ggml_qsa_rank4(%scores: view<[%span]xf32>, %map: view<[%cells]xi32>, %mask: view<[%mask_span]xf16>,
+func.def inline @ggml_qsa_rank4(%scores: view<[%span]xf32>, %block_bias: view<[%span]xf32>, %map: view<[%cells]xi32>, %mask: view<[%mask_span]xf16>,
     %span: index, %cells: index, %mask_span: index, %base: index, %mask_base: index, %blocks: index, %group: index) -> (vector<4xi32>) {
   %c0 = index.constant 0 : index
   %c1 = index.constant 1 : index
@@ -73,14 +84,14 @@ func.def inline @ggml_qsa_rank4(%scores: view<[%span]xf32>, %map: view<[%cells]x
   %same12 = scalar.andi %same01, %same02 : i1
   %uniform = scalar.andi %same12, %same03 : i1
   %scores4 = scf.if %uniform -> (vector<4xf32>) {
-    %su = func.call @ggml_qsa_read_score(%scores, %span, %base, %blocks, %id0) : (view<[%span]xf32>, index, index, index, i32) -> (f32)
+    %su = func.call @ggml_qsa_read_score(%scores, %block_bias, %span, %base, %blocks, %id0) : (view<[%span]xf32>, view<[%span]xf32>, index, index, index, i32) -> (f32)
     %vu = vector.splat %su : vector<4xf32>
     scf.yield %vu : vector<4xf32>
   } else {
-    %s0 = func.call @ggml_qsa_read_score(%scores, %span, %base, %blocks, %id0) : (view<[%span]xf32>, index, index, index, i32) -> (f32)
-    %s1 = func.call @ggml_qsa_read_score(%scores, %span, %base, %blocks, %id1) : (view<[%span]xf32>, index, index, index, i32) -> (f32)
-    %s2 = func.call @ggml_qsa_read_score(%scores, %span, %base, %blocks, %id2) : (view<[%span]xf32>, index, index, index, i32) -> (f32)
-    %s3 = func.call @ggml_qsa_read_score(%scores, %span, %base, %blocks, %id3) : (view<[%span]xf32>, index, index, index, i32) -> (f32)
+    %s0 = func.call @ggml_qsa_read_score(%scores, %block_bias, %span, %base, %blocks, %id0) : (view<[%span]xf32>, view<[%span]xf32>, index, index, index, i32) -> (f32)
+    %s1 = func.call @ggml_qsa_read_score(%scores, %block_bias, %span, %base, %blocks, %id1) : (view<[%span]xf32>, view<[%span]xf32>, index, index, index, i32) -> (f32)
+    %s2 = func.call @ggml_qsa_read_score(%scores, %block_bias, %span, %base, %blocks, %id2) : (view<[%span]xf32>, view<[%span]xf32>, index, index, index, i32) -> (f32)
+    %s3 = func.call @ggml_qsa_read_score(%scores, %block_bias, %span, %base, %blocks, %id3) : (view<[%span]xf32>, view<[%span]xf32>, index, index, index, i32) -> (f32)
     %z = scalar.constant 0.0 : f32
     %v0 = vector.splat %z : vector<4xf32>
     %v1 = vector.insert %s0 into %v0[0] : f32, vector<4xf32>
@@ -168,7 +179,7 @@ kernel.def target(@ggml_wave32) export("ggml_qsa_rank_bitmap") @ggml_qsa_rank_bi
   %wg = config.get @ggml.qsa_rank.wg : index
   kernel.launch.config workgroups(%rows, %one, %one) workgroup_size(%wg, %one, %one) : index
 } launch(%cells_in: index, %blocks_in: index, %span_in: index, %mask_span_in: index, %dst_span_in: index,
-    %src: buffer, %map: buffer, %mask: buffer, %dst: buffer) {
+    %src: buffer, %map: buffer, %mask: buffer, %offsets: buffer, %dst: buffer) {
   %cells = index.assume %cells_in [range(%cells_in, 4096, 49152), multiple_of(%cells_in, 256)] : index
   %blocks = index.assume %blocks_in [range(%blocks_in, 1, 16384)] : index
   %span = index.assume %span_in [range(%span_in, 128, 8388608)] : index
@@ -211,6 +222,7 @@ kernel.def target(@ggml_wave32) export("ggml_qsa_rank_bitmap") @ggml_qsa_rank_bi
   %visible = index.cmp ne, %visible_config, %c0 : index
   %words = index.div %cells, %c32 : index
   %dst_base = index.mul %row, %words : index
+  %offset_view = buffer.view %offsets[%zero] : buffer -> view<[%span]xf32>
   %sv = buffer.view %src[%zero] : buffer -> view<[%span]xf32>
   %mv = buffer.view %map[%zero] : buffer -> view<[%cells]xi32>
   %bv = buffer.view %mask[%zero] : buffer -> view<[%mask_span]xf16>
@@ -234,7 +246,7 @@ kernel.def target(@ggml_wave32) export("ggml_qsa_rank_bitmap") @ggml_qsa_rank_bi
   kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
   scf.for %j0 = [%item to %assert_n step %wg] {
     %j = index.assume %j0 [range(%j0, 0, 12287), lt(%j0, %cap)] : index
-    %keys = func.call @ggml_qsa_rank4(%sv, %mv, %bv, %span, %cells, %mask_span, %base, %mask_base, %blocks, %j) : (view<[%span]xf32>, view<[%cells]xi32>, view<[%mask_span]xf16>, index, index, index, index, index, index, index) -> (vector<4xi32>)
+    %keys = func.call @ggml_qsa_rank4(%sv, %offset_view, %mv, %bv, %span, %cells, %mask_span, %base, %mask_base, %blocks, %j) : (view<[%span]xf32>, view<[%span]xf32>, view<[%cells]xi32>, view<[%mask_span]xf16>, index, index, index, index, index, index, index) -> (vector<4xi32>)
     %k0 = vector.extract %keys[0] : vector<4xi32> -> i32
     %k1 = vector.extract %keys[1] : vector<4xi32> -> i32
     %k2 = vector.extract %keys[2] : vector<4xi32> -> i32
@@ -320,7 +332,7 @@ kernel.def target(@ggml_wave32) export("ggml_qsa_rank_bitmap") @ggml_qsa_rank_bi
         %n0 = scf.select %low, %c4_i32, %c0_i32 : i32
         scf.yield %n0 : i32
       } else {
-        %keys = func.call @ggml_qsa_rank4(%sv, %mv, %bv, %span, %cells, %mask_span, %base, %mask_base, %blocks, %j) : (view<[%span]xf32>, view<[%cells]xi32>, view<[%mask_span]xf16>, index, index, index, index, index, index, index) -> (vector<4xi32>)
+        %keys = func.call @ggml_qsa_rank4(%sv, %offset_view, %mv, %bv, %span, %cells, %mask_span, %base, %mask_base, %blocks, %j) : (view<[%span]xf32>, view<[%span]xf32>, view<[%cells]xi32>, view<[%mask_span]xf16>, index, index, index, index, index, index, index) -> (vector<4xi32>)
         %n1 = scf.for %i = [%c0 to %c4 step %c1](%n2 = %c0_i32 : i32) -> (i32) unroll {
           %key1 = vector.extract %keys[%i] : vector<4xi32> -> i32
           %low = scalar.cmpi ule, %key1, %cut : i32
@@ -376,7 +388,7 @@ kernel.def target(@ggml_wave32) export("ggml_qsa_rank_bitmap") @ggml_qsa_rank_bi
         scf.if %all {
           func.call @ggml_top_k_weight_digit(%packed, %c4_i32, %hi_mask, %pre_hi, %shift, %hist) : (i32, i32, i32, i32, i32, view<256xi32>)
         } else {
-          %keys = func.call @ggml_qsa_rank4(%sv, %mv, %bv, %span, %cells, %mask_span, %base, %mask_base, %blocks, %j) : (view<[%span]xf32>, view<[%cells]xi32>, view<[%mask_span]xf16>, index, index, index, index, index, index, index) -> (vector<4xi32>)
+          %keys = func.call @ggml_qsa_rank4(%sv, %offset_view, %mv, %bv, %span, %cells, %mask_span, %base, %mask_base, %blocks, %j) : (view<[%span]xf32>, view<[%span]xf32>, view<[%cells]xi32>, view<[%mask_span]xf16>, index, index, index, index, index, index, index) -> (vector<4xi32>)
           scf.for %i = [%c0 to %c4 step %c1] unroll {
             %key = vector.extract %keys[%i] : vector<4xi32> -> i32
             func.call @ggml_top_k_weight_digit(%key, %c1_i32, %hi_mask, %pre_hi, %shift, %hist) : (i32, i32, i32, i32, i32, view<256xi32>)
@@ -394,7 +406,7 @@ kernel.def target(@ggml_wave32) export("ggml_qsa_rank_bitmap") @ggml_qsa_rank_bi
         scf.if %all {
           func.call @ggml_top_k_weight_digit(%packed, %c4_i32, %hi_mask, %pre_hi, %shift, %hist) : (i32, i32, i32, i32, i32, view<256xi32>)
         } else {
-          %keys = func.call @ggml_qsa_rank4(%sv, %mv, %bv, %span, %cells, %mask_span, %base, %mask_base, %blocks, %j) : (view<[%span]xf32>, view<[%cells]xi32>, view<[%mask_span]xf16>, index, index, index, index, index, index, index) -> (vector<4xi32>)
+          %keys = func.call @ggml_qsa_rank4(%sv, %offset_view, %mv, %bv, %span, %cells, %mask_span, %base, %mask_base, %blocks, %j) : (view<[%span]xf32>, view<[%span]xf32>, view<[%cells]xi32>, view<[%mask_span]xf16>, index, index, index, index, index, index, index) -> (vector<4xi32>)
           scf.for %i = [%c0 to %c4 step %c1] unroll {
             %key = vector.extract %keys[%i] : vector<4xi32> -> i32
             func.call @ggml_top_k_weight_digit(%key, %c1_i32, %hi_mask, %pre_hi, %shift, %hist) : (i32, i32, i32, i32, i32, view<256xi32>)
@@ -452,7 +464,7 @@ kernel.def target(@ggml_wave32) export("ggml_qsa_rank_bitmap") @ggml_qsa_rank_bi
         %n_eq_a = scf.select %eq_a, %c4_i32, %c0_i32 : i32
         scf.yield %v_a, %n_eq_a : vector<4xi32>, i32
       } else {
-        %v_a = func.call @ggml_qsa_rank4(%sv, %mv, %bv, %span, %cells, %mask_span, %base, %mask_base, %blocks, %ja) : (view<[%span]xf32>, view<[%cells]xi32>, view<[%mask_span]xf16>, index, index, index, index, index, index, index) -> (vector<4xi32>)
+        %v_a = func.call @ggml_qsa_rank4(%sv, %offset_view, %mv, %bv, %span, %cells, %mask_span, %base, %mask_base, %blocks, %ja) : (view<[%span]xf32>, view<[%span]xf32>, view<[%cells]xi32>, view<[%mask_span]xf16>, index, index, index, index, index, index, index) -> (vector<4xi32>)
         %count_a = scf.for %i = [%c0 to %c4 step %c1](%sum_a = %c0_i32 : i32) -> (i32) unroll {
           %x_a = vector.extract %v_a[%i] : vector<4xi32> -> i32
           %eq_a = scalar.cmpi eq, %x_a, %prefix : i32
@@ -476,7 +488,7 @@ kernel.def target(@ggml_wave32) export("ggml_qsa_rank_bitmap") @ggml_qsa_rank_bi
         %n_eq_b = scf.select %eq_b, %c4_i32, %c0_i32 : i32
         scf.yield %v_b, %n_eq_b : vector<4xi32>, i32
       } else {
-        %v_b = func.call @ggml_qsa_rank4(%sv, %mv, %bv, %span, %cells, %mask_span, %base, %mask_base, %blocks, %jb) : (view<[%span]xf32>, view<[%cells]xi32>, view<[%mask_span]xf16>, index, index, index, index, index, index, index) -> (vector<4xi32>)
+        %v_b = func.call @ggml_qsa_rank4(%sv, %offset_view, %mv, %bv, %span, %cells, %mask_span, %base, %mask_base, %blocks, %jb) : (view<[%span]xf32>, view<[%span]xf32>, view<[%cells]xi32>, view<[%mask_span]xf16>, index, index, index, index, index, index, index) -> (vector<4xi32>)
         %count_b = scf.for %i_b = [%c0 to %c4 step %c1](%sum_b = %c0_i32 : i32) -> (i32) unroll {
           %x_b = vector.extract %v_b[%i_b] : vector<4xi32> -> i32
           %eq_b = scalar.cmpi eq, %x_b, %prefix : i32
