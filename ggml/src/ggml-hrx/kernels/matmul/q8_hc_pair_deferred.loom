@@ -478,7 +478,7 @@ kernel.def target(@ggml_wave32) export("ggml_mul_mat_wmma_q8_hc_pair_invrms_wide
   kernel.launch.config workgroups(%one, %col_tiles, %n_batch) workgroup_size(%wg_size, %one, %one) : index
 } launch(%n_cols_in: index, %scale_bits: index, %weight: buffer, %inject: buffer, %input: buffer, %dst: buffer, %dst_inject: buffer, %inv_rms: buffer, %gamma: buffer) {
   %k_size = index.constant 8192 : index
-  %n_cols = index.assume %n_cols_in [range(%n_cols_in, 2048, 32768)] : index
+  %n_cols = index.assume %n_cols_in [range(%n_cols_in, 256, 32768)] : index
   %w_s1 = index.constant 4352 : index
   %w_span = index.constant 1114112 : index
   %x_s1 = index.constant 8192 : index
@@ -493,11 +493,10 @@ kernel.def target(@ggml_wave32) export("ggml_mul_mat_wmma_q8_hc_pair_invrms_wide
   %c16 = index.constant 16 : index
   %c32 = index.constant 32 : index
   %c64 = index.constant 64 : index
-  %c0_offset = index.constant 0 : offset
 
-  %x_stage_bytes = index.constant 9216 : offset
+  %x_stage_bytes = index.constant 18432 : offset
+  %step_bytes = index.constant 9216 : offset
   %x_stage = buffer.alloca<workgroup> align(16) %x_stage_bytes : buffer
-  %x_view = buffer.view %x_stage[%c0_offset] : buffer -> view<64x72xf16>
   %wi = kernel.workitem.id<x> : index
   %wave = kernel.subgroup.id : index
   %lane = kernel.subgroup.lane.id : index
@@ -513,6 +512,8 @@ kernel.def target(@ggml_wave32) export("ggml_mul_mat_wmma_q8_hc_pair_invrms_wide
   %r = scf.select %down, %t, %ir : index
   %wbase = index.mul %r, %w_s1 : index
   %wi_span = index.constant 17408 : index
+  %w = scf.select %down, %weight, %inject : buffer
+  %ws = scf.select %down, %w_span, %wi_span : index
   %tile = kernel.workgroup.id<y> : index
   %col0 = index.mul %tile, %c64 : index
   %local = index.div %t, %c4 : index
@@ -527,6 +528,11 @@ kernel.def target(@ggml_wave32) export("ggml_mul_mat_wmma_q8_hc_pair_invrms_wide
   %init = vector.splatf 0.0 : vector<8x8xf32>
   %c17 = index.constant 17 : index
   %acc = scf.for %k = [%c0 to %k_size step %c64](%p = %init : vector<8x8xf32>) -> (vector<8x8xf32>) pipeline(%c2) {
+    // Alternate LDS tiles. The next barrier protects the previous read before this tile is used again.
+    %slice = index.div %k, %c64 : index
+    %parity = index.rem %slice, %c2 : index
+    %offset = index.scale %parity, %step_bytes : index, offset -> offset
+    %x_view = buffer.view %x_stage[%offset] : buffer -> view<64x72xf16>
     %kk = index.add %k, %k0 : index
     %kt = index.add %kk, %xbase : index
     %kt1 = index.add %kt, %c8 : index
@@ -544,13 +550,7 @@ kernel.def target(@ggml_wave32) export("ggml_mul_mat_wmma_q8_hc_pair_invrms_wide
     %next = scf.for %i = [%c0 to %c2 step %c1](%z = %p : vector<8x8xf32>) -> (vector<8x8xf32>) unroll schedule(linear) {
       %block = index.add %bn, %i : index
       %at = index.madd %block, %c17, %wbase : index
-      %d, %q0, %q1 = scf.if %down -> (i16, vector<8xi16>, vector<8xi16>) {
-        %dd, %a, %b = func.call @ggml_hrx_mmq8_block_at(%weight, %w_span, %at) : (buffer, index, index) -> (i16, vector<8xi16>, vector<8xi16>)
-        scf.yield %dd, %a, %b : i16, vector<8xi16>, vector<8xi16>
-      } else {
-        %di, %ia, %ib = func.call @ggml_hrx_mmq8_block_at(%inject, %wi_span, %at) : (buffer, index, index) -> (i16, vector<8xi16>, vector<8xi16>)
-        scf.yield %di, %ia, %ib : i16, vector<8xi16>, vector<8xi16>
-      }
+      %d, %q0, %q1 = func.call @ggml_hrx_mmq8_block_at(%w, %ws, %at) : (buffer, index, index) -> (i16, vector<8xi16>, vector<8xi16>)
       %v0, %v1, %v2, %v3 = template.apply<@ggml.q8_0.decode32_f16>(%d, %q0, %q1) : (i16, vector<8xi16>, vector<8xi16>) -> (vector<8xf16>, vector<8xf16>, vector<8xf16>, vector<8xf16>)
       %lo = vector.concat<0> %v0, %v1 : vector<8xf16>, vector<8xf16> -> vector<16xf16>
       %hi = vector.concat<0> %v2, %v3 : vector<8xf16>, vector<8xf16> -> vector<16xf16>
@@ -586,7 +586,6 @@ kernel.def target(@ggml_wave32) export("ggml_mul_mat_wmma_q8_hc_pair_invrms_wide
       }
       scf.yield %tile2 : vector<8x8xf32>
     }
-    kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
     scf.yield %next : vector<8x8xf32>
   }
   %row0 = index.mul %wave, %c32 : index
