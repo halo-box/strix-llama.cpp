@@ -6,6 +6,9 @@
 // split: one workgroup for each head walks the chunks in order with the state in registers (8 waves x 16 value columns).
 // The last chunk can be partial: its dead rows get k = q = 0, g = 0 and beta = 0, thus they change nothing.
 
+// Shared heads read the F16 Q and K tiles from prep after the per-head T and P records.
+config.decl @ggml.gdn.share_qk : %value: index where [range(%value, 0, 1)]
+
 // 1: q and k are not normalized yet. prep divides each row by sqrt(sum of squares + eps), as build_gdn_l2_norm does.
 config.decl @ggml.gdn.l2norm : %value: index where [range(%value, 0, 1)]
 
@@ -63,7 +66,7 @@ kernel.def target(@ggml_wave32) export("ggml_gdn_chunk_prep") @ggml_gdn_chunk_pr
   %k_s2 = index.assume %k_s2_in [range(%k_s2_in, 0, 2147483647), multiple_of(%k_s2_in, 4)] : index
   %k_span = index.assume %k_span_in [range(%k_span_in, 128, 2147483647), multiple_of(%k_span_in, 4)] : index
   %gb_span = index.assume %gb_span_in [range(%gb_span_in, 1, 2147483647)] : index
-  %tp_span = index.assume %tp_span_in [range(%tp_span_in, 2304, 2147483647), multiple_of(%tp_span_in, 2304)] : index
+  %tp_span = index.assume %tp_span_in [range(%tp_span_in, 2304, 2147483647), multiple_of(%tp_span_in, 128)] : index
   %head_id = kernel.workgroup.id<x> : index
   %vh = index.assume %head_id [range(%head_id, 0, 8388606)] : index
   %gy_id = kernel.workgroup.id<y> : index
@@ -126,7 +129,7 @@ kernel.def target(@ggml_wave32) export("ggml_gdn_chunk_prep") @ggml_gdn_chunk_pr
     %k1088 = index.constant 1152 : index
     %tp_kinv_off = index.constant 1088 : index
     %k2048 = index.constant 2048 : index
-    %k2176 = index.constant 2304 : index
+    %tp_stride = index.constant 2304 : index
     %k4096 = index.constant 4096 : index
     %qg_view = buffer.view %qg[%zero] : buffer -> view<[%q_span]xf32>
     %kg_view = buffer.view %kg[%zero] : buffer -> view<[%k_span]xf32>
@@ -145,6 +148,8 @@ kernel.def target(@ggml_wave32) export("ggml_gdn_chunk_prep") @ggml_gdn_chunk_pr
     %zero16 = vector.splati 0 : vector<16xi32>
     %init = vector.fragment<init> %zero8 shape [%k16, %k16] : vector<8xf32>
     %kh = index.rem %vh, %n_kheads : index
+    %share_cfg = config.get @ggml.gdn.share_qk : index
+    %share_qk = index.cmp ne, %share_cfg, %k0 : index
     %q_hoff = index.mul %kh, %q_s1 : index
     %k_hoff = index.mul %kh, %k_s1 : index
     %lane_row = index.rem %lane, %k16 : index
@@ -197,7 +202,7 @@ kernel.def target(@ggml_wave32) export("ggml_gdn_chunk_prep") @ggml_gdn_chunk_pr
       %slot = index.add %ctok, %span_safe : index
       %slot_row = index.mul %slot, %n_heads_l : index
       %slot_hd = index.add %slot_row, %vh : index
-      %sbh = index.mul %slot_hd, %k2176 : index
+      %sbh = index.mul %slot_hd, %tp_stride : index
       %sbf = index.mul %slot_hd, %k1088 : index
       %srow_a = index.div %thread, %k8 : index
       %srow = index.assume %srow_a [range(%srow_a, 0, 31)] : index
@@ -244,6 +249,31 @@ kernel.def target(@ggml_wave32) export("ggml_gdn_chunk_prep") @ggml_gdn_chunk_pr
       %qn1 = vector.mulf %qr1, %qinv_v : vector<8xf32>
       %qh1 = vector.fptrunc %qn1 : vector<8xf32> to vector<8xf16>
       vector.store %qh1, %q_view[%srow, %scol8] : vector<8xf16>, view<32x136xf16>
+      // The first value head for each key head writes both tiles, including the masked tail.
+      %owner = index.cmp eq, %vh, %kh : index
+      %write_qk = scalar.andi %share_qk, %owner : i1
+      scf.if %write_qk {
+        %k4104 = index.constant 4104 : index
+        %qk_stride = index.constant 8192 : index
+        %tp_count = index.mul %nchunks, %n_heads_l : index
+        %qk_base = index.mul %tp_count, %tp_stride : index
+        %qk_lane = index.madd %srow, %k128, %scol : index
+        %hd = index.madd %slot, %n_kheads, %kh : index
+        %tile = index.madd %hd, %qk_stride, %qk_base : index
+        %pos = index.add %tile, %qk_lane : index
+        %k0_raw = index.add %pos, %k0 : index
+        %k0_addr = index.assume %k0_raw [range(%k0_raw, 0, 2147483639), multiple_of(%k0_raw, 8), lt(%k0_raw, %tp_lim8)] : index
+        vector.store %kh0, %tp_h[%k0_addr] : vector<8xf16>, view<[%tp_nh]xf16>
+        %k1_raw = index.add %pos, %k8 : index
+        %k1_addr = index.assume %k1_raw [range(%k1_raw, 0, 2147483639), multiple_of(%k1_raw, 8), lt(%k1_raw, %tp_lim8)] : index
+        vector.store %kh1, %tp_h[%k1_addr] : vector<8xf16>, view<[%tp_nh]xf16>
+        %q0_raw = index.add %pos, %k4096 : index
+        %q0_addr = index.assume %q0_raw [range(%q0_raw, 0, 2147483639), multiple_of(%q0_raw, 8), lt(%q0_raw, %tp_lim8)] : index
+        vector.store %qh0, %tp_h[%q0_addr] : vector<8xf16>, view<[%tp_nh]xf16>
+        %q1_raw = index.add %pos, %k4104 : index
+        %q1_addr = index.assume %q1_raw [range(%q1_raw, 0, 2147483639), multiple_of(%q1_raw, 8), lt(%q1_raw, %tp_lim8)] : index
+        vector.store %qh1, %tp_h[%q1_addr] : vector<8xf16>, view<[%tp_nh]xf16>
+      }
       %is_p0 = index.cmp eq, %spart, %k0 : index
       scf.if %is_p0 {
         %gb_t = index.madd %stabs, %n_heads_l, %vh : index
@@ -252,13 +282,16 @@ kernel.def target(@ggml_wave32) export("ggml_gdn_chunk_prep") @ggml_gdn_chunk_pr
         %bt = view.load %b_view[%gb_i] : view<[%gb_span]xf32> -> f32
         %g_live = scf.select %slive, %gate, %zero_f : f32
         %bt_live = scf.select %slive, %bt, %zero_f : f32
-        %wki_a = index.add %sbf, %tp_kinv_off : index
-        %wki_b = index.add %wki_a, %srow : index
-        %wki = index.assume %wki_b [lt(%wki_b, %tp_nf)] : index
-        %wqi_a = index.add %wki, %k32 : index
-        %wqi = index.assume %wqi_a [lt(%wqi_a, %tp_nf)] : index
-        view.store %kinv, %tp_f[%wki] : f32, view<[%tp_nf]xf32>
-        view.store %qinv, %tp_f[%wqi] : f32, view<[%tp_nf]xf32>
+        %save_inv = index.cmp eq, %share_cfg, %k0 : index
+        scf.if %save_inv {
+          %wki_a = index.add %sbf, %tp_kinv_off : index
+          %wki_b = index.add %wki_a, %srow : index
+          %wki = index.assume %wki_b [lt(%wki_b, %tp_nf)] : index
+          %wqi_a = index.add %wki, %k32 : index
+          %wqi = index.assume %wqi_a [lt(%wqi_a, %tp_nf)] : index
+          view.store %kinv, %tp_f[%wki] : f32, view<[%tp_nf]xf32>
+          view.store %qinv, %tp_f[%wqi] : f32, view<[%tp_nf]xf32>
+        }
         view.store %g_live, %g_s[%srow] : f32, view<32xf32>
         view.store %bt_live, %beta_s[%srow] : f32, view<32xf32>
       }
@@ -2073,7 +2106,7 @@ kernel.def target(@ggml_wave32) export("ggml_gdn_chunk_split") @ggml_gdn_chunk_s
   %v_s1 = index.assume %v_s1_in [range(%v_s1_in, 0, 2147483647), multiple_of(%v_s1_in, 4)] : index
   %v_s2 = index.assume %v_s2_in [range(%v_s2_in, 0, 2147483647), multiple_of(%v_s2_in, 4)] : index
   %v_span = index.assume %v_span_in [range(%v_span_in, 128, 2147483647), multiple_of(%v_span_in, 4)] : index
-  %tp_span = index.assume %tp_span_in [range(%tp_span_in, 2304, 2147483647), multiple_of(%tp_span_in, 2304)] : index
+  %tp_span = index.assume %tp_span_in [range(%tp_span_in, 2304, 2147483647), multiple_of(%tp_span_in, 128)] : index
   %state_span = index.assume %state_span_in [range(%state_span_in, 16384, 2147483647), multiple_of(%state_span_in, 16384)] : index
   %state_base = index.assume %state_base_in [range(%state_base_in, 0, 2147483647), multiple_of(%state_base_in, 16384)] : index
   %n_rows = index.assume %n_rows_in [range(%n_rows_in, 1, 2147483647)] : index
@@ -2174,7 +2207,7 @@ kernel.def target(@ggml_wave32) export("ggml_gdn_chunk_split") @ggml_gdn_chunk_s
     %k1088 = index.constant 1152 : index
     %tp_kinv_off = index.constant 1088 : index
     %k2048 = index.constant 2048 : index
-    %k2176 = index.constant 2304 : index
+    %tp_stride = index.constant 2304 : index
     %k4096 = index.constant 4096 : index
     %qg_view = buffer.view %qg[%zero] : buffer -> view<[%q_span]xf32>
     %kg_view = buffer.view %kg[%zero] : buffer -> view<[%k_span]xf32>
@@ -2207,6 +2240,8 @@ kernel.def target(@ggml_wave32) export("ggml_gdn_chunk_split") @ggml_gdn_chunk_s
     %zero16 = vector.splati 0 : vector<16xi32>
     %init = vector.fragment<init> %zero8 shape [%k16, %k16] : vector<8xf32>
     %kh = index.rem %vh, %n_kheads : index
+    %share_cfg = config.get @ggml.gdn.share_qk : index
+    %share_qk = index.cmp ne, %share_cfg, %k0 : index
     %q_hoff = index.mul %kh, %q_s1 : index
     %k_hoff = index.mul %kh, %k_s1 : index
     %lane_row = index.rem %lane, %k16 : index
@@ -2444,44 +2479,79 @@ kernel.def target(@ggml_wave32) export("ggml_gdn_chunk_split") @ggml_gdn_chunk_s
     %p0_slot = index.add %p0_ctok, %span_safe : index
     %p0_slot_row = index.mul %p0_slot, %n_heads_l : index
     %p0_slot_hd = index.add %p0_slot_row, %vh : index
-    %p0_sbh = index.mul %p0_slot_hd, %k2176 : index
+    %p0_sbh = index.mul %p0_slot_hd, %tp_stride : index
     %p0_sbf = index.mul %p0_slot_hd, %k1088 : index
     %p0_slive = index.cmp ult, %srow, %p0_m : index
     %p0_stoff = index.add %p0_c0tok, %srow : index
     %p0_stokc = scf.select %p0_slive, %p0_stoff, %p0_c0tok : index
     %p0_stabs_v = index.add %first, %p0_stokc : index
     %p0_stabs = index.assume %p0_stabs_v [range(%p0_stabs_v, 0, 1048575), lt(%p0_stabs_v, %tokens)] : index
-    %p0_ki_a = index.add %p0_sbf, %tp_kinv_off : index
-    %p0_ki_b = index.add %p0_ki_a, %srow : index
-    %p0_ki = index.assume %p0_ki_b [lt(%p0_ki_b, %tp_nf)] : index
-    %p0_qi_a = index.add %p0_ki, %k32 : index
-    %p0_qi = index.assume %p0_qi_a [lt(%p0_qi_a, %tp_nf)] : index
-    %p0_kinv_l = view.load %tp_f[%p0_ki] : view<[%tp_nf]xf32> -> f32
-    %p0_qinv_l = view.load %tp_f[%p0_qi] : view<[%tp_nf]xf32> -> f32
-    %p0_kinv_m = scf.select %p0_slive, %one_f, %zero_f : f32
-    %p0_kinv0 = scf.select %use_l2, %p0_kinv_l, %p0_kinv_m : f32
-    %p0_qinv_m = scf.select %p0_slive, %qmask_c, %zero_f : f32
-    %p0_qinv0 = scf.select %use_l2, %p0_qinv_l, %p0_qinv_m : f32
-    %p0_klc0 = index.add %scol, %k0 : index
-    %p0_kgc0 = index.add %k_hoff, %p0_klc0 : index
-    %p0_kr0_o = index.madd %p0_stabs, %k_s2, %p0_kgc0 : index
-    %p0_kr0_a = index.assume %p0_kr0_o [range(%p0_kr0_o, 0, 2147483639), lt(%p0_kr0_o, %k_lim8)] : index
-    %p0_kr0 = vector.load %kg_view[%p0_kr0_a] : view<[%k_span]xf32> -> vector<8xf32>
-    %p0_qlc0 = index.add %scol, %k0 : index
-    %p0_qgc0 = index.add %q_hoff, %p0_qlc0 : index
-    %p0_qr0_o = index.madd %p0_stabs, %q_s2, %p0_qgc0 : index
-    %p0_qr0_a = index.assume %p0_qr0_o [range(%p0_qr0_o, 0, 2147483639), lt(%p0_qr0_o, %q_lim8)] : index
-    %p0_qr0 = vector.load %qg_view[%p0_qr0_a] : view<[%q_span]xf32> -> vector<8xf32>
-    %p0_klc1 = index.add %scol, %k8 : index
-    %p0_kgc1 = index.add %k_hoff, %p0_klc1 : index
-    %p0_kr1_o = index.madd %p0_stabs, %k_s2, %p0_kgc1 : index
-    %p0_kr1_a = index.assume %p0_kr1_o [range(%p0_kr1_o, 0, 2147483639), lt(%p0_kr1_o, %k_lim8)] : index
-    %p0_kr1 = vector.load %kg_view[%p0_kr1_a] : view<[%k_span]xf32> -> vector<8xf32>
-    %p0_qlc1 = index.add %scol, %k8 : index
-    %p0_qgc1 = index.add %q_hoff, %p0_qlc1 : index
-    %p0_qr1_o = index.madd %p0_stabs, %q_s2, %p0_qgc1 : index
-    %p0_qr1_a = index.assume %p0_qr1_o [range(%p0_qr1_o, 0, 2147483639), lt(%p0_qr1_o, %q_lim8)] : index
-    %p0_qr1 = vector.load %qg_view[%p0_qr1_a] : view<[%q_span]xf32> -> vector<8xf32>
+    %k4104 = index.constant 4104 : index
+    %qk_stride = index.constant 8192 : index
+    %tp_count = index.mul %nchunks, %n_heads_l : index
+    %qk_base = index.mul %tp_count, %tp_stride : index
+    %qk_lane = index.madd %srow, %k128, %scol : index
+    %p0_kr0, %p0_qr0, %p0_kr1, %p0_qr1 = scf.if %share_qk -> (vector<8xf16>, vector<8xf16>, vector<8xf16>, vector<8xf16>) {
+      %p0_hd = index.madd %p0_slot, %n_kheads, %kh : index
+      %p0_tile = index.madd %p0_hd, %qk_stride, %qk_base : index
+      %p0_pos = index.add %p0_tile, %qk_lane : index
+      %p0_k0_raw = index.add %p0_pos, %k0 : index
+      %p0_k0_addr = index.assume %p0_k0_raw [range(%p0_k0_raw, 0, 2147483639), multiple_of(%p0_k0_raw, 8), lt(%p0_k0_raw, %tp_lim8)] : index
+      %p0_kr0_tile = vector.load %tp_h[%p0_k0_addr] : view<[%tp_nh]xf16> -> vector<8xf16>
+      %p0_k1_raw = index.add %p0_pos, %k8 : index
+      %p0_k1_addr = index.assume %p0_k1_raw [range(%p0_k1_raw, 0, 2147483639), multiple_of(%p0_k1_raw, 8), lt(%p0_k1_raw, %tp_lim8)] : index
+      %p0_kr1_tile = vector.load %tp_h[%p0_k1_addr] : view<[%tp_nh]xf16> -> vector<8xf16>
+      %p0_q0_raw = index.add %p0_pos, %k4096 : index
+      %p0_q0_addr = index.assume %p0_q0_raw [range(%p0_q0_raw, 0, 2147483639), multiple_of(%p0_q0_raw, 8), lt(%p0_q0_raw, %tp_lim8)] : index
+      %p0_qr0_tile = vector.load %tp_h[%p0_q0_addr] : view<[%tp_nh]xf16> -> vector<8xf16>
+      %p0_q1_raw = index.add %p0_pos, %k4104 : index
+      %p0_q1_addr = index.assume %p0_q1_raw [range(%p0_q1_raw, 0, 2147483639), multiple_of(%p0_q1_raw, 8), lt(%p0_q1_raw, %tp_lim8)] : index
+      %p0_qr1_tile = vector.load %tp_h[%p0_q1_addr] : view<[%tp_nh]xf16> -> vector<8xf16>
+      scf.yield %p0_kr0_tile, %p0_qr0_tile, %p0_kr1_tile, %p0_qr1_tile : vector<8xf16>, vector<8xf16>, vector<8xf16>, vector<8xf16>
+    } else {
+      %p0_ki_a = index.add %p0_sbf, %tp_kinv_off : index
+      %p0_ki_b = index.add %p0_ki_a, %srow : index
+      %p0_ki = index.assume %p0_ki_b [lt(%p0_ki_b, %tp_nf)] : index
+      %p0_qi_a = index.add %p0_ki, %k32 : index
+      %p0_qi = index.assume %p0_qi_a [lt(%p0_qi_a, %tp_nf)] : index
+      %p0_kinv_l = view.load %tp_f[%p0_ki] : view<[%tp_nf]xf32> -> f32
+      %p0_qinv_l = view.load %tp_f[%p0_qi] : view<[%tp_nf]xf32> -> f32
+      %p0_kinv_m = scf.select %p0_slive, %one_f, %zero_f : f32
+      %p0_kinv0 = scf.select %use_l2, %p0_kinv_l, %p0_kinv_m : f32
+      %p0_qinv_m = scf.select %p0_slive, %qmask_c, %zero_f : f32
+      %p0_qinv0 = scf.select %use_l2, %p0_qinv_l, %p0_qinv_m : f32
+      %p0_klc0 = index.add %scol, %k0 : index
+      %p0_kgc0 = index.add %k_hoff, %p0_klc0 : index
+      %p0_kr0_o = index.madd %p0_stabs, %k_s2, %p0_kgc0 : index
+      %p0_kr0_a = index.assume %p0_kr0_o [range(%p0_kr0_o, 0, 2147483639), lt(%p0_kr0_o, %k_lim8)] : index
+      %p0_kr0_raw = vector.load %kg_view[%p0_kr0_a] : view<[%k_span]xf32> -> vector<8xf32>
+      %p0_qlc0 = index.add %scol, %k0 : index
+      %p0_qgc0 = index.add %q_hoff, %p0_qlc0 : index
+      %p0_qr0_o = index.madd %p0_stabs, %q_s2, %p0_qgc0 : index
+      %p0_qr0_a = index.assume %p0_qr0_o [range(%p0_qr0_o, 0, 2147483639), lt(%p0_qr0_o, %q_lim8)] : index
+      %p0_qr0_raw = vector.load %qg_view[%p0_qr0_a] : view<[%q_span]xf32> -> vector<8xf32>
+      %p0_klc1 = index.add %scol, %k8 : index
+      %p0_kgc1 = index.add %k_hoff, %p0_klc1 : index
+      %p0_kr1_o = index.madd %p0_stabs, %k_s2, %p0_kgc1 : index
+      %p0_kr1_a = index.assume %p0_kr1_o [range(%p0_kr1_o, 0, 2147483639), lt(%p0_kr1_o, %k_lim8)] : index
+      %p0_kr1_raw = vector.load %kg_view[%p0_kr1_a] : view<[%k_span]xf32> -> vector<8xf32>
+      %p0_qlc1 = index.add %scol, %k8 : index
+      %p0_qgc1 = index.add %q_hoff, %p0_qlc1 : index
+      %p0_qr1_o = index.madd %p0_stabs, %q_s2, %p0_qgc1 : index
+      %p0_qr1_a = index.assume %p0_qr1_o [range(%p0_qr1_o, 0, 2147483639), lt(%p0_qr1_o, %q_lim8)] : index
+      %p0_qr1_raw = vector.load %qg_view[%p0_qr1_a] : view<[%q_span]xf32> -> vector<8xf32>
+      %p0_kinv_v = vector.splat %p0_kinv0 : vector<8xf32>
+      %p0_qinv_v = vector.splat %p0_qinv0 : vector<8xf32>
+      %p0_kr0_norm = vector.mulf %p0_kr0_raw, %p0_kinv_v : vector<8xf32>
+      %p0_kr0_half = vector.fptrunc %p0_kr0_norm : vector<8xf32> to vector<8xf16>
+      %p0_qr0_norm = vector.mulf %p0_qr0_raw, %p0_qinv_v : vector<8xf32>
+      %p0_qr0_half = vector.fptrunc %p0_qr0_norm : vector<8xf32> to vector<8xf16>
+      %p0_kr1_norm = vector.mulf %p0_kr1_raw, %p0_kinv_v : vector<8xf32>
+      %p0_kr1_half = vector.fptrunc %p0_kr1_norm : vector<8xf32> to vector<8xf16>
+      %p0_qr1_norm = vector.mulf %p0_qr1_raw, %p0_qinv_v : vector<8xf32>
+      %p0_qr1_half = vector.fptrunc %p0_qr1_norm : vector<8xf32> to vector<8xf16>
+      scf.yield %p0_kr0_half, %p0_qr0_half, %p0_kr1_half, %p0_qr1_half : vector<8xf16>, vector<8xf16>, vector<8xf16>, vector<8xf16>
+    }
     %p0_vlc0 = index.add %vlc, %k0 : index
     %p0_vgc0 = index.add %vcol_wg, %p0_vlc0 : index
     %p0_vr0_o = index.madd %p0_stabs, %v_s2, %p0_vgc0 : index
@@ -2502,20 +2572,13 @@ kernel.def target(@ggml_wave32) export("ggml_gdn_chunk_split") @ggml_gdn_chunk_s
     %p0_sgo_b = index.add %p0_sgo_a, %sg_lo : index
     %p0_sgo = index.assume %p0_sgo_b [lt(%p0_sgo_b, %tp_nf)] : index
     %p0_sgv = view.load %tp_f[%p0_sgo] : view<[%tp_nf]xf32> -> f32
-    %fin0, %fin1, %fin2, %fin3, %fin4, %fin5, %fin6, %fin7, %fpf0, %fpf1, %fpf2, %fpf3, %fpf4, %fpf5, %fpf6, %fpf7, %fpf8, %fpf9, %fpf10 = scf.for %ci = [%k0 to %nchunks step %k1](%s0 = %ist0 : vector<8xf32>, %s1 = %ist1 : vector<8xf32>, %s2 = %ist2 : vector<8xf32>, %s3 = %ist3 : vector<8xf32>, %s4 = %ist4 : vector<8xf32>, %s5 = %ist5 : vector<8xf32>, %s6 = %ist6 : vector<8xf32>, %s7 = %ist7 : vector<8xf32>, %c_kinv0 = %p0_kinv0 : f32, %c_qinv0 = %p0_qinv0 : f32, %c_kr0 = %p0_kr0 : vector<8xf32>, %c_qr0 = %p0_qr0 : vector<8xf32>, %c_kr1 = %p0_kr1 : vector<8xf32>, %c_qr1 = %p0_qr1 : vector<8xf32>, %c_vr0 = %p0_vr0 : vector<8xf32>, %c_vr1 = %p0_vr1 : vector<8xf32>, %c_ttv = %p0_ttv : vector<4xf16>, %c_tpv = %p0_tpv : vector<4xf16>, %c_sgv = %p0_sgv : f32) -> (vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, f32, f32, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<4xf16>, vector<4xf16>, f32) {
+    %fin0, %fin1, %fin2, %fin3, %fin4, %fin5, %fin6, %fin7, %fpf0, %fpf1, %fpf2, %fpf3, %fpf4, %fpf5, %fpf6, %fpf7, %fpf8 = scf.for %ci = [%k0 to %nchunks step %k1](%s0 = %ist0 : vector<8xf32>, %s1 = %ist1 : vector<8xf32>, %s2 = %ist2 : vector<8xf32>, %s3 = %ist3 : vector<8xf32>, %s4 = %ist4 : vector<8xf32>, %s5 = %ist5 : vector<8xf32>, %s6 = %ist6 : vector<8xf32>, %s7 = %ist7 : vector<8xf32>, %kh0 = %p0_kr0 : vector<8xf16>, %qh0 = %p0_qr0 : vector<8xf16>, %kh1 = %p0_kr1 : vector<8xf16>, %qh1 = %p0_qr1 : vector<8xf16>, %c_vr0 = %p0_vr0 : vector<8xf32>, %c_vr1 = %p0_vr1 : vector<8xf32>, %c_ttv = %p0_ttv : vector<4xf16>, %c_tpv = %p0_tpv : vector<4xf16>, %c_sgv = %p0_sgv : f32) -> (vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf16>, vector<8xf16>, vector<8xf16>, vector<8xf16>, vector<8xf32>, vector<8xf32>, vector<4xf16>, vector<4xf16>, f32) {
       %c0tok = index.mul %ci, %k32 : index
       %rem = index.sub %length, %c0tok : index
       %m = index.min %rem, %k32 : index
       %vbase_tok = index.add %first, %c0tok : index
       %slive = index.cmp ult, %srow, %m : index
-      %qinv1 = scalar.addf %c_qinv0, %zero_f : f32
-      %kinv = scf.select %slive, %c_kinv0, %zero_f : f32
-      %qinv = scf.select %slive, %qinv1, %zero_f : f32
-      %kinv_v = vector.splat %kinv : vector<8xf32>
-      %qinv_v = vector.splat %qinv : vector<8xf32>
       %klc0 = index.add %scol, %k0 : index
-      %kn0 = vector.mulf %c_kr0, %kinv_v : vector<8xf32>
-      %kh0 = vector.fptrunc %kn0 : vector<8xf32> to vector<8xf16>
       vector.store %kh0, %kh_view[%srow, %klc0] : vector<8xf16>, view<32x136xf16>
       %ktc0_0 = index.add %klc0, %k0 : index
       %kte0_0 = vector.extract %kh0[0] : vector<8xf16> -> f16
@@ -2542,12 +2605,8 @@ kernel.def target(@ggml_wave32) export("ggml_gdn_chunk_split") @ggml_gdn_chunk_s
       %kte0_7 = vector.extract %kh0[7] : vector<8xf16> -> f16
       view.store %kte0_7, %kt_view[%ktc0_7, %srow] : f16, view<128x40xf16>
       %qlc0 = index.add %scol, %k0 : index
-      %qn0 = vector.mulf %c_qr0, %qinv_v : vector<8xf32>
-      %qh0 = vector.fptrunc %qn0 : vector<8xf32> to vector<8xf16>
       vector.store %qh0, %q_view[%srow, %qlc0] : vector<8xf16>, view<32x136xf16>
       %klc1 = index.add %scol, %k8 : index
-      %kn1 = vector.mulf %c_kr1, %kinv_v : vector<8xf32>
-      %kh1 = vector.fptrunc %kn1 : vector<8xf32> to vector<8xf16>
       vector.store %kh1, %kh_view[%srow, %klc1] : vector<8xf16>, view<32x136xf16>
       %ktc1_0 = index.add %klc1, %k0 : index
       %kte1_0 = vector.extract %kh1[0] : vector<8xf16> -> f16
@@ -2574,8 +2633,6 @@ kernel.def target(@ggml_wave32) export("ggml_gdn_chunk_split") @ggml_gdn_chunk_s
       %kte1_7 = vector.extract %kh1[7] : vector<8xf16> -> f16
       view.store %kte1_7, %kt_view[%ktc1_7, %srow] : f16, view<128x40xf16>
       %qlc1 = index.add %scol, %k8 : index
-      %qn1 = vector.mulf %c_qr1, %qinv_v : vector<8xf32>
-      %qh1 = vector.fptrunc %qn1 : vector<8xf32> to vector<8xf16>
       vector.store %qh1, %q_view[%srow, %qlc1] : vector<8xf16>, view<32x136xf16>
       %vlc0 = index.add %vlc, %k0 : index
       %c_vr0_h = vector.fptrunc %c_vr0 : vector<8xf32> to vector<8xf16>
@@ -2605,44 +2662,74 @@ kernel.def target(@ggml_wave32) export("ggml_gdn_chunk_split") @ggml_gdn_chunk_s
       %n_slot = index.add %n_ctok, %span_safe : index
       %n_slot_row = index.mul %n_slot, %n_heads_l : index
       %n_slot_hd = index.add %n_slot_row, %vh : index
-      %n_sbh = index.mul %n_slot_hd, %k2176 : index
+      %n_sbh = index.mul %n_slot_hd, %tp_stride : index
       %n_sbf = index.mul %n_slot_hd, %k1088 : index
       %n_slive = index.cmp ult, %srow, %n_m : index
       %n_stoff = index.add %n_c0tok, %srow : index
       %n_stokc = scf.select %n_slive, %n_stoff, %n_c0tok : index
       %n_stabs_v = index.add %first, %n_stokc : index
       %n_stabs = index.assume %n_stabs_v [range(%n_stabs_v, 0, 1048575), lt(%n_stabs_v, %tokens)] : index
-      %n_ki_a = index.add %n_sbf, %tp_kinv_off : index
-      %n_ki_b = index.add %n_ki_a, %srow : index
-      %n_ki = index.assume %n_ki_b [lt(%n_ki_b, %tp_nf)] : index
-      %n_qi_a = index.add %n_ki, %k32 : index
-      %n_qi = index.assume %n_qi_a [lt(%n_qi_a, %tp_nf)] : index
-      %n_kinv_l = view.load %tp_f[%n_ki] : view<[%tp_nf]xf32> -> f32
-      %n_qinv_l = view.load %tp_f[%n_qi] : view<[%tp_nf]xf32> -> f32
-      %n_kinv_m = scf.select %n_slive, %one_f, %zero_f : f32
-      %n_kinv0 = scf.select %use_l2, %n_kinv_l, %n_kinv_m : f32
-      %n_qinv_m = scf.select %n_slive, %qmask_c, %zero_f : f32
-      %n_qinv0 = scf.select %use_l2, %n_qinv_l, %n_qinv_m : f32
-      %n_klc0 = index.add %scol, %k0 : index
-      %n_kgc0 = index.add %k_hoff, %n_klc0 : index
-      %n_kr0_o = index.madd %n_stabs, %k_s2, %n_kgc0 : index
-      %n_kr0_a = index.assume %n_kr0_o [range(%n_kr0_o, 0, 2147483639), lt(%n_kr0_o, %k_lim8)] : index
-      %n_kr0 = vector.load %kg_view[%n_kr0_a] : view<[%k_span]xf32> -> vector<8xf32>
-      %n_qlc0 = index.add %scol, %k0 : index
-      %n_qgc0 = index.add %q_hoff, %n_qlc0 : index
-      %n_qr0_o = index.madd %n_stabs, %q_s2, %n_qgc0 : index
-      %n_qr0_a = index.assume %n_qr0_o [range(%n_qr0_o, 0, 2147483639), lt(%n_qr0_o, %q_lim8)] : index
-      %n_qr0 = vector.load %qg_view[%n_qr0_a] : view<[%q_span]xf32> -> vector<8xf32>
-      %n_klc1 = index.add %scol, %k8 : index
-      %n_kgc1 = index.add %k_hoff, %n_klc1 : index
-      %n_kr1_o = index.madd %n_stabs, %k_s2, %n_kgc1 : index
-      %n_kr1_a = index.assume %n_kr1_o [range(%n_kr1_o, 0, 2147483639), lt(%n_kr1_o, %k_lim8)] : index
-      %n_kr1 = vector.load %kg_view[%n_kr1_a] : view<[%k_span]xf32> -> vector<8xf32>
-      %n_qlc1 = index.add %scol, %k8 : index
-      %n_qgc1 = index.add %q_hoff, %n_qlc1 : index
-      %n_qr1_o = index.madd %n_stabs, %q_s2, %n_qgc1 : index
-      %n_qr1_a = index.assume %n_qr1_o [range(%n_qr1_o, 0, 2147483639), lt(%n_qr1_o, %q_lim8)] : index
-      %n_qr1 = vector.load %qg_view[%n_qr1_a] : view<[%q_span]xf32> -> vector<8xf32>
+      %n_kr0, %n_qr0, %n_kr1, %n_qr1 = scf.if %share_qk -> (vector<8xf16>, vector<8xf16>, vector<8xf16>, vector<8xf16>) {
+        %n_hd = index.madd %n_slot, %n_kheads, %kh : index
+        %n_tile = index.madd %n_hd, %qk_stride, %qk_base : index
+        %n_pos = index.add %n_tile, %qk_lane : index
+        %n_k0_raw = index.add %n_pos, %k0 : index
+        %n_k0_addr = index.assume %n_k0_raw [range(%n_k0_raw, 0, 2147483639), multiple_of(%n_k0_raw, 8), lt(%n_k0_raw, %tp_lim8)] : index
+        %n_kr0_tile = vector.load %tp_h[%n_k0_addr] : view<[%tp_nh]xf16> -> vector<8xf16>
+        %n_k1_raw = index.add %n_pos, %k8 : index
+        %n_k1_addr = index.assume %n_k1_raw [range(%n_k1_raw, 0, 2147483639), multiple_of(%n_k1_raw, 8), lt(%n_k1_raw, %tp_lim8)] : index
+        %n_kr1_tile = vector.load %tp_h[%n_k1_addr] : view<[%tp_nh]xf16> -> vector<8xf16>
+        %n_q0_raw = index.add %n_pos, %k4096 : index
+        %n_q0_addr = index.assume %n_q0_raw [range(%n_q0_raw, 0, 2147483639), multiple_of(%n_q0_raw, 8), lt(%n_q0_raw, %tp_lim8)] : index
+        %n_qr0_tile = vector.load %tp_h[%n_q0_addr] : view<[%tp_nh]xf16> -> vector<8xf16>
+        %n_q1_raw = index.add %n_pos, %k4104 : index
+        %n_q1_addr = index.assume %n_q1_raw [range(%n_q1_raw, 0, 2147483639), multiple_of(%n_q1_raw, 8), lt(%n_q1_raw, %tp_lim8)] : index
+        %n_qr1_tile = vector.load %tp_h[%n_q1_addr] : view<[%tp_nh]xf16> -> vector<8xf16>
+        scf.yield %n_kr0_tile, %n_qr0_tile, %n_kr1_tile, %n_qr1_tile : vector<8xf16>, vector<8xf16>, vector<8xf16>, vector<8xf16>
+      } else {
+        %n_ki_a = index.add %n_sbf, %tp_kinv_off : index
+        %n_ki_b = index.add %n_ki_a, %srow : index
+        %n_ki = index.assume %n_ki_b [lt(%n_ki_b, %tp_nf)] : index
+        %n_qi_a = index.add %n_ki, %k32 : index
+        %n_qi = index.assume %n_qi_a [lt(%n_qi_a, %tp_nf)] : index
+        %n_kinv_l = view.load %tp_f[%n_ki] : view<[%tp_nf]xf32> -> f32
+        %n_qinv_l = view.load %tp_f[%n_qi] : view<[%tp_nf]xf32> -> f32
+        %n_kinv_m = scf.select %n_slive, %one_f, %zero_f : f32
+        %n_kinv0 = scf.select %use_l2, %n_kinv_l, %n_kinv_m : f32
+        %n_qinv_m = scf.select %n_slive, %qmask_c, %zero_f : f32
+        %n_qinv0 = scf.select %use_l2, %n_qinv_l, %n_qinv_m : f32
+        %n_klc0 = index.add %scol, %k0 : index
+        %n_kgc0 = index.add %k_hoff, %n_klc0 : index
+        %n_kr0_o = index.madd %n_stabs, %k_s2, %n_kgc0 : index
+        %n_kr0_a = index.assume %n_kr0_o [range(%n_kr0_o, 0, 2147483639), lt(%n_kr0_o, %k_lim8)] : index
+        %n_kr0_raw = vector.load %kg_view[%n_kr0_a] : view<[%k_span]xf32> -> vector<8xf32>
+        %n_qlc0 = index.add %scol, %k0 : index
+        %n_qgc0 = index.add %q_hoff, %n_qlc0 : index
+        %n_qr0_o = index.madd %n_stabs, %q_s2, %n_qgc0 : index
+        %n_qr0_a = index.assume %n_qr0_o [range(%n_qr0_o, 0, 2147483639), lt(%n_qr0_o, %q_lim8)] : index
+        %n_qr0_raw = vector.load %qg_view[%n_qr0_a] : view<[%q_span]xf32> -> vector<8xf32>
+        %n_klc1 = index.add %scol, %k8 : index
+        %n_kgc1 = index.add %k_hoff, %n_klc1 : index
+        %n_kr1_o = index.madd %n_stabs, %k_s2, %n_kgc1 : index
+        %n_kr1_a = index.assume %n_kr1_o [range(%n_kr1_o, 0, 2147483639), lt(%n_kr1_o, %k_lim8)] : index
+        %n_kr1_raw = vector.load %kg_view[%n_kr1_a] : view<[%k_span]xf32> -> vector<8xf32>
+        %n_qlc1 = index.add %scol, %k8 : index
+        %n_qgc1 = index.add %q_hoff, %n_qlc1 : index
+        %n_qr1_o = index.madd %n_stabs, %q_s2, %n_qgc1 : index
+        %n_qr1_a = index.assume %n_qr1_o [range(%n_qr1_o, 0, 2147483639), lt(%n_qr1_o, %q_lim8)] : index
+        %n_qr1_raw = vector.load %qg_view[%n_qr1_a] : view<[%q_span]xf32> -> vector<8xf32>
+        %n_kinv_v = vector.splat %n_kinv0 : vector<8xf32>
+        %n_qinv_v = vector.splat %n_qinv0 : vector<8xf32>
+        %n_kr0_norm = vector.mulf %n_kr0_raw, %n_kinv_v : vector<8xf32>
+        %n_kr0_half = vector.fptrunc %n_kr0_norm : vector<8xf32> to vector<8xf16>
+        %n_qr0_norm = vector.mulf %n_qr0_raw, %n_qinv_v : vector<8xf32>
+        %n_qr0_half = vector.fptrunc %n_qr0_norm : vector<8xf32> to vector<8xf16>
+        %n_kr1_norm = vector.mulf %n_kr1_raw, %n_kinv_v : vector<8xf32>
+        %n_kr1_half = vector.fptrunc %n_kr1_norm : vector<8xf32> to vector<8xf16>
+        %n_qr1_norm = vector.mulf %n_qr1_raw, %n_qinv_v : vector<8xf32>
+        %n_qr1_half = vector.fptrunc %n_qr1_norm : vector<8xf32> to vector<8xf16>
+        scf.yield %n_kr0_half, %n_qr0_half, %n_kr1_half, %n_qr1_half : vector<8xf16>, vector<8xf16>, vector<8xf16>, vector<8xf16>
+      }
       %n_vlc0 = index.add %vlc, %k0 : index
       %n_vgc0 = index.add %vcol_wg, %n_vlc0 : index
       %n_vr0_o = index.madd %n_stabs, %v_s2, %n_vgc0 : index
@@ -3240,7 +3327,7 @@ kernel.def target(@ggml_wave32) export("ggml_gdn_chunk_split") @ggml_gdn_chunk_s
           vector.store %obv1, %dst_view[%od_1a] : vector<8xf32>, view<[%dst_span]xf32>
         }
       }
-      scf.yield %sn0, %sn1, %sn2, %sn3, %sn4, %sn5, %sn6, %sn7, %n_kinv0, %n_qinv0, %n_kr0, %n_qr0, %n_kr1, %n_qr1, %n_vr0, %n_vr1, %n_ttv, %n_tpv, %n_sgv : vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, f32, f32, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<4xf16>, vector<4xf16>, f32
+      scf.yield %sn0, %sn1, %sn2, %sn3, %sn4, %sn5, %sn6, %sn7, %n_kr0, %n_qr0, %n_kr1, %n_qr1, %n_vr0, %n_vr1, %n_ttv, %n_tpv, %n_sgv : vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf16>, vector<8xf16>, vector<8xf16>, vector<8xf16>, vector<8xf32>, vector<8xf32>, vector<4xf16>, vector<4xf16>, f32
     }
     %so0_0 = index.add %sidx_l, %k0 : index
     %sov0_0 = vector.extract %fin0[0] : vector<8xf32> -> f32

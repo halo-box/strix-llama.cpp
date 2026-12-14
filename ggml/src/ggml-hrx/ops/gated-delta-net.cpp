@@ -102,7 +102,14 @@ static bool ggml_hrx_gdn_chunk_run(ggml_backend_hrx_context * ctx, const ggml_te
     const int64_t n_heads  = v->ne[1];
     const int64_t n_tokens = v->ne[2];
     const int64_t n_chunks = (n_tokens + 31) / 32;
-    const int64_t tp_span  = n_chunks * n_heads * GGML_HRX_GDN_CHUNK_TP_HALVES;
+    // Qwen4 on gfx1151, pp4096: sharing normalized Q and K between two value heads cut prep plus scan from 62.0 to 58.9 ms.
+    // Keep the direct reads for standalone GDN. Without the L2 and gate fusions the extra stores cost more than they save.
+    const bool share_qk = qk_raw && gate && n_tokens >= 512 && n_heads == 2 * q->ne[1];
+    const int64_t qk_halves = share_qk ? 2 * 32 * 128 * q->ne[1] : 0;
+    const int64_t tp_span = n_chunks * (n_heads * GGML_HRX_GDN_CHUNK_TP_HALVES + qk_halves);
+    if (tp_span > INT_MAX / 2) {
+        return false;
+    }
     const char *  l2norm   = qk_raw != nullptr ? "1" : "0";
 
     int64_t qs[GGML_MAX_DIMS];
@@ -119,7 +126,7 @@ static bool ggml_hrx_gdn_chunk_run(ggml_backend_hrx_context * ctx, const ggml_te
     ggml_hrx_kernel_desc prep;
     prep.file   = "ssm/gated_delta_net_chunk.loom";
     prep.symbol = "ggml_gdn_chunk_prep";
-    prep.config = { { "ggml.gdn.gather", "0" }, { "ggml.gdn.l2norm", l2norm } };
+    prep.config = { { "ggml.gdn.gather", "0" }, { "ggml.gdn.l2norm", l2norm }, { "ggml.gdn.share_qk", share_qk ? "1" : "0" } };
     if (!ggml_hrx_dispatch(ctx, ggml_hrx_get_kernel(ctx->device, prep), { n_heads },
             {
                 n_tokens, n_heads, q->ne[1], qs[1], qs[2], (int64_t) (ggml_nbytes(q) / 4), ks[1], ks[2], (int64_t) (ggml_nbytes(k) / 4),
@@ -135,7 +142,7 @@ static bool ggml_hrx_gdn_chunk_run(ggml_backend_hrx_context * ctx, const ggml_te
     ggml_hrx_kernel_desc split;
     split.file   = "ssm/gated_delta_net_chunk.loom";
     split.symbol = "ggml_gdn_chunk_split";
-    split.config = { { "ggml.gdn.gather", gather != nullptr ? "1" : "0" }, { "ggml.gdn.l2norm", l2norm },
+    split.config = { { "ggml.gdn.gather", gather != nullptr ? "1" : "0" }, { "ggml.gdn.l2norm", l2norm }, { "ggml.gdn.share_qk", share_qk ? "1" : "0" },
                      { "ggml.gdn.gate", gate != nullptr ? "1" : "0" } };
     // Without the gate, z, w and out are bindings that the kernel does not read.
     const ggml_tensor * z   = gate != nullptr ? gate->z : v;
