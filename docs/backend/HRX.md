@@ -57,6 +57,14 @@ Llama prefers an available HRX GPU for the `inkling2_loop` target. DSpark follow
 
 Add `--hrx-npu` to select the HRX GPU paired with XDNA2. It offloads eligible Q8_0 matrix multiplications when the GPU has independent work before the result is needed. The option requires an available NPU. GPU-only runs do not open the NPU. Use `--server FILE` before the two model paths to launch a binary from another build directory.
 
+## Larger prefill batches for Qwen4-35B-A3B
+
+For long prompts on Strix Halo, you can replace `-b 4096 -ub 4096` with `-b 8192 -ub 8192` on an existing HRX server. Keep `-lzm on-direct`. The larger batch changes numerics and can change greedy output. Keep 4096 if you need to reproduce the smaller batch's results.
+
+On a Ryzen AI Max+ 395 with Radeon 8060S, the larger batch raised mean prefill from 2361 +/- 31 to 2488 +/- 30 tok/s across six fresh 29k-token requests per setting. Peak sampled GPU GTT mappings grew by 3.47 GiB. Short prompts showed no gain. This test used Qwen4-35B-A3B-UD-Q4_K_XL with the Q8_0 MTP draft, the HRX prefill optimizations at `36f8b94f8` and `-c 40960 -np 1 -fa on -ctk f16 -ctv f16 --spec-type draft-mtp --spec-draft-mtp-vocab 65536 --spec-draft-n-max 3 --spec-draft-p-min 0`.
+
+The CPU perplexity and KL comparisons matched at the reported precision. Long-request MTP acceptance at temperature 1 fell from 47.02% to 45.44% at seed 1234. Across seeds 1234 through 1236, the mean change was -0.42 percentage points with a sample standard deviation of 1.61 points. Check acceptance on your workload before using the larger batch.
+
 ## Regenerate the XDNA2 GEMMs
 
 Building `ggml-hrx` runs the Python 3 standard-library generator in `ggml/src/ggml-hrx/npu/`. It combines the signed INT8 core program with the DMA and compute schedule for each supported K dimension (2304 or 3072) and group count (1 or 2). CMake embeds the resulting four Loom files in the library. To inspect one independently:
