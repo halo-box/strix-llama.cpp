@@ -92,11 +92,12 @@ static int ggml_hrx_qsa_expand_match(const ggml_hrx_device_context * dev, const 
         !ggml_hrx_only_used_by(g, add_mask, 1))) {
         return -1;
     }
+    // gfx1151, Qwen4 at 4352 cells: expansion and masking before top-k took 5 ms vs 43 ms across 80 strips.
     if (map->type != GGML_TYPE_I32 || !ggml_is_vector(map) || !ggml_is_contiguous(map) ||
         mask->type != GGML_TYPE_F16 || !ggml_is_matrix(mask) || !ggml_is_contiguous(mask) ||
         result->type != GGML_TYPE_F32 || !ggml_is_matrix(result) || !ggml_is_contiguous(result) ||
         mask->ne[0] != map->ne[0] || mask->ne[1] != score->ne[1] || !ggml_are_same_shape(mask, result) ||
-        map->ne[0] < 8192 || map->ne[0] > 65536 || map->ne[0] % 256 != 0) {
+        map->ne[0] < 4096 || map->ne[0] > 65536 || map->ne[0] % 256 != 0) {
         return -1;
     }
     inputs = { score, map, mask };

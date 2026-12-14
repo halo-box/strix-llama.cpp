@@ -20704,6 +20704,9 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_topk_qsa(512,  2048,  2, 1, 1500));
     test_cases.emplace_back(new test_topk_qsa(256,  2048,  4, 2, 2000));
     test_cases.emplace_back(new test_topk_qsa(64,   256,   2, 1, 200));  // small k: unfused fallback
+    for (int cells : {3840, 4096, 4352}) {
+        test_cases.emplace_back(new test_topk_qsa(cells / 4, cells, 512, 1, 2048, true));
+    }
     test_cases.emplace_back(new test_topk_qsa(2048, 8192, 128, 1, 2048, true));
 
     // qwen4exp QSA indexer scorer (QSA_SCORE on Vulkan): K, blocks, queries, streams, bias, exact, pooled blocks, q_first, q rows

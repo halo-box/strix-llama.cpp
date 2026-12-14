@@ -24,7 +24,7 @@ kernel.def target(@ggml_wave32) export("ggml_qsa_expand_scores_f32") @ggml_qsa_e
   %groups = index.div %rounded, %c512 : index
   kernel.launch.config workgroups(%groups, %queries, %c1) workgroup_size(%c128, %c1, %c1) : index
 } launch(%cells_in: index, %blocks_in: index, %score_span_in: index, %dst_span_in: index, %scores: buffer, %map: buffer, %mask: buffer, %dst: buffer) {
-  %cells = index.assume %cells_in [range(%cells_in, 8192, 65536), multiple_of(%cells_in, 256)] : index
+  %cells = index.assume %cells_in [range(%cells_in, 4096, 65536), multiple_of(%cells_in, 256)] : index
   %blocks = index.assume %blocks_in [range(%blocks_in, 1, 16384)] : index
   %span = index.assume %score_span_in [range(%score_span_in, 1, 8388608)] : index
   %dst_span = index.assume %dst_span_in [range(%dst_span_in, 4, 33554432)] : index
