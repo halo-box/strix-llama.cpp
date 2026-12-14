@@ -113,7 +113,7 @@ int  ggml_hrx_fuse_ssm_conv_concat(ggml_backend_hrx_context * ctx, const ggml_cg
 int  ggml_hrx_fuse_gdn_conv(ggml_backend_hrx_context * ctx, const ggml_cgraph * cgraph, int i, std::vector<int> * absorbed);
 int  ggml_hrx_fuse_gdn_conv_panel(ggml_backend_hrx_context * ctx, const ggml_cgraph * cgraph, int i, std::vector<int> * absorbed);
 bool ggml_hrx_gdn_panel_mul_mat_ok(const ggml_hrx_device_context * dev, const ggml_tensor * node);
-ggml_hrx_kernel * ggml_hrx_gdn_panel_mul_mat_kernel(ggml_backend_hrx_context * ctx, ggml_type type, int64_t n);
+ggml_hrx_kernel * ggml_hrx_gdn_panel_mul_mat_kernel(ggml_backend_hrx_context * ctx, ggml_type type, int64_t n, bool x16, bool scan);
 bool ggml_hrx_gdn_panel_mul_mat(ggml_backend_hrx_context * ctx, ggml_hrx_kernel * kernel, const ggml_tensor * node,
                               const ggml_tensor * taps, const ggml_tensor * edges, const ggml_tensor * dst);
 

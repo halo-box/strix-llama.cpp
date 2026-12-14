@@ -306,6 +306,23 @@ static bool ggml_hrx_gdn_panel_match_at(const ggml_backend_hrx_context * ctx, co
     if (!ggml_hrx_gconv_read_by(g, i, mm, x, nullptr) || !ggml_hrx_gconv_read_by(g, k_x, x, store, conv)) {
         return false;
     }
+    // Fold CONT(PERMUTE(RESHAPE(silu))) only for the head-major scan layout.
+    int end = k_silu;
+    const int next = ggml_hrx_next_node(g, k_silu);
+    const auto * dst = next >= 0 ? g->nodes[next] : nullptr;
+    if (mm->src[1]->type == GGML_TYPE_F16 && dst && dst->op == GGML_OP_CONT && dst->src[0] &&
+        dst->type == GGML_TYPE_F32 && ggml_is_contiguous(dst) &&
+        dst->ne[0] == 128 && dst->ne[1] == n && dst->ne[2] == 64 && dst->ne[3] == 1) {
+        const auto * perm = dst->src[0];
+        const auto * flat = perm->src[0];
+        if (perm->op == GGML_OP_PERMUTE && perm->view_src == silu && perm->view_offs == 0 &&
+            ggml_are_same_shape(perm, dst) && perm->nb[0] == sizeof(float) && perm->nb[1] == 8192 * sizeof(float) &&
+            perm->nb[2] == 128 * sizeof(float) && flat && flat->op == GGML_OP_RESHAPE && flat->src[0] == silu &&
+            ggml_hrx_only_used_by(g, silu, 1) && ggml_hrx_only_used_by(g, flat, 1) && ggml_hrx_only_used_by(g, perm, 1)) {
+            end = next;
+            silu = dst;
+        }
+    }
     const ggml_tensor * live[] = { mm->src[0], mm->src[1], taps, store };
     for (const ggml_tensor * t : live) {
         if (ggml_hrx_overlap(silu, t)) {
@@ -324,7 +341,7 @@ static bool ggml_hrx_gdn_panel_match_at(const ggml_backend_hrx_context * ctx, co
     m.taps  = taps;
     m.state = store;
     m.silu  = silu;
-    m.last  = k_silu;
+    m.last  = end;
     return true;
 }
 
@@ -339,7 +356,9 @@ int ggml_hrx_fuse_gdn_conv_panel(ggml_backend_hrx_context * ctx, const ggml_cgra
     desc.file   = "ssm/gdn_conv_panel.loom";
     const bool tail = n % 256 != 0;
     desc.symbol = tail ? "ggml_gdn_conv_panel_edges_tail" : "ggml_gdn_conv_panel_edges";
-    ggml_hrx_kernel * project = ggml_hrx_gdn_panel_mul_mat_kernel(ctx, mm->src[0]->type, n);
+    const bool scan = match.silu->op == GGML_OP_CONT;
+    desc.config = { { "ggml.gdn.scan_rows", scan ? "1" : "0" } };
+    ggml_hrx_kernel * project = ggml_hrx_gdn_panel_mul_mat_kernel(ctx, mm->src[0]->type, n, mm->src[1]->type == GGML_TYPE_F16, scan);
     ggml_hrx_kernel * repair  = ggml_hrx_get_kernel(ctx->device, desc);
     if (project == nullptr || repair == nullptr) {
         return -1;

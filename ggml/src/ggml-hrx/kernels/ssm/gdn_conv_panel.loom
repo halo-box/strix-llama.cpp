@@ -20,6 +20,28 @@ func.def inline @ggml_hrx_gdn_panel_silu(%w0: f32, %w1: f32, %w2: f32, %w3: f32,
   func.return %y : f32
 }
 
+config.decl @ggml.gdn.scan_rows : %v: index where [range(%v, 0, 1)]
+
+func.def inline @ggml_hrx_gdn_panel_store(%out: buffer, %nt: index, %ch: index, %t: index, %y: f32) {
+  %zero = index.constant 0 : offset
+  %c1 = index.constant 1 : index
+  %c128 = index.constant 128 : index
+  %mode = config.get @ggml.gdn.scan_rows : index
+  %scan = index.cmp eq, %mode, %c1 : index
+  %row = index.assume %t [lt(%t, %nt)] : index
+  %col = index.assume %ch [range(%ch, 0, 8191)] : index
+  scf.if %scan {
+    %head = index.div %col, %c128 : index
+    %lane = index.rem %col, %c128 : index
+    %v = buffer.view %out[%zero] : buffer -> view<64x[%nt]x128xf32>
+    view.store %y, %v[%head, %row, %lane] : f32, view<64x[%nt]x128xf32>
+  } else {
+    %v = buffer.view %out[%zero] : buffer -> view<[%nt]x8192xf32>
+    view.store %y, %v[%row, %col] : f32, view<[%nt]x8192xf32>
+  }
+  func.return
+}
+
 func.def inline @ggml_hrx_gdn_panel_body(%tile: buffer, %raw: buffer, %out: buffer, %weight: buffer, %row_origin: index, %ch_origin: index, %n_tokens: index, %n_edges: index, %allow_tail: i1, %step: index) {
   %zero = index.constant 0 : offset
   %c0 = index.constant 0 : index
@@ -42,7 +64,6 @@ func.def inline @ggml_hrx_gdn_panel_body(%tile: buffer, %raw: buffer, %out: buff
   %edge0 = index.mul %panel, %c6 : index
   %local = buffer.view %tile[%zero] : buffer -> view<64x128xf32>
   %raw_view = buffer.view %raw[%zero] : buffer -> view<[%n_edges]x8192xf32>
-  %out_view = buffer.view %out[%zero] : buffer -> view<[%n_tokens]x8192xf32>
   %w_view = buffer.view %weight[%zero] : buffer -> view<8192x4xf32>
   %w0 = view.load %w_view[%ch, %c0] : view<8192x4xf32> -> f32
   %w1 = view.load %w_view[%ch, %c1] : view<8192x4xf32> -> f32
@@ -104,7 +125,7 @@ func.def inline @ggml_hrx_gdn_panel_body(%tile: buffer, %raw: buffer, %out: buff
       %y = func.call @ggml_hrx_gdn_panel_silu(%w0, %w1, %w2, %w3, %x0, %x1, %x2, %v) : (f32, f32, f32, f32, f32, f32, f32, f32) -> (f32)
       %t_v = index.add %row_origin, %rr : index
       %t = index.assume %t_v [range(%t_v, 0, 32767), lt(%t_v, %n_tokens)] : index
-      view.store %y, %out_view[%t, %ch] : f32, view<[%n_tokens]x8192xf32>
+      func.call @ggml_hrx_gdn_panel_store(%out, %n_tokens, %ch, %t, %y) : (buffer, index, index, index, f32)
     }
   }
   func.return
@@ -295,7 +316,6 @@ func.def inline @ggml_hrx_gdn_panel_edges(%n_tokens_in: index, %past: buffer, %w
   %edge = index.mul %panel, %c6 : index
   %first = index.cmp eq, %panel, %c0 : index
   %raw_view = buffer.view %raw[%zero] : buffer -> view<[%n_edges]x8192xf32>
-  %out_view = buffer.view %out[%zero] : buffer -> view<[%n_tokens]x8192xf32>
   %w_view = buffer.view %weight[%zero] : buffer -> view<8192x4xf32>
   %p_view = buffer.view %past[%zero] : buffer -> view<8192x3xf32>
   %s_view = buffer.view %state[%zero] : buffer -> view<8192x3xf32>
@@ -332,7 +352,7 @@ func.def inline @ggml_hrx_gdn_panel_edges(%n_tokens_in: index, %past: buffer, %w
       %y = func.call @ggml_hrx_gdn_panel_silu(%w0, %w1, %w2, %w3, %a, %b, %c, %x) : (f32, f32, f32, f32, f32, f32, f32, f32) -> (f32)
       %t_v = index.add %start, %i : index
       %t = index.assume %t_v [range(%t_v, 0, 32767), lt(%t_v, %n_tokens)] : index
-      view.store %y, %out_view[%t, %ch] : f32, view<[%n_tokens]x8192xf32>
+      func.call @ggml_hrx_gdn_panel_store(%out, %n_tokens, %ch, %t, %y) : (buffer, index, index, index, f32)
       scf.yield %b, %c, %x : f32, f32, f32
     } else {
       scf.yield %a, %b, %c : f32, f32, f32

@@ -9,6 +9,7 @@ func.decl @ggml_hrx_hc_sigmoid4(%v: vector<4xf32>) -> (vector<4xf32>)
 func.decl @ggml_hrx_mmq8_block_at(%weight: buffer, %w_span: index, %block_base: index) -> (i16, vector<8xi16>, vector<8xi16>)
 template.decl @ggml.q8_0.decode32_f16(%d_bits: i16, %q0: vector<8xi16>, %q1: vector<8xi16>) -> (vector<8xf16>, vector<8xf16>, vector<8xf16>, vector<8xf16>)
 
+config.decl @ggml.dsv4_hc.stage_mix : %v: index where [range(%v, 0, 1)]
 config.decl @ggml.dsv4_hc.q8_input_f16 : %v: index where [range(%v, 0, 1)]
 config.decl @ggml.dsv4_hc.q8_tail : %v: index where [range(%v, 0, 1)]
 
@@ -176,7 +177,7 @@ func.def inline @ggml_hrx_hc_gate_panel(%stage: buffer, %sr0: index, %sr1: index
   func.return
 }
 
-func.def inline @ggml_hrx_hc_mix_panel(%w_stage: buffer, %x_stage: buffer, %xp: buffer, %dst: buffer, %xs1: index, %xs2: index, %x_span: index, %ds1: index, %d_span: index, %embd0: index, %token0: index, %n_cols: index, %scale: f32, %inv_rms: buffer, %gamma: buffer) {
+func.def inline @ggml_hrx_hc_mix_panel(%w_stage: buffer, %x_stage: buffer, %xp: buffer, %dst: buffer, %xs1: index, %xs2: index, %x_span: index, %ds1: index, %d_span: index, %embd0: index, %token0: index, %n_cols: index, %scale: f32, %inv_rms: buffer, %gamma: buffer, %mixed: buffer) {
   %c0 = index.constant 0 : index
   %c1 = index.constant 1 : index
   %c2 = index.constant 2 : index
@@ -253,6 +254,11 @@ func.def inline @ggml_hrx_hc_mix_panel(%w_stage: buffer, %x_stage: buffer, %xp: 
       %y = vector.mulf %a3, %scale4 : vector<4xf32>
       %off = index.madd %token, %ds1, %embd : index
       func.call @ggml_hrx_hc_store4(%dst, %d_span, %off, %y, %c0) : (buffer, index, index, vector<4xf32>, index) -> ()
+      %stage = config.get @ggml.dsv4_hc.stage_mix : index
+      %write = index.cmp eq, %stage, %c1 : index
+      scf.if %write {
+        func.call @ggml_hrx_hc_store4(%mixed, %d_span, %off, %y, %c1) : (buffer, index, index, vector<4xf32>, index) -> ()
+      }
     }
   }
   func.return
@@ -270,7 +276,7 @@ kernel.def target(@ggml_wave32) export("ggml_dsv4_hc_q8_prefill_up_mix_invrms") 
   %tokens_up = index.add %tokens, %padding : index
   %tiles_y = index.div %tokens_up, %c128 : index
   kernel.launch.config workgroups(%tiles_x, %tiles_y, %one) workgroup_size(%wg_size, %one, %one) : index
-} launch(%k_size: index, %n_rows: index, %n_cols: index, %w_span: index, %x_span: index, %w_s1: index, %x_s1: index, %scale_bits: index, %xs1: index, %xs2: index, %xp_span: index, %pre_s1: index, %pre_span: index, %weight: buffer, %input: buffer, %xp: buffer, %dst: buffer, %inv_rms: buffer, %gamma: buffer) {
+} launch(%k_size: index, %n_rows: index, %n_cols: index, %w_span: index, %x_span: index, %w_s1: index, %x_s1: index, %scale_bits: index, %xs1: index, %xs2: index, %xp_span: index, %pre_s1: index, %pre_span: index, %weight: buffer, %input: buffer, %xp: buffer, %dst: buffer, %inv_rms: buffer, %gamma: buffer, %mixed: buffer) {
   %c0 = index.constant 0 : index
   %c2 = index.constant 2 : index
   %c16 = index.constant 16 : index
@@ -313,7 +319,7 @@ kernel.def target(@ggml_wave32) export("ggml_dsv4_hc_q8_prefill_up_mix_invrms") 
     }
     kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
     %token0 = index.madd %panel, %c64, %col0 : index
-    func.call @ggml_hrx_hc_mix_panel(%w_stage, %x_stage, %px, %dc, %xs1, %xs2, %xp_span, %pre_s1, %pre_span, %row0, %token0, %n_cols, %scale, %inv_rms, %gamma) : (buffer, buffer, buffer, buffer, index, index, index, index, index, index, index, index, f32, buffer, buffer) -> ()
+    func.call @ggml_hrx_hc_mix_panel(%w_stage, %x_stage, %px, %dc, %xs1, %xs2, %xp_span, %pre_s1, %pre_span, %row0, %token0, %n_cols, %scale, %inv_rms, %gamma, %mixed) : (buffer, buffer, buffer, buffer, index, index, index, index, index, index, index, index, f32, buffer, buffer, buffer) -> ()
     kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
   }
   kernel.return

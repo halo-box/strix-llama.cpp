@@ -59,6 +59,7 @@ int ggml_hrx_fuse_shexp_glu(ggml_backend_hrx_context * ctx, const ggml_cgraph * 
     desc.symbol = "ggml_mul_mat_wmma_q8_glu_r256";
     desc.libs   = { "motifs/common.loom", "motifs/float.loom", "motifs/q8_0.loom", "motifs/wmma.loom", "matmul/lib/mm_core.loom",
                     "matmul/lib/mm_wmma.loom", "matmul/mul_mat_wmma_q8_0.loom" };
+    desc.config = { { "ggml.mul_mat.r256_x16", "0" } };
     ggml_hrx_kernel * kernel = ggml_hrx_get_kernel(ctx->device, desc);
     if (kernel == nullptr) {
         return -1;

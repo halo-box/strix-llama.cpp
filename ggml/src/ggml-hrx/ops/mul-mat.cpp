@@ -623,6 +623,7 @@ bool ggml_hrx_op_mul_mat(ggml_backend_hrx_context * ctx, const ggml_tensor * nod
         desc.libs.push_back("motifs/wmma.loom");
     }
     if (wmma_q8_r256) {
+        desc.config.push_back({ "ggml.mul_mat.r256_x16", "0" });
         // On gfx1151, full-tile stores cut 3072-to-2304 time by 7-13%. Use the checked stores on the last partial tile.
         const bool full_cols = x->ne[1] % 128 == 0;
         const bool direct = strcmp(ctx->device->arch->name, "gfx1151") == 0 && ds[1] == w->ne[1] &&
@@ -718,7 +719,8 @@ bool ggml_hrx_gdn_panel_mul_mat_ok(const ggml_hrx_device_context * dev, const gg
     const int64_t n = node->ne[1];
     int64_t xs[GGML_MAX_DIMS];
     const bool q8 = w->type == GGML_TYPE_Q8_0;
-    return (w->type == GGML_TYPE_Q4_K || w->type == GGML_TYPE_Q6_K || q8) && x->type == GGML_TYPE_F32 &&
+    return (w->type == GGML_TYPE_Q4_K || w->type == GGML_TYPE_Q6_K || q8) &&
+           (x->type == GGML_TYPE_F32 || (q8 && n >= 2048 && x->type == GGML_TYPE_F16)) &&
            w->ne[0] == 2048 && w->ne[1] == 8192 && w->ne[2] == 1 && w->ne[3] == 1 &&
            x->ne[0] == 2048 && x->ne[1] == n && x->ne[2] == 1 && x->ne[3] == 1 &&
            node->ne[0] == 8192 && node->ne[2] == 1 && node->ne[3] == 1 &&
@@ -728,7 +730,7 @@ bool ggml_hrx_gdn_panel_mul_mat_ok(const ggml_hrx_device_context * dev, const gg
            ggml_is_contiguous(w) && ggml_is_contiguous(x) && ggml_is_contiguous(node);
 }
 
-ggml_hrx_kernel * ggml_hrx_gdn_panel_mul_mat_kernel(ggml_backend_hrx_context * ctx, ggml_type type, int64_t n) {
+ggml_hrx_kernel * ggml_hrx_gdn_panel_mul_mat_kernel(ggml_backend_hrx_context * ctx, ggml_type type, int64_t n, bool x16, bool scan) {
     const bool q8 = type == GGML_TYPE_Q8_0;
     ggml_hrx_kernel_desc desc;
     desc.file   = "ssm/gdn_conv_panel.loom";
@@ -737,9 +739,12 @@ ggml_hrx_kernel * ggml_hrx_gdn_panel_mul_mat_kernel(ggml_backend_hrx_context * c
     desc.libs   = ggml_hrx_mul_mat_libs;
     desc.libs.insert(desc.libs.end(), { "matmul/lib/mm_wmma.loom", "motifs/wmma.loom",
                                         q8 ? "matmul/mul_mat_wmma_q8_0.loom" : "matmul/mul_mat_wmma_k.loom" });
-    if (!q8) {
+    if (q8 && n >= 2048) {
+        desc.config = { { "ggml.mul_mat.r256_x16", x16 ? "1" : "0" } };
+    } else if (!q8) {
         desc.config = { { "ggml.mul_mat.weight_type", std::to_string(ggml_hrx_mul_mat_weight_type(type)) } };
     }
+    desc.config.push_back({ "ggml.gdn.scan_rows", scan ? "1" : "0" });
     return ggml_hrx_get_kernel(ctx->device, desc);
 }
 
@@ -751,7 +756,7 @@ bool ggml_hrx_gdn_panel_mul_mat(ggml_backend_hrx_context * ctx, ggml_hrx_kernel 
     const size_t     unit = ggml_hrx_mul_mat_weight_unit(w->type);
     return ggml_hrx_dispatch(ctx, kernel, { n },
         { n, (int64_t) (w->nb[1] / unit), (int64_t) (ggml_nbytes(w) / unit),
-          (int64_t) (x->nb[1] / sizeof(float)), (int64_t) (ggml_nbytes(x) / sizeof(float)) },
+          x->ne[0], ggml_nelements(x) },
         { w, x, taps, edges, dst });
 }
 

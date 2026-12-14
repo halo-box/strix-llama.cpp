@@ -8237,11 +8237,12 @@ struct test_gdn_conv_panel : public test_case {
     const bool inplace;
     const int64_t n;
     const bool alias;
+    const bool stage;
 
-    test_gdn_conv_panel(ggml_type type, bool inplace, int64_t n = 0, bool alias = false)
-        : type(type), inplace(inplace), n(n), alias(alias) {}
+    test_gdn_conv_panel(ggml_type type, bool inplace, int64_t n = 0, bool alias = false, bool stage = false)
+        : type(type), inplace(inplace), n(n), alias(alias), stage(stage) {}
     std::string op_desc(ggml_tensor *) override { return "GDN_CONV_PANEL"; }
-    std::string vars() override { return VARS_TO_STR3(type, inplace, n) + (alias ? ",alias=1" : ""); }
+    std::string vars() override { return VARS_TO_STR3(type, inplace, n) + (stage ? ",stage=1" : "") + (alias ? ",alias=1" : ""); }
     bool run_whole_graph() override { return true; }
     bool use_scheduler_allocation() override { return true; }
     std::vector<ggml_tensor *> fusion_test_nodes() override { return outputs; }
@@ -8275,6 +8276,7 @@ struct test_gdn_conv_panel : public test_case {
         for (ggml_tensor * t : { w, x, taps, history }) {
             ggml_set_input(t);
         }
+        ggml_tensor * mixed = stage ? ggml_cast(ctx, x, GGML_TYPE_F16) : x;
         auto chain = [&](bool reference) {
             ggml_tensor * cache = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 3 * C);
             ggml_tensor * src = inplace ? ggml_cpy(ctx, history, cache) : history;
@@ -8289,11 +8291,11 @@ struct test_gdn_conv_panel : public test_case {
             if (q8 && !reference) {
                 ggml_tensor * wqkv = ggml_view_2d(ctx, w, 2048, C, w->nb[1], 0);
                 ggml_tensor * wz = ggml_view_2d(ctx, w, 2048, Z, w->nb[1], C * w->nb[1]);
-                z = ggml_mul_mat(ctx, wz, x);
+                z = ggml_mul_mat(ctx, wz, mixed);
                 ggml_build_forward_expand(gf, z);
-                qkv = ggml_reshape_3d(ctx, ggml_mul_mat(ctx, wqkv, x), C, T, 1);
+                qkv = ggml_reshape_3d(ctx, ggml_mul_mat(ctx, wqkv, mixed), C, T, 1);
             } else {
-                ggml_tensor * mm = ggml_mul_mat(ctx, w, x);
+                ggml_tensor * mm = ggml_mul_mat(ctx, w, mixed);
                 if (reference) {
                     ggml_set_output(mm);
                 }
@@ -8312,6 +8314,10 @@ struct test_gdn_conv_panel : public test_case {
             if (backing) {
                 out->view_src = backing;
                 out->view_offs = 0;
+            }
+            if (stage) {
+                auto * heads = ggml_reshape_3d(ctx, out, 128, C / 128, T);
+                out = ggml_cont(ctx, ggml_permute(ctx, heads, 0, 2, 1, 3));
             }
             ggml_build_forward_expand(gf, out);
             return std::array<ggml_tensor *, 3>{ out, state, z };
@@ -21654,6 +21660,8 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_gdn_conv_panel(GGML_TYPE_Q6_K, true));
     test_cases.emplace_back(new test_gdn_conv_panel(GGML_TYPE_Q8_0, false));
     test_cases.emplace_back(new test_gdn_conv_panel(GGML_TYPE_Q8_0, true));
+    test_cases.emplace_back(new test_gdn_conv_panel(GGML_TYPE_Q8_0, true, 2048, false, true));
+    test_cases.emplace_back(new test_gdn_conv_panel(GGML_TYPE_Q8_0, false, 4092, false, true));
     test_cases.emplace_back(new test_gdn_conv_panel(GGML_TYPE_Q8_0, true, 2049));
     test_cases.emplace_back(new test_gdn_conv_panel(GGML_TYPE_Q8_0, false, 2050));
     test_cases.emplace_back(new test_gdn_conv_panel(GGML_TYPE_Q8_0, true, 4092));

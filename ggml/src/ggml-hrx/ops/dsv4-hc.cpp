@@ -1075,6 +1075,15 @@ int ggml_hrx_fuse_dsv4_hc_deferred(ggml_backend_hrx_context * ctx, const ggml_cg
         ggml_hrx_fuse_dsv4_hc_q8_up(ctx, g, up_index, &unused) != m.last) {
         return -1;
     }
+    const int next = ggml_hrx_next_node(g, m.last);
+    const ggml_tensor * cast = next >= 0 ? g->nodes[next] : nullptr;
+    if (!ggml_hrx_hc_deferred_shape(cast, GGML_TYPE_F16, 2048, nt) || cast->op != GGML_OP_CPY ||
+        cast->src[0] != m.pre || cast->src[1] != cast || !ggml_hrx_tensor_on_device(cast) || ggml_hrx_offset(cast) % 16 ||
+        ggml_hrx_overlap(cast, m.pre) || ggml_hrx_overlap(cast, post) || ggml_hrx_overlap(cast, m.inject) ||
+        ggml_hrx_overlap(cast, wu) || ggml_hrx_overlap(cast, m.gamma)) {
+        cast = nullptr;
+    }
+    const int last = cast ? next : m.last;
     const bool ragged = nt % 128 != 0;
     ggml_hrx_kernel_desc pair;
     pair.file = "matmul/q8_hc_pair_deferred.loom";
@@ -1090,6 +1099,7 @@ int ggml_hrx_fuse_dsv4_hc_deferred(ggml_backend_hrx_context * ctx, const ggml_cg
                "matmul/lib/mm_core.loom", "matmul/lib/mm_wmma.loom", "matmul/mul_mat_wmma_q8_0.loom",
                "matmul/mul_mat_wmma_bf16.loom", "fused/dsv4_hc.loom"};
     up.config = {{"ggml.dsv4_hc.q8_input_f16", "1"},
+                 {"ggml.dsv4_hc.stage_mix", cast ? "1" : "0"},
                  {"ggml.dsv4_hc.q8_tail", ragged ? "1" : "0"}};
     auto * kp = ggml_hrx_get_kernel(ctx->device, pair);
     auto * ku = ggml_hrx_get_kernel(ctx->device, up);
@@ -1116,7 +1126,7 @@ int ggml_hrx_fuse_dsv4_hc_deferred(ggml_backend_hrx_context * ctx, const ggml_cg
     }
     if (absorbed) {
         absorbed->insert(absorbed->end(), back.begin(), back.end());
-        return m.last;
+        return last;
     }
     const size_t inv_bytes = nt * 4 * sizeof(float);
     const size_t stage_offset = (inv_bytes + 63) & ~size_t(63);
@@ -1144,17 +1154,20 @@ int ggml_hrx_fuse_dsv4_hc_deferred(ggml_backend_hrx_context * ctx, const ggml_cg
         {nt, ggml_hrx_hc_bits(ggml_get_op_params_f32(m.scale, 0))}, {wd, wi, post, &stage, m.inject, &inv, m.gamma});
     ctx->dispatch_writes = nullptr;
     ctx->cur_node = m.pre;
+    const std::vector<const ggml_tensor *> up_writes = {m.pre, cast};
+    ctx->dispatch_writes = cast ? &up_writes : nullptr;
     ok = ok && ggml_hrx_dispatch(ctx, ku, {2048, nt},
         {256, 8192, nt, int64_t(ggml_nbytes(wu) / 2), ggml_hrx_hc_span(m.silu), int64_t(wu->nb[1] / 2),
          256, ggml_hrx_hc_bits(ggml_get_op_params_f32(m.pre, 0)), 2048, 8192, ggml_hrx_hc_span(post),
          2048, ggml_hrx_hc_span(m.pre)},
-        {wu, &stage, post, m.pre, &inv, m.gamma});
+        {wu, &stage, post, m.pre, &inv, m.gamma, cast ? cast : m.pre});
+    ctx->dispatch_writes = nullptr;
     ctx->dispatch_writes = nullptr;
     ctx->cur_node = post;
     if (!ok) {
         GGML_ABORT("%s: failed at nodes %d..%d", __func__, i, m.last);
     }
-    return m.last;
+    return last;
 }
 
 // Quantized HC down matvec with SCALE and SILU in the split reduce. Up and PRE stay normal nodes.

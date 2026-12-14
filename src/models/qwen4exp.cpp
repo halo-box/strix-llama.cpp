@@ -1313,11 +1313,28 @@ std::pair<ggml_tensor *, ggml_tensor *> llama_model_qwen4exp::graph::build_qkvz(
         return { qkv_mixed, z };
     }
 
-    ggml_tensor * qkv_mixed = build_lora_mm(model.layers[il].wqkv, input, model.layers[il].wqkv_s);
-    qkv_mixed = ggml_reshape_3d(ctx0, qkv_mixed, qkv_mixed->ne[0], n_seq_tokens, n_seqs);
-    cb(qkv_mixed, "linear_attn_qkv_mixed", il);
+    const auto & layer = model.layers[il];
+    ggml_tensor * qkv = build_lora_mm(layer.wqkv, input, layer.wqkv_s);
+    ggml_tensor * z = build_lora_mm(layer.wqkv_gate, input, layer.wqkv_gate_s);
 
-    ggml_tensor * z = build_lora_mm(model.layers[il].wqkv_gate, input, model.layers[il].wqkv_gate_s);
+    // On gfx1151 the 4096-token GDN panel took 128 ms with shared F16 input vs 162 ms from F32. Only the r256 panel reads F16.
+    // Alpha and beta still read the F32 mix.
+    auto can_stage = [&](const ggml_tensor * mm, int64_t rows) {
+        return mm->op == GGML_OP_MUL_MAT && mm->src[1] == input && mm->ne[0] == rows && mm->ne[1] == n_seq_tokens &&
+               mm->src[0]->type == GGML_TYPE_Q8_0 && ggml_is_contiguous(mm->src[0]) && ggml_is_matrix(mm->src[0]) &&
+               mm->op_params[1] != GGML_HINT_EXACT_BATCH && ggml_prec_get_acc(mm) != GGML_PREC_F32 &&
+               (ggml_prec_get_src(mm, 1) == GGML_PREC_UNDEFINED || ggml_prec_get_src(mm, 1) >= GGML_PREC_F16) &&
+               qwen4exp_gdn_panel_q8_enabled(mm->src[0]);
+    };
+    if (n_seqs == 1 && n_seq_tokens >= 2048 && qwen4exp_gdn_panel_q8_tokens(n_seq_tokens) && loras->empty() &&
+        input->ne[0] == 2048 && input->type == GGML_TYPE_F32 && ggml_is_matrix(input) && ggml_is_contiguous(input) &&
+        can_stage(qkv, 8192) && can_stage(z, 4096)) {
+        ggml_tensor * staged = ggml_cast(ctx0, input, GGML_TYPE_F16);
+        qkv->src[1] = staged;
+        z->src[1] = staged;
+    }
+    ggml_tensor * qkv_mixed = ggml_reshape_3d(ctx0, qkv, qkv->ne[0], n_seq_tokens, n_seqs);
+    cb(qkv_mixed, "linear_attn_qkv_mixed", il);
     cb(z, "z", il);
 
     return { qkv_mixed, z };
@@ -2657,26 +2674,23 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn_linear(
 
     ggml_tensor * conv_qkv_mix = conv_output_silu;
 
-    int64_t nb1_qkv = ggml_row_size(conv_qkv_mix->type, conv_channels);
+    const bool scan = panel_prefill && qkv_mixed->src[0]->src[1]->type == GGML_TYPE_F16 && head_k_dim == 128 && head_v_dim == 128;
+    if (scan) {
+        ggml_tensor * heads = ggml_reshape_3d(ctx0, conv_qkv_mix, 128, conv_channels / 128, n_seq_tokens);
+        conv_qkv_mix = ggml_cont(ctx0, ggml_permute(ctx0, heads, 0, 2, 1, 3));
+        ggml_build_forward_expand(gf, conv_qkv_mix);
+    }
 
-    // Extract the convolved Q, K, V from conv_output
-    ggml_tensor * q_conv = ggml_view_4d(ctx0, conv_qkv_mix, head_k_dim, num_k_heads, n_seq_tokens, n_seqs,
-            ggml_row_size(conv_qkv_mix->type, head_k_dim),
-            nb1_qkv,
-            nb1_qkv * n_seq_tokens,
-            0);
-
-    ggml_tensor * k_conv = ggml_view_4d(ctx0, conv_qkv_mix, head_k_dim, num_k_heads, n_seq_tokens, n_seqs,
-            ggml_row_size(conv_qkv_mix->type, head_k_dim),
-            nb1_qkv,
-            nb1_qkv * n_seq_tokens,
-            head_k_dim * num_k_heads * ggml_element_size(conv_qkv_mix));
-
-    ggml_tensor * v_conv = ggml_view_4d(ctx0, conv_qkv_mix, head_v_dim, num_v_heads, n_seq_tokens, n_seqs,
-            ggml_row_size(conv_qkv_mix->type, head_v_dim),
-            nb1_qkv,
-            nb1_qkv * n_seq_tokens,
-            ggml_row_size(conv_qkv_mix->type, 2 * head_k_dim * num_k_heads));
+    auto view_heads = [&](int64_t dim, int64_t heads, int64_t offset) {
+        const size_t head = ggml_row_size(conv_qkv_mix->type, dim);
+        const size_t row = ggml_row_size(conv_qkv_mix->type, conv_channels);
+        return ggml_view_4d(ctx0, conv_qkv_mix, dim, heads, n_seq_tokens, n_seqs,
+                scan ? head * n_seq_tokens : head, scan ? head : row, row * n_seq_tokens,
+                ggml_row_size(conv_qkv_mix->type, offset) * (scan ? n_seq_tokens : 1));
+    };
+    ggml_tensor * q_conv = view_heads(head_k_dim, num_k_heads, 0);
+    ggml_tensor * k_conv = view_heads(head_k_dim, num_k_heads, head_k_dim * num_k_heads);
+    ggml_tensor * v_conv = view_heads(head_v_dim, num_v_heads, 2 * head_k_dim * num_k_heads);
 
     cb(q_conv, "q_conv", il);
     cb(k_conv, "k_conv", il);
