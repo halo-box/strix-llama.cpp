@@ -17,7 +17,9 @@
 #include <unordered_map>
 #include <vector>
 
-#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+// clang on Windows links no __cpu_model for __builtin_cpu_supports
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__)) && !defined(_WIN32)
+#define COMMON_SAMPLER_AVX512
 #include <immintrin.h>
 #endif
 
@@ -114,7 +116,7 @@ struct ring_buffer {
     std::vector<T> data;
 };
 
-#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+#ifdef COMMON_SAMPLER_AVX512
 __attribute__((target("avx512f")))
 static int common_sampler_unique_max(const float * logits, int n) {
     auto best = _mm512_set1_ps(-INFINITY);
@@ -145,7 +147,7 @@ static int common_sampler_unique_max(const float * logits, int n) {
 static bool common_sampler_prefilter(const float * logits, int n, int k, const std::vector<float> & bias, std::vector<llama_token_data> & cur) {
     auto better = [](const llama_token_data & a, const llama_token_data & b) { return a.logit > b.logit; };
     cur.clear();
-#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+#ifdef COMMON_SAMPLER_AVX512
     if (k == 1 && bias.empty() && n % 16 == 0 && __builtin_cpu_supports("avx512f")) {
         const int id = common_sampler_unique_max(logits, n);
         if (id < 0) {

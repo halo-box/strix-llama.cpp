@@ -3413,7 +3413,7 @@ uint32_t llama_kv_cache_context::get_n_kv_rows() const {
 // Only trim a view when later queries own every occupied cell beyond the earlier view.
 std::pair<uint32_t, uint32_t> llama_kv_cache_context::get_query_padding_split(const llama_ubatch & u) const {
     if (sinfos.empty() || !u.token || u.is_mixed() || !u.pos || !u.seq_id || !u.n_seq_id ||
-            u.n_tokens < 2 || u.n_tokens > 4 || u.n_seqs_unq != 1 || n_kv <= LLAMA_KV_VIEW_PAD) {
+            u.n_tokens < 2 || u.n_tokens > 4 || u.n_seqs_unq != 1 || n_kv <= (int32_t) LLAMA_KV_VIEW_PAD) {
         return {};
     }
     const auto & slot = sinfos[i_cur];
@@ -3421,9 +3421,9 @@ std::pair<uint32_t, uint32_t> llama_kv_cache_context::get_query_padding_split(co
         return {};
     }
     const auto & idxs = slot.idxs[0];
-    const uint32_t prefix = n_kv - LLAMA_KV_VIEW_PAD;
+    const uint32_t prefix = (uint32_t) n_kv - LLAMA_KV_VIEW_PAD;
     const uint32_t first = idxs[0];
-    if (prefix % LLAMA_KV_VIEW_PAD != 0 || first >= prefix || idxs.back() < prefix || idxs.back() >= n_kv) {
+    if (prefix % LLAMA_KV_VIEW_PAD != 0 || first >= prefix || idxs.back() < prefix || idxs.back() >= (uint32_t) n_kv) {
         return {};
     }
     const llama_seq_id seq = u.seq_id[0][0];
