@@ -19098,6 +19098,10 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     }
     test_cases.emplace_back(new test_moe_swiglu(GGML_TYPE_Q4_K, GGML_TYPE_Q6_K, 256, 8, 2048, 512, 16));
     test_cases.emplace_back(new test_moe_swiglu(GGML_TYPE_Q4_K, GGML_TYPE_Q6_K, 256, 8, 2048, 512, 1));
+    // Straddle the 4096-route scan threshold with a partial token block.
+    for (int n : {511, 513}) {
+        test_cases.emplace_back(new test_moe_swiglu(GGML_TYPE_Q4_K, GGML_TYPE_Q6_K, 256, 8, 2048, 512, n));
+    }
     // Q5_K down or gate/up (Qwen4-35B-A3B layers 0-15 and 24-39)
     test_cases.emplace_back(new test_moe_swiglu(GGML_TYPE_Q5_K, GGML_TYPE_Q5_K, 8, 8, 2048, 512, 4, false));
     test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q5_K, GGML_TYPE_F32, 256, 8, false, 2048, 4, 512));
