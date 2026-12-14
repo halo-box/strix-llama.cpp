@@ -163,7 +163,7 @@ bool ggml_hrx_supports_qsa_rank_bitmap(const ggml_hrx_device_context * dev, cons
            ggml_is_matrix(score) && ggml_is_matrix(mask) && ggml_is_matrix(op) &&
            ggml_is_contiguous(score) && ggml_is_contiguous(map) && ggml_is_contiguous(mask) && ggml_is_contiguous(op) &&
            score->ne[0] >= 1 && score->ne[0] <= 16384 && score->ne[1] >= 128 && score->ne[1] <= 512 &&
-           map->ne[0] >= 8192 && map->ne[0] <= 49152 && map->ne[0] % 256 == 0 &&
+           map->ne[0] >= 4096 && map->ne[0] <= 49152 && map->ne[0] % 256 == 0 &&
            mask->ne[0] == map->ne[0] && mask->ne[1] == score->ne[1] &&
            op->ne[0] == map->ne[0]/32 && op->ne[1] == score->ne[1];
 }
@@ -185,7 +185,7 @@ bool ggml_hrx_op_qsa_rank_bitmap(ggml_backend_hrx_context * ctx, const ggml_tens
         { "ggml.qsa_rank.groups", std::to_string(cap) },
         { "ggml.qsa_rank.wg", cells <= 16384 ? "256" : "512" },
         { "ggml.qsa_rank.visible", node->op_params[rank_bitmap_visible_slot] ? "1" : "0" },
-        { "ggml.qsa_rank.sample", sample && std::strcmp(sample, "1") == 0 ? "1" : "0" },
+        { "ggml.qsa_rank.sample", cells >= 8192 && sample && std::strcmp(sample, "1") == 0 ? "1" : "0" },
     };
     return ggml_hrx_dispatch(ctx, ggml_hrx_get_kernel(ctx->device, desc), { score->ne[1] },
         { cells, score->ne[0], ggml_nelements(score), ggml_nelements(mask), ggml_nelements(node) },

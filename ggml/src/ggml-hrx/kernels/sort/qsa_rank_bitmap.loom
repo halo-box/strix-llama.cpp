@@ -169,11 +169,11 @@ kernel.def target(@ggml_wave32) export("ggml_qsa_rank_bitmap") @ggml_qsa_rank_bi
   kernel.launch.config workgroups(%rows, %one, %one) workgroup_size(%wg, %one, %one) : index
 } launch(%cells_in: index, %blocks_in: index, %span_in: index, %mask_span_in: index, %dst_span_in: index,
     %src: buffer, %map: buffer, %mask: buffer, %dst: buffer) {
-  %cells = index.assume %cells_in [range(%cells_in, 8192, 49152), multiple_of(%cells_in, 256)] : index
+  %cells = index.assume %cells_in [range(%cells_in, 4096, 49152), multiple_of(%cells_in, 256)] : index
   %blocks = index.assume %blocks_in [range(%blocks_in, 1, 16384)] : index
   %span = index.assume %span_in [range(%span_in, 128, 8388608)] : index
-  %mask_span = index.assume %mask_span_in [range(%mask_span_in, 1048576, 25165824)] : index
-  %dst_span = index.assume %dst_span_in [range(%dst_span_in, 32768, 786432)] : index
+  %mask_span = index.assume %mask_span_in [range(%mask_span_in, 524288, 25165824)] : index
+  %dst_span = index.assume %dst_span_in [range(%dst_span_in, 16384, 786432)] : index
   %cap = config.get @ggml.qsa_rank.groups : index
   %item = kernel.workitem.id<x> : index
   %row = kernel.workgroup.id<x> : index
@@ -197,7 +197,7 @@ kernel.def target(@ggml_wave32) export("ggml_qsa_rank_bitmap") @ggml_qsa_rank_bi
   %all_i32 = scalar.constant -1 : i32
   %k_eff_i32 = scalar.constant 2051 : i32
   %n = index.div %cells, %c4 : index
-  %assert_n = index.assume %n [range(%n, 2048, 12288), le(%n, %cap)] : index
+  %assert_n = index.assume %n [range(%n, 1024, 12288), le(%n, %cap)] : index
   %base = index.mul %row, %blocks : index
   %mask_base = index.mul %row, %cells : index
   %c32 = index.constant 32 : index

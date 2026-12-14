@@ -12576,16 +12576,18 @@ struct test_topk_qsa : public test_case {
 
     std::string op_desc(ggml_tensor * t) override {
         GGML_UNUSED(t);
-        return "TOPK_QSA";
+        return bitmap ? "QSA_RANK_BITMAP" : "TOPK_QSA";
     }
 
     std::string vars() override {
         return VARS_TO_STR6(n_blocks, n_kv, n_tps, n_stream, width, tied);
     }
 
+    using bitmap_fn = ggml_tensor * (*)(ggml_context *, ggml_tensor *, ggml_tensor *, ggml_tensor *, bool);
+    const bitmap_fn bitmap;
     const bool tied;
-    test_topk_qsa(int64_t n_blocks = 512, int64_t n_kv = 2048, int64_t n_tps = 2, int64_t n_stream = 1, int width = 1500, bool tied = false)
-        : n_blocks(n_blocks), n_kv(n_kv), n_tps(n_tps), n_stream(n_stream), width(width), tied(tied) {}
+    test_topk_qsa(int64_t n_blocks = 512, int64_t n_kv = 2048, int64_t n_tps = 2, int64_t n_stream = 1, int width = 1500, bool tied = false, bitmap_fn bitmap = nullptr)
+        : n_blocks(n_blocks), n_kv(n_kv), n_tps(n_tps), n_stream(n_stream), width(width), bitmap(bitmap), tied(tied) {}
 
     double max_err() override { return 0.0; }
     bool run_whole_graph() override { return true; }
@@ -12598,6 +12600,10 @@ struct test_topk_qsa : public test_case {
         ggml_tensor * kq_mask = ggml_new_tensor_3d(ctx, GGML_TYPE_F16, n_kv, n_tps, n_stream);
         ggml_set_name(kq_mask, "kq_mask");
 
+        if (bitmap) {
+            out = bitmap(ctx, score, cell_blk, kq_mask, true);
+            return out;
+        }
         ggml_tensor * a = ggml_cont(ctx, ggml_permute(ctx, score, 1, 0, 2, 3));
         ggml_tensor * e = ggml_get_rows(ctx, a, cell_blk);
         e = ggml_cont(ctx, ggml_permute(ctx, e, 1, 0, 2, 3));
@@ -12610,7 +12616,7 @@ struct test_topk_qsa : public test_case {
 
     std::vector<ggml_tensor *> fusion_test_nodes() override { return { out }; }
 
-    // distinct mask ramp + small scores keep every cell value unique, so no top-k ties
+    // The bitmap cases vary the visible prefix across the 2051-cell cutoff with all scores tied.
     void initialize_tensors(ggml_context * ctx) override {
         for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
             if (t->op != GGML_OP_NONE) {
@@ -12624,18 +12630,32 @@ struct test_topk_qsa : public test_case {
                 std::vector<ggml_fp16_t> data(ggml_nelements(t));
                 for (int64_t r = 0; r < ggml_nrows(t); r++) {
                     for (int64_t i = 0; i < n_kv; i++) {
-                        data[r * n_kv + i] = ggml_fp32_to_fp16(tied ? 0.0f : (float) i);
+                        data[r * n_kv + i] = ggml_fp32_to_fp16(bitmap && i >= 2000 + r ? -INFINITY : (tied ? 0.0f : (float) i));
                     }
                 }
                 ggml_backend_tensor_set(t, data.data(), 0, data.size() * sizeof(ggml_fp16_t));
             } else {
-                init_tensor_uniform(t, 0.0f, 0.5f);
+                init_tensor_uniform(t, 0.0f, bitmap ? 0.0f : 0.5f);
             }
         }
     }
 
-    // top-k output order is unspecified; compare as a set of indices
     double err(const float * a, const float * b, size_t n) override {
+        if (bitmap) {
+            // Conversion to float can lose low bits of a packed word.
+            std::vector<uint32_t> words(n);
+            ggml_backend_tensor_get(out, words.data(), 0, n*sizeof(uint32_t));
+            for (int64_t row = 0; row < n_tps; ++row) {
+                const int64_t end = std::min<int64_t>(width, 2000 + row);
+                for (int64_t cell = 0; cell < n_kv; ++cell) {
+                    if (((words[(row*n_kv + cell)/32] >> (cell%32)) & 1u) != (cell < end)) {
+                        return 1.0;
+                    }
+                }
+            }
+            return std::equal(a, a + n, b) ? 0.0 : 1.0;
+        }
+        // top-k output order is unspecified; compare as a set of indices
         std::vector<int32_t> ia(n), ib(n);
         double diff = 0.0;
         for (size_t i = 0; i < n; i++) {
@@ -16946,6 +16966,13 @@ struct test_qsa_visibility : public test_case {
 static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     std::vector<std::unique_ptr<test_case>> test_cases;
     auto * hrx = ggml_backend_reg_by_name("HRX");
+    auto bitmap = hrx ? reinterpret_cast<test_topk_qsa::bitmap_fn>(
+            ggml_backend_reg_get_proc_address(hrx, "ggml_backend_hrx_qsa_rank_bitmap")) : nullptr;
+    if (bitmap) {
+        for (int cells : {4096, 4352, 7936}) {
+            test_cases.emplace_back(new test_topk_qsa(cells / 4, cells, 128, 1, 2051, true, bitmap));
+        }
+    }
     auto visibility = hrx ? reinterpret_cast<test_qsa_visibility::make_fn>(
             ggml_backend_reg_get_proc_address(hrx, "ggml_backend_hrx_qsa_visibility")) : nullptr;
     if (visibility) {

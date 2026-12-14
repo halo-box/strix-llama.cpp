@@ -1929,9 +1929,10 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_top_k(
     const char * exact_mode = std::getenv("GGML_HRX_QSA_EXACT_BITMAP");
     const char * selected_mode = std::getenv("GGML_HRX_QSA_SELECTED_SCHEDULE");
     const auto * attn = mctx_hyb->get_attn();
+    // Qwen4 on gfx1151, 4352 cells: direct bitmaps took 6 ms vs 33 ms to expand, select, join and pack. Keep the smaller grids on top-k.
     if (exact_mode && std::strcmp(exact_mode, "1") == 0 && selected_mode && std::strcmp(selected_mode, "1") == 0 &&
         !tail_idxs && keep_index_on_hrx && blk_bias && r == 4 && hparams.indexer_top_k == 2048 &&
-        n_kv >= 8192 && n_kv <= 49152 && n_kv % 256 == 0 && n_blocks <= 16384 &&
+        n_kv >= 4096 && n_kv <= 49152 && n_kv % 256 == 0 && n_blocks <= 16384 &&
         strip >= 128 && strip <= 512 && (n_tps % strip == 0 || n_tps % strip >= 128) && q_first == 0 &&
         cparams.causal_attn && !hparams.attn_soft_cap && hparams.f_max_alibi_bias == 0.0f &&
         n_tps >= 128 && n_tps <= 32768 && kq_mask->type == GGML_TYPE_F16 && ggml_is_contiguous(kq_mask) &&
