@@ -10445,9 +10445,7 @@ static void ggml_vk_mul_mat_id_q_f16(ggml_backend_vk_context * ctx, vk_context& 
         ggml_vk_sync_buffers(ctx, subctx);
     }
     {
-        // this also zeroes the output rows of the skipped slots (negative ids), in 4-byte words of the tensor actually written
-        // (od: the f16 cast destination with d16, whose rows are half the f32 dst's; an odd f16 row leaves its last half
-        // unzeroed, the word would reach into the next row)
+        // also zeroes the rows of skipped slots (negative ids) in 4-byte words of od; f16 rows are even (ggml_vk_mmid_d16_ok)
         vk_op_count_experts_push_constants pc = { (uint32_t)nei0,
                                            (uint32_t)nei1,
                                            (uint32_t)(nbi0 / ggml_type_size(ids->type)),
@@ -20914,7 +20912,8 @@ static int ggml_vk_can_fuse_hc_up_mix(ggml_backend_vk_context * ctx, const struc
 static bool ggml_vk_mmid_d16_ok(ggml_backend_vk_context * ctx, const ggml_tensor * mmid, bool scaled, bool glu = false) {
     const ggml_tensor * src0 = mmid->src[0];
     const ggml_tensor * src1 = mmid->src[1];
-    if (mmid->type != GGML_TYPE_F32 || !ggml_is_quantized(src0->type) || ctx->device->coopmat2 ||
+    // an even row width: count_experts zeroes skipped rows in 4-byte words
+    if (mmid->ne[0] % 2 != 0 || mmid->type != GGML_TYPE_F32 || !ggml_is_quantized(src0->type) || ctx->device->coopmat2 ||
         !ggml_vk_dim01_contiguous(src0) || !ggml_is_contiguous(src1) || !ggml_is_contiguous(mmid) ||
         ggml_nbytes(src0) > ctx->device->properties.limits.maxStorageBufferRange ||
         (ctx->device->coopmat_support && ctx->device->vendor_id == VK_VENDOR_ID_INTEL)) {
