@@ -8966,6 +8966,7 @@ struct test_mul_mat_exact_batch : public test_case {
     }
 
     double max_err() override { return 0.0; }
+    double max_err(ggml_backend_t backend) override { GGML_UNUSED(backend); return 0.0; }
 
     bool run_whole_graph() override { return true; }
 };
