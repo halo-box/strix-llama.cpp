@@ -378,11 +378,13 @@ struct server_slot {
             return false;
         }
 
+        cur->pos_min = llama_memory_seq_pos_min(llama_get_memory(ctx_tgt), id);
+
         return true;
     }
 
-    bool prompt_load(server_prompt_cache & prompt_cache, const server_tokens & tokens) {
-        bool res = prompt_cache.load(prompt, tokens, ctx_tgt, ctx_dft, id);
+    bool prompt_load(server_prompt_cache & prompt_cache, const server_tokens & tokens, int32_t n_swa) {
+        bool res = prompt_cache.load(prompt, tokens, ctx_tgt, ctx_dft, id, n_swa);
         if (!res) {
             SLT_WRN(*this, "%s", "failed to load prompt from cache\n");
         }
@@ -1872,6 +1874,7 @@ private:
             SRV_TRC("%s", "use `--cache-ram 0` to disable the prompt cache\n");
 
             prompt_cache = std::make_unique<server_prompt_cache>(params_base.cache_ram_mib, n_ctx);
+            slot_sched.has_prompt_cache = true;
         } else {
             SRV_TRC("%s", "prompt cache is disabled - use `--cache-ram N` to enable it\n");
         }
@@ -2098,6 +2101,19 @@ private:
         return res;
     }
 
+    // save an idle slot with a similar chat, so that the task can start from a copy of it in another slot
+    // returns false if the state does not fit in the prompt cache
+    bool share_prompt(server_slot & slot, const server_task & task) {
+        const int32_t n_reuse = slot.prompt.n_reuse(task.tokens, n_swa, llama_memory_seq_pos_min(llama_get_memory(ctx_tgt), slot.id));
+        if (n_reuse == 0) {
+            return true; // nothing to share
+        }
+
+        slot.prompt_save(*prompt_cache);
+
+        return prompt_cache->find(task.tokens, n_swa, n_reuse - 1, task.tokens.size()) != prompt_cache->states.end();
+    }
+
     // call only when the task is sure to launch on the slot
     void update_prompt_cache(server_slot & slot, const server_task & task) {
         SRV_TRC("%s", "updating prompt cache\n");
@@ -2106,7 +2122,7 @@ private:
 
         slot.prompt_save(*prompt_cache);
 
-        bool loaded = slot.prompt_load(*prompt_cache, task.tokens);
+        bool loaded = slot.prompt_load(*prompt_cache, task.tokens, n_swa);
 
         if (!loaded) {
             // a failed restore leaves the sequence in an unknown state, so its tokens no longer describe it
@@ -2117,7 +2133,7 @@ private:
             const uint64_t id_wanted = prompt_cache->id_failed;
 
             while (!loaded && prompt_cache->contains(id_wanted) && try_clear_idle_slots()) {
-                loaded = slot.prompt_load(*prompt_cache, task.tokens);
+                loaded = slot.prompt_load(*prompt_cache, task.tokens, n_swa);
             }
 
             if (!loaded) {
@@ -3396,6 +3412,12 @@ private:
                         SRV_DBG("requested slot is unavailable, defer task, id_task = %d\n", id_task);
                         queue_tasks.defer(std::move(task));
                         break;
+                    }
+
+                    // without a copy of the shared part, continue in place
+                    if (plan.id_slot_src != -1 && !share_prompt(*get_slot_by_id(plan.id_slot_src), task)) {
+                        slot = get_slot_by_id(plan.id_slot_src);
+                        SLT_INF(*slot, "%s", "the prompt does not fit in the prompt cache, continuing in place\n");
                     }
 
                     std::vector<server_slot *> child_slots;
@@ -4686,6 +4708,7 @@ private:
                         metrics.add_prompt_cached(n_past);
 
                         slot.prompt.tokens.keep_first(n_past);
+                        slot.prompt.n_opening = slot.task->params.message_spans.first_reply_pos();
 
                         // this is to signal the client that the request has started processing
                         if (slot.task->params.stream) {
