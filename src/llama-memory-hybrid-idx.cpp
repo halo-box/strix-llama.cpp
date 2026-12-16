@@ -1847,9 +1847,8 @@ bool llama_memory_hybrid_idx::qsa_prefix_matches(const llama_ubatch & u) const {
 
 bool llama_memory_hybrid_idx::qsa_fast(int il, const llama_ubatch & u) const {
     // Re-pool only the (n+3)/4+2 blocks this ubatch touches. The pooled keys match full re-pooling
-    // exactly. The earlier 128..512 output mismatch was not the cache: the 3 host inputs this path adds
-    // per layer moved the scheduler's input-count split cuts, and the CUDA backend dropped the BF16
-    // residual mark of any residual whose next combine landed across a cut (fixed there, see
+    // exactly. The earlier 128..512 output mismatch was not the cache: the CUDA backend dropped the BF16
+    // residual mark of any residual whose next combine landed across a scheduler split (fixed there, see
     // mmb_res16_pending). Larger ubatches are untested; QSA_FAST_MAX=127 restores the old limit.
     return qsa_prefix_matches(u) && qsa_fast_fits(il, u.n_tokens) &&
         qsa_ready.at(il) >= int64_t(qsa_prefix.previous_blocks) &&
