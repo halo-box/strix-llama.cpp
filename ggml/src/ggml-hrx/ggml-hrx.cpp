@@ -16,19 +16,24 @@ static constexpr size_t GGML_HRX_ALIGNMENT = 256;
 // Device memory has no host address. Tensor data pointers are offsets from this fake base. The Vulkan backend uses the same method.
 static uint8_t * const GGML_HRX_BASE = (uint8_t *) (uintptr_t) 0x1000;
 
-bool ggml_hrx_check(hrx_status_t status, const char * expr, const char * file, int line) {
-    if (hrx_status_is_ok(status)) {
-        return true;
-    }
+// Logs a failed status at level after prefix. It frees the status.
+static void ggml_hrx_log_status(ggml_log_level level, const std::string & prefix, hrx_status_t status) {
     char * message = nullptr;
     size_t length  = 0;
     hrx_status_t format_status = hrx_status_to_string(status, &message, &length);
     if (!hrx_status_is_ok(format_status)) {
         hrx_status_ignore(format_status);
     }
-    GGML_LOG_ERROR("%s:%d: %s failed: %s\n", file, line, expr, message != nullptr ? message : "unknown HRX error");
+    ggml_log_internal(level, "%s: %s\n", prefix.c_str(), message != nullptr ? message : "unknown HRX error");
     hrx_status_free_message(message);
     hrx_status_ignore(status);
+}
+
+bool ggml_hrx_check(hrx_status_t status, const char * expr, const char * file, int line) {
+    if (hrx_status_is_ok(status)) {
+        return true;
+    }
+    ggml_hrx_log_status(GGML_LOG_LEVEL_ERROR, std::string(file) + ":" + std::to_string(line) + ": " + expr + " failed", status);
     return false;
 }
 
@@ -380,7 +385,12 @@ static std::unique_ptr<ggml_hrx_kernel> ggml_hrx_build_kernel(ggml_hrx_device_co
     options.symbol   = desc.symbol;
 
     ggml_hrx_loom_compile_result compiled;
-    if (!GGML_HRX_CHECK(ggml_hrx_loom_compile(dev->jit, &options, &compiled))) {
+    const hrx_status_t status = ggml_hrx_loom_compile(dev->jit, &options, &compiled);
+    if (!hrx_status_is_ok(status) && compiled.not_resident && desc.may_not_fit) {
+        ggml_hrx_log_status(GGML_LOG_LEVEL_DEBUG, std::string(__func__) + ": " + desc.symbol + " does not fit, another kernel runs", status);
+        return nullptr;
+    }
+    if (!ggml_hrx_check(status, "ggml_hrx_loom_compile", __FILE__, __LINE__)) {
         GGML_LOG_ERROR("%s: failed to compile %s from %s\n", __func__, desc.symbol, desc.file);
         return nullptr;
     }

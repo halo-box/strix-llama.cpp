@@ -61,6 +61,7 @@ struct ggml_hrx_arch {
     ggml_hrx_matrix_op    matrix_op;
     uint32_t              lds_bytes;         // Local memory limit of one workgroup.
     uint32_t              max_workgroups_yz; // Workgroup count limit in y and z.
+    uint32_t              vgprs;             // VGPRs of a SIMD lane with wave32.
     const ggml_hrx_tune * tune;
 };
 

@@ -39,7 +39,10 @@ struct ggml_hrx_loom_launch_config {
 
 struct ggml_hrx_loom_compile_result {
     std::vector<uint8_t>           hsaco;
-    ggml_hrx_loom_launch_program * launch = nullptr; // On success, the caller owns this.
+    ggml_hrx_loom_launch_program * launch       = nullptr; // On success, the caller owns this.
+    // On failure: true if Loom refused the kernel only because its fixed workgroup does not fit the waves it requires on each
+    // SIMD (AMDGPU/052). Loom decides that after register allocation, so only the compile can tell.
+    bool                           not_resident = false;
 };
 
 // processor: the device architecture. kernel_target: the AMDGPU target of @ggml_wave32 and @ggml_wave64.
