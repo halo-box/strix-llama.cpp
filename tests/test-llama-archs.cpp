@@ -896,7 +896,7 @@ static gguf_context_ptr get_gguf_ctx_qsa() {
 }
 
 // dev == nullptr: CPU
-static void test_mtp_cache_only_dev(ggml_backend_dev_t dev, const size_t seed, const float stdev) {
+static void test_mtp_cache_only_dev(ggml_backend_dev_t dev, const size_t seed, const float stdev, const uint32_t n_batch, const uint32_t n_ubatch) {
     gguf_context_ptr meta = get_gguf_ctx_qsa();
 
     ggml_backend_dev_t devices[] = { dev, nullptr };
@@ -916,7 +916,9 @@ static void test_mtp_cache_only_dev(ggml_backend_dev_t dev, const size_t seed, c
         int queries = 0;
     } seen[2];
     llama_context_params cp = llama_context_default_params();
-    cp.n_ctx = cp.n_batch = cp.n_ubatch = 4096;
+    cp.n_ctx = 4096;
+    cp.n_batch = n_batch;
+    cp.n_ubatch = n_ubatch;
     cp.n_seq_max = 1;
     cp.n_rs_seq = 0;
     cp.n_threads = cp.n_threads_batch = 4;
@@ -958,10 +960,11 @@ static void test_mtp_cache_only_dev(ggml_backend_dev_t dev, const size_t seed, c
             }
             GGML_ASSERT(llama_process(ctx.get(), LLAMA_PROCESS_TYPE_DECODE, batch.get()) == 0);
         };
+        const bool expect_pruned = n_ubatch >= n_batch;
         // Three equal catch-ups grow metadata without changing incremental-pooling shapes.
         for (int first = 0; first < 1536; first += 512) { run(first, 512, false); }
         GGML_ASSERT(seen[pruned].stores == 11);
-        GGML_ASSERT(pruned ? seen[pruned].queries == 0 : seen[pruned].queries > 0);
+        GGML_ASSERT((pruned && expect_pruned) ? seen[pruned].queries == 0 : seen[pruned].queries > 0);
         const auto save = [&] {
             std::vector<uint8_t> state(llama_state_seq_get_size(ctx.get(), 0));
             GGML_ASSERT(llama_state_seq_get_data(ctx.get(), state.data(), state.size(), 0) == state.size());
@@ -981,17 +984,25 @@ static void test_mtp_cache_only_dev(ggml_backend_dev_t dev, const size_t seed, c
     GGML_ASSERT(states[0] == states[1]);
     GGML_ASSERT(logits[0].size() == logits[1].size());
     GGML_ASSERT(memcmp(logits[0].data(), logits[1].data(), logits[0].size()*sizeof(float)) == 0);
-    LOG("PASS: Qwen4Exp MTP cache-only growth, row bounds, cache bytes and four continuation logits match the full graph (%s)\n", dev ? ggml_backend_dev_name(dev) : "CPU");
+    LOG("PASS: Qwen4Exp MTP cache-only growth, row bounds, cache bytes and four continuation logits match the full graph (%s, b%u/ub%u)\n", dev ? ggml_backend_dev_name(dev) : "CPU", n_batch, n_ubatch);
 }
 
 static int test_mtp_cache_only(const size_t seed, const float stdev) {
-    test_mtp_cache_only_dev(nullptr, seed, stdev);
-    for (const char * backend : { "ROCm", "Vulkan" }) {
-        for (size_t i = 0; i < ggml_backend_dev_count(); i++) {
-            ggml_backend_dev_t dev = ggml_backend_dev_get(i);
-            if (strcmp(ggml_backend_reg_name(ggml_backend_dev_backend_reg(dev)), backend) == 0) {
-                test_mtp_cache_only_dev(dev, seed, stdev);
-                break;
+    // wide unsplit (4096/4096), narrow unsplit (512/512), and split (1024/512, keeps the full graph)
+    const struct { uint32_t n_batch; uint32_t n_ubatch; } cases[] = {
+        { 4096u, 4096u },
+        {  512u,  512u },
+        { 1024u,  512u },
+    };
+    for (const auto & tc : cases) {
+        test_mtp_cache_only_dev(nullptr, seed, stdev, tc.n_batch, tc.n_ubatch);
+        for (const char * backend : { "ROCm", "Vulkan" }) {
+            for (size_t i = 0; i < ggml_backend_dev_count(); i++) {
+                ggml_backend_dev_t dev = ggml_backend_dev_get(i);
+                if (strcmp(ggml_backend_reg_name(ggml_backend_dev_backend_reg(dev)), backend) == 0) {
+                    test_mtp_cache_only_dev(dev, seed, stdev, tc.n_batch, tc.n_ubatch);
+                    break;
+                }
             }
         }
     }
