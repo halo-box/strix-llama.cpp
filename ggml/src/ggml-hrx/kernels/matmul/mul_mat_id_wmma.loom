@@ -293,11 +293,11 @@ kernel.def export("ggml_mul_mat_id_x16") @ggml_mul_mat_id_x16(%n_items: index) {
     %src_token = index.mul %token, %x_s2 : index
     %src_row = index.add %src_slot, %src_token : index
     %src0 = index.add %src_row, %k0 : index
-    %src = index.assume %src0 [range(%src0, 0, 2147483646)] : index
+    %src = index.assume %src0 [range(%src0, 0, 2147483640)] : index
     %src_last = index.add %src, %c7 : index
     %dst_row = index.mul %item, %c8 : index
     %dst0 = index.add %xh_off, %dst_row : index
-    %dst = index.assume %dst0 [range(%dst0, 0, 2147483646)] : index
+    %dst = index.assume %dst0 [range(%dst0, 0, 2147483640)] : index
     %dst_last = index.add %dst, %c7 : index
     %src_ok = index.cmp ult, %src_last, %x_span : index
     %dst_ok = index.cmp ult, %dst_last, %xh_span : index

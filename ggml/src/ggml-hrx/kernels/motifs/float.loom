@@ -102,9 +102,8 @@ func.def inline @ggml_f16_wmma8(%weight: buffer, %w_span: index, %row_base: inde
     %k_in = index.cmp ult, %k, %k_size : index
     %k_values = scf.if %k_in -> (vector<8xf16>) {
       %index0 = index.add %row_base, %k : index
-      %index = index.assume %index0 [range(%index0, 0, 2147483646)] : index
-      %last0 = index.add %index, %c7 : index
-      %last = index.assume %last0 [range(%last0, 0, 2147483646)] : index
+      %index = index.assume %index0 [range(%index0, 0, 2147483640)] : index
+      %last = index.add %index, %c7 : index
       %in_span = index.cmp ult, %last, %w_span : index
       %loaded = scf.if %in_span -> (vector<8xf16>) {
         %v = vector.load %halves[%index] : view<[%w_span]xf16> -> vector<8xf16>

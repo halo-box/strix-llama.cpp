@@ -4,7 +4,7 @@
 #include <cstdlib>
 #include <numeric>
 
-// libhrx 0.2.0 (libhrx/src/libhrx/graph_analysis.c) cuts the creation order into partitions of 2048 nodes, one
+// libhrx (libhrx/src/libhrx/graph_analysis.c) cuts the creation order into partitions of 2048 nodes, one
 // command buffer each. In a partition it puts a barrier before a node only if a dependency comes after the last
 // barrier. A node at partition offset 16 or more with no dependency in its partition starts a new workstream: one
 // more command buffer with its own system-scope entry and exit barriers.
