@@ -301,7 +301,7 @@ static hrx_status_t load_launch_program(const loomc_artifact_t * artifact, const
 }
 
 // Disk cache of compiled kernels (code object + launch config). The key includes the libloomc and backend files, so a new SDK or build does not read old entries.
-// GGML_HRX_CACHE_DIR sets the directory; an empty value turns the cache off.
+// The directory is $XDG_CACHE_HOME/ggml-hrx, else $HOME/.cache/ggml-hrx.
 
 static constexpr char GGML_HRX_CACHE_MAGIC[8] = { 'G', 'H', 'R', 'X', 'K', 'C', '0', '1' };
 
@@ -316,9 +316,6 @@ static uint64_t fnv1a(uint64_t h, const void * data, size_t size) {
 static constexpr uint64_t FNV_BASIS = 0xcbf29ce484222325ull;
 
 static std::string cache_dir_from_env() {
-    if (const char * dir = getenv("GGML_HRX_CACHE_DIR")) {
-        return dir;
-    }
     if (const char * xdg = getenv("XDG_CACHE_HOME"); xdg != nullptr && xdg[0] != '\0') {
         return std::string(xdg) + "/ggml-hrx";
     }

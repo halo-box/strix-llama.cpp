@@ -6,13 +6,15 @@
 #include "reasoning-budget.h"
 
 #include "ggml.h"
+#include "ggml-backend.h"
+#include "../src/llama-ext.h"
 
 #include <algorithm>
 #include <cctype>
 #include <climits>
 #include <cmath>
-#include <cstdlib>
 #include <cstring>
+#include <memory>
 #include <random>
 #include <unordered_map>
 #include <vector>
@@ -144,11 +146,11 @@ static int common_sampler_unique_max(const float * logits, int n) {
 #endif
 
 // Keep the first excluded score so a tie at the cut also takes the original partial_sort path.
-static bool common_sampler_prefilter(const float * logits, int n, int k, const std::vector<float> & bias, std::vector<llama_token_data> & cur) {
+static bool common_sampler_prefilter(const float * logits, int n, int k, const std::vector<float> * bias, std::vector<llama_token_data> & cur) {
     auto better = [](const llama_token_data & a, const llama_token_data & b) { return a.logit > b.logit; };
     cur.clear();
 #ifdef COMMON_SAMPLER_AVX512
-    if (k == 1 && bias.empty() && n % 16 == 0 && __builtin_cpu_supports("avx512f")) {
+    if (k == 1 && !bias && n % 16 == 0 && __builtin_cpu_supports("avx512f")) {
         const int id = common_sampler_unique_max(logits, n);
         if (id < 0) {
             return false;
@@ -159,7 +161,7 @@ static bool common_sampler_prefilter(const float * logits, int n, int k, const s
 #endif
     float excluded = -INFINITY;
     for (int i = 0; i < n; ++i) {
-        const float score = bias.empty() ? logits[i] : logits[i] + bias[i];
+        const float score = bias ? logits[i] + (*bias)[i] : logits[i];
         if (!std::isfinite(score) && score != -INFINITY) {
             return false;
         }
@@ -210,7 +212,7 @@ struct common_sampler {
     std::mt19937 rng;
 
     int prefilter_k = 0;
-    std::vector<float> prefilter_bias = {};
+    std::shared_ptr<const std::vector<float>> prefilter_bias = nullptr;
 
     void reset() {
         prev.clear();
@@ -247,7 +249,7 @@ struct common_sampler {
             const auto * logits = llama_get_logits_ith(ctx, idx);
             GGML_ASSERT(logits != nullptr);
             if (prefilter_k > 0 && prefilter_k < n_vocab && !grmr && !rbudget &&
-                common_sampler_prefilter(logits, n_vocab, prefilter_k, prefilter_bias, cur)) {
+                common_sampler_prefilter(logits, n_vocab, prefilter_k, prefilter_bias.get(), cur)) {
                 cur_p = { cur.data(), cur.size(), -1, true };
                 return;
             }
@@ -606,8 +608,11 @@ struct common_sampler * common_sampler_init(
         /* .rng     = */ std::mt19937(common_sampler_rng_seed(chain)),
     };
 
-    const char * fast = std::getenv("LLAMA_HRX_HOST_TOP_K");
-    if (fast && std::strcmp(fast, "1") == 0 && !params.backend_sampling && !params.n_probs &&
+    // HRX: a heap top-k on the host replaces the full-vocabulary sort for a plain top-k or greedy chain
+    auto * dev = llama_model_n_devices(model) > 0 ? llama_model_get_device(model, 0) : nullptr;
+    auto * reg = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
+    const bool hrx = reg && strcmp(ggml_backend_reg_name(reg), "HRX") == 0;
+    if (hrx && !params.backend_sampling && !params.n_probs &&
         params.samplers == common_params_sampling{}.samplers && params.mirostat == 0 &&
         params.penalty_repeat == 1.0f && params.penalty_freq == 0.0f && params.penalty_present == 0.0f &&
         params.dry_multiplier == 0.0f && params.top_n_sigma <= 0.0f && params.top_k > 0 && params.top_k <= 128) {
@@ -616,7 +621,7 @@ struct common_sampler * common_sampler_init(
         result->prefilter_k = greedy ? 1 : params.top_k;
         if (!merged.empty()) {
             const int n = llama_vocab_n_tokens(vocab);
-            result->prefilter_bias.resize(n);
+            auto bias = std::make_shared<std::vector<float>>(n);
             std::vector<bool> seen(n);
             for (const auto & b : merged) {
                 if (b.token < 0 || b.token >= n || seen[b.token]) {
@@ -624,8 +629,9 @@ struct common_sampler * common_sampler_init(
                     break;
                 }
                 seen[b.token] = true;
-                result->prefilter_bias[b.token] = b.bias;
+                (*bias)[b.token] = b.bias;
             }
+            result->prefilter_bias = std::move(bias);
         }
     }
     return result;

@@ -1,7 +1,6 @@
 #include "ggml-hrx-ops.h"
 
 #include <climits>
-#include <cstdlib>
 #include <cstdint>
 #include <cstring>
 #include <vector>
@@ -319,12 +318,11 @@ int ggml_hrx_fuse_attn_gate_fa_reduce(ggml_backend_hrx_context * ctx, const ggml
 
 int ggml_hrx_fuse_attn_gate_sigmoid_mul(ggml_backend_hrx_context * ctx, const ggml_cgraph * cgraph, int i,
                                         std::vector<int> * absorbed) {
-    // GGML_HRX_ATTN_GATE_ROWS=1: also the prefill gate of many tokens, which drops the CONT of the gate view
+    // Also the prefill gate of many tokens, which drops the CONT of the gate view
     // gfx1151, Qwen4-35B-A3B 4096 x [256,16] gate (model dispatch profile, 2026-12-12): 1.23 ms against 2.0 ms for CONT + SIGMOID/MUL
-    static const bool rows = [] { const char * e = std::getenv("GGML_HRX_ATTN_GATE_ROWS"); return e && std::strcmp(e, "1") == 0; }();
     std::vector<int>     own;
     ggml_hrx_attn_gate_match mt;
-    if (!ggml_hrx_attn_gate_match_at(cgraph, i, own, mt, rows)) {
+    if (!ggml_hrx_attn_gate_match_at(cgraph, i, own, mt, true)) {
         return -1;
     }
     if (absorbed != nullptr) {

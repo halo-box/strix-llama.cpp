@@ -2,7 +2,6 @@
 
 #include <climits>
 #include <cstdint>
-#include <cstdlib>
 #include <cstring>
 #include <string>
 
@@ -228,10 +227,9 @@ static bool ggml_hrx_concat_srcs(const ggml_tensor * op, ggml_hrx_concat_src * a
 }
 
 static bool ggml_hrx_supports_concat_i32(const ggml_hrx_device_context * dev, const ggml_tensor * op) {
-    static const char * enabled = std::getenv("GGML_HRX_QSA_INDEX_JOIN");
     const ggml_tensor * a = op->src[0];
     const ggml_tensor * b = op->src[1];
-    return enabled && std::strcmp(enabled, "1") == 0 && std::strcmp(dev->arch->name, "gfx1151") == 0 &&
+    return std::strcmp(dev->arch->name, "gfx1151") == 0 &&
            a && b && op->type == GGML_TYPE_I32 && a->type == GGML_TYPE_I32 && b->type == GGML_TYPE_I32 &&
            ggml_get_op_params_i32(op, 0) == 1 && op->ne[2] == 1 && op->ne[3] == 1 &&
            !ggml_is_empty(a) && !ggml_is_empty(b) && ggml_is_contiguous(a) && ggml_is_contiguous(b) &&

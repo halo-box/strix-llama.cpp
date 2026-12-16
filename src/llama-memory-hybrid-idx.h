@@ -148,7 +148,6 @@ private:
 
     bool incremental_qsa = false;
     bool qsa_hrx_cache = false;
-    bool qsa_hrx_wide = false;
     // the QSA layers run where a kernel reads the maskless block selection (HIP on RDNA3.5, Vulkan); otherwise the masked top-k
     bool selected_key_attn = false;
     bool qsa_recover_pending = false;

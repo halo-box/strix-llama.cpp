@@ -9641,6 +9641,7 @@ void ggml_compute_forward_flash_attn_ext(
         const ggml_compute_params * params,
         ggml_tensor * dst) {
     GGML_ASSERT(ggml_get_op_params_i32(dst, GGML_FLASH_ATTN_EXT_HRX_QSA_PARAM) != GGML_FLASH_ATTN_EXT_HRX_QSA_MARKER);
+    GGML_ASSERT(ggml_get_op_params_i32(dst, GGML_FLASH_ATTN_EXT_HRX_QSA_PARAM) != GGML_FLASH_ATTN_EXT_HRX_QSA_BITMAP_MARKER);
     switch (ggml_prec_get_acc(dst)) {
         case GGML_PREC_UNDEFINED:
         case GGML_PREC_F32:

@@ -1,7 +1,6 @@
 #include "ggml-hrx-ops.h"
 
 #include <climits>
-#include <cstdlib>
 #include <cstring>
 
 // The shared-expert SwiGLU head: MUL_MAT(gate), MUL_MAT(up) (either order) and SWIGLU(gate, up), two Q8_0 weights of one shape and an
@@ -24,10 +23,8 @@ static bool ggml_hrx_shexp_glu_mat(const ggml_hrx_device_context * dev, const gg
 }
 
 int ggml_hrx_fuse_shexp_glu(ggml_backend_hrx_context * ctx, const ggml_cgraph * g, int i, std::vector<int> * absorbed) {
-    // GGML_HRX_SHEXP_GLU=1
-    static const bool on = [] { const char * e = std::getenv("GGML_HRX_SHEXP_GLU"); return e && std::strcmp(e, "1") == 0; }();
     const ggml_hrx_device_context * dev = ctx->device;
-    if (!on || ctx->npu != nullptr || g->nodes[i]->op != GGML_OP_MUL_MAT || std::strcmp(dev->arch->name, "gfx1151") != 0 ||
+    if (ctx->npu != nullptr || g->nodes[i]->op != GGML_OP_MUL_MAT || std::strcmp(dev->arch->name, "gfx1151") != 0 ||
         dev->arch->matrix_op != GGML_HRX_MATRIX_OP_WMMA_GFX11 || !dev->arch->wave32) {
         return -1;
     }

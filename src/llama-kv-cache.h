@@ -6,7 +6,6 @@
 #include "llama-memory.h"
 
 #include <unordered_map>
-#include <utility>
 #include <vector>
 
 struct llama_cparams;
@@ -211,8 +210,6 @@ public:
     // get views of the current state of the cache
     ggml_tensor * get_k(ggml_context * ctx, int32_t il, uint32_t n_kv, const slot_info & sinfo) const;
     ggml_tensor * get_v(ggml_context * ctx, int32_t il, uint32_t n_kv, const slot_info & sinfo) const;
-    ggml_tensor * get_v_packed(ggml_context * ctx, int32_t il, uint32_t n_kv, ggml_tensor * store) const;
-    void refresh_v_packed();
 
     // zero the K rows (and the V rows when V is stored row-major) [r0, r1) of stream strm in
     // every layer, including the layers of the caches that mirror these cells (sharers).
@@ -302,12 +299,7 @@ private:
 
         ggml_tensor * k_rot = nullptr;
         ggml_tensor * v_rot = nullptr;
-
-        ggml_tensor * v_joined = nullptr;
-        bool (*sync_v_joined)(ggml_tensor *, uint32_t, uint32_t, bool) = nullptr;
     };
-
-    uint32_t packed_restore_hi = 0;
 
     bool v_trans = true;  // the value tensor is transposed
 
@@ -452,7 +444,6 @@ public:
 
     uint32_t get_n_kv() const;
     uint32_t get_n_kv_rows() const;
-    std::pair<uint32_t, uint32_t> get_query_padding_split(const llama_ubatch & ubatch) const;
 
     ggml_type type_k() const;
     ggml_type type_v() const;
@@ -460,7 +451,6 @@ public:
     // get views of the current state of the cache
     ggml_tensor * get_k(ggml_context * ctx, int32_t il) const;
     ggml_tensor * get_v(ggml_context * ctx, int32_t il) const;
-    ggml_tensor * get_v_packed(ggml_context * ctx, int32_t il, ggml_tensor * store) const;
 
     ggml_tensor * get_k_scale(int32_t il) const;
     ggml_tensor * get_v_scale(int32_t il) const;

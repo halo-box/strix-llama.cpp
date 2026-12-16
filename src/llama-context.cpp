@@ -426,11 +426,14 @@ llama_context::llama_context(
     if (const char * env = getenv("LLAMA_GDN_NORM_F16")) {
         cparams.fused_gdn_norm_f16 = atoi(env) != 0;
     }
-    // LLAMA_HRX_GDN_NORM_F16_MIN=N: the f16 GDN output norm only from N tokens per sequence. HRX takes a Q8_0 x f16 GEMM from 256
-    // columns, so with the default 32 its probe falls to the CPU and the norm stays f32 for every ubatch.
+    // the f16 GDN output norm only from this many tokens per sequence. HRX takes a Q8_0 x f16 GEMM from 256 columns, so
+    // with 32 its probe falls to the CPU and the norm stays f32 for every ubatch.
     cparams.gdn_norm_f16_min = 32;
-    if (const char * env = getenv("LLAMA_HRX_GDN_NORM_F16_MIN")) {
-        cparams.gdn_norm_f16_min = std::max(1, atoi(env));
+    if (model.n_devices() > 0) {
+        auto * reg = ggml_backend_dev_backend_reg(model.devices[0].dev);
+        if (reg && std::strcmp(ggml_backend_reg_name(reg), "HRX") == 0) {
+            cparams.gdn_norm_f16_min = 256;
+        }
     }
 
     // only the indexer models build this mask, skip the probe for the others
@@ -727,9 +730,7 @@ llama_context::llama_context(
         cparams.pipeline_parallel = pipeline_parallel;
 
         const bool is_draft = cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP;
-        const char * verifier_cache = std::getenv(is_draft ? "LLAMA_HRX_MTP_DRAFT_CACHE" : "LLAMA_HRX_MTP_VERIFY_CACHE");
-        if (verifier_cache && std::strcmp(verifier_cache, "1") == 0 &&
-            !graph_reuse_disable && model.arch == LLM_ARCH_QWEN4EXP && model.n_devices() == 1 &&
+        if (!graph_reuse_disable && model.arch == LLM_ARCH_QWEN4EXP && model.n_devices() == 1 &&
             cparams.n_seq_max == 1 && (cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT || is_draft) &&
             cparams.offload_kqv && !pipeline_parallel && cparams.moe_cache_size == 0 && !model.no_alloc()) {
             auto * reg = ggml_backend_dev_backend_reg(model.devices[0].dev);
@@ -746,11 +747,8 @@ llama_context::llama_context(
 
         // the draft vocabulary subset belongs to this context; contexts that ask for the same N share one copy
         if (cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP && params.mtp_draft_vocab > 0) {
-            const auto * head_ctx = cparams.ctx_other;
-            const char * compact = std::getenv("LLAMA_HRX_MTP_COMPACT_Q4");
-            if (compact != nullptr && std::strcmp(compact, "1") == 0) {
-                head_ctx = params.ctx_other;
-            }
+            // the target model, not only cparams.ctx_other: the HRX compact head reads the target's LM head
+            const auto * head_ctx = params.ctx_other;
             mtp_draft = model.mtp_draft_vocab_get(params.mtp_draft_vocab, head_ctx ? &head_ctx->get_model() : nullptr);
             if (mtp_draft) {
                 cparams.mtp_draft_vocab = mtp_draft->n_keep;

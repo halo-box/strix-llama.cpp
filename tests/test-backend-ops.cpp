@@ -5289,7 +5289,7 @@ struct test_hc_f32_consumer : public test_case {
 
 
 // Shared-expert SwiGLU head as qwen4exp builds it: up and gate Q8_0 projections of one input, then swiglu(gate, up).
-// ggml-hrx runs the three nodes as one kernel with GGML_HRX_SHEXP_GLU=1.
+// ggml-hrx runs the three nodes as one kernel.
 struct test_shexp_glu : public test_case {
     const int tokens;
     const bool stage;
@@ -5313,7 +5313,7 @@ struct test_shexp_glu : public test_case {
 };
 
 // Attention output gate of a prefill: sigmoid of the gate half of each [2 x head_dim] block of the q projection rows,
-// times the attention output. ggml-hrx reads the gate view in place with GGML_HRX_ATTN_GATE_ROWS=1.
+// times the attention output. ggml-hrx reads the gate view in place.
 struct test_attn_gate_rows : public test_case {
     const int tokens;
 

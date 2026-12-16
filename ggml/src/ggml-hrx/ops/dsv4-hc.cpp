@@ -2,8 +2,6 @@
 
 #include <algorithm>
 #include <climits>
-#include <cstdio>
-#include <cstdlib>
 #include <cstring>
 #include <string>
 #include <utility>
@@ -102,15 +100,18 @@ static bool ggml_hrx_hc_aligned(const ggml_tensor * t, const int64_t s[GGML_MAX_
     return true;
 }
 
-static bool ggml_hrx_hc_dispatch(ggml_backend_hrx_context * ctx, const char * symbol, const std::vector<std::pair<std::string, std::string>> & config,
-                                 int64_t n, const std::vector<int64_t> & scalars, const std::vector<const ggml_tensor *> & buffers) {
+static ggml_hrx_kernel * ggml_hrx_hc_kernel(ggml_backend_hrx_context * ctx, const char * symbol, const std::vector<std::pair<std::string, std::string>> & config) {
     ggml_hrx_kernel_desc desc;
     desc.file   = "fused/dsv4_hc.loom";
     desc.symbol = symbol;
     desc.config = config;
     desc.config.push_back(ggml_hrx_elementwise_wg_config(ctx->device));
-    ggml_hrx_kernel * kernel = ggml_hrx_get_kernel(ctx->device, desc);
-    return ggml_hrx_dispatch(ctx, kernel, { n }, scalars, buffers);
+    return ggml_hrx_get_kernel(ctx->device, desc);
+}
+
+static bool ggml_hrx_hc_dispatch(ggml_backend_hrx_context * ctx, const char * symbol, const std::vector<std::pair<std::string, std::string>> & config,
+                                 int64_t n, const std::vector<int64_t> & scalars, const std::vector<const ggml_tensor *> & buffers) {
+    return ggml_hrx_dispatch(ctx, ggml_hrx_hc_kernel(ctx, symbol, config), { n }, scalars, buffers);
 }
 
 static std::vector<std::pair<std::string, std::string>> ggml_hrx_hc_flags(int gated, int x_f16, int g_f16, int o_f16, int comb, int post_gated) {
@@ -155,6 +156,17 @@ static bool ggml_hrx_op_hc_pre(ggml_backend_hrx_context * ctx, const ggml_tensor
         { x, w, node });
 }
 
+static bool ggml_hrx_hc_post_vec4(const ggml_tensor * node) {
+    int64_t xs[GGML_MAX_DIMS];
+    int64_t rs[GGML_MAX_DIMS];
+    int64_t ds[GGML_MAX_DIMS];
+    ggml_hrx_elem_strides(node->src[0], xs);
+    ggml_hrx_elem_strides(node->src[1], rs);
+    ggml_hrx_elem_strides(node, ds);
+    return node->src[0]->ne[0] % 4 == 0 && ggml_hrx_hc_aligned(node->src[0], xs, 1) && ggml_hrx_hc_aligned(node->src[1], rs, 2) &&
+           ggml_hrx_hc_aligned(node, ds, 2);
+}
+
 // post: the raw post weights. With gated the weights are go * sigmoid(gi * raw).
 static bool ggml_hrx_op_hc_post(ggml_backend_hrx_context * ctx, const ggml_tensor * node, const ggml_tensor * post, bool gated, float gi, float go) {
     const ggml_tensor * x    = node->src[0];
@@ -179,7 +191,7 @@ static bool ggml_hrx_op_hc_post(ggml_backend_hrx_context * ctx, const ggml_tenso
     const ggml_tensor * comb_buf = comb != nullptr ? comb : x;
 
     const auto flags = ggml_hrx_hc_flags(0, 0, 0, 0, comb != nullptr, gated);
-    const bool vec4  = n_embd % 4 == 0 && ggml_hrx_hc_aligned(x, xs, 1) && ggml_hrx_hc_aligned(res, rs, 2) && ggml_hrx_hc_aligned(node, ds, 2);
+    const bool vec4  = ggml_hrx_hc_post_vec4(node);
     const int64_t n  = vec4 ? nt * n_embd / 4 : nt * n_embd;
     const std::vector<int64_t> scalars = {
         n, vec4 ? n_embd / 4 : n_embd, xs[1], ggml_hrx_hc_span(x), rs[1], rs[2], ggml_hrx_hc_span(res),
@@ -297,6 +309,10 @@ int ggml_hrx_fuse_dsv4_hc_post_gate(ggml_backend_hrx_context * ctx, const ggml_c
         return -1;
     }
     if (absorbed != nullptr) {
+        if (ggml_hrx_hc_kernel(ctx, ggml_hrx_hc_post_vec4(n) ? "ggml_dsv4_hc_post_vec4" : "ggml_dsv4_hc_post_elem",
+                               ggml_hrx_hc_flags(0, 0, 0, 0, n->src[3] != nullptr, 1)) == nullptr) {
+            return -1;
+        }
         absorbed->insert(absorbed->end(), chain.begin(), chain.end());
         return i;
     }
@@ -314,13 +330,13 @@ struct ggml_hrx_hc_expert8 {
     std::vector<int> nodes;
 };
 
-static bool ggml_hrx_hc_expert8_shape(const ggml_tensor * t, int64_t n0, int64_t n1, int64_t n2, bool allocated) {
+static bool ggml_hrx_hc_expert8_shape(const ggml_tensor * t, int64_t n0, int64_t n1, int64_t n2) {
     return t != nullptr && t->type == GGML_TYPE_F32 && t->ne[0] == n0 && t->ne[1] == n1 &&
-           t->ne[2] == n2 && t->ne[3] == 1 && ggml_is_contiguous(t) && (!allocated || ggml_hrx_tensor_on_device(t));
+           t->ne[2] == n2 && t->ne[3] == 1 && ggml_is_contiguous(t) && ggml_hrx_tensor_on_device(t);
 }
 
 static bool ggml_hrx_hc_expert8_match(const ggml_cgraph * g, int i, const ggml_tensor * post, const ggml_tensor * out,
-                                     const std::vector<int> & gate_nodes, ggml_hrx_hc_expert8 & result, bool allocated = true) {
+                                     const std::vector<int> & gate_nodes, ggml_hrx_hc_expert8 & result) {
     const int64_t nt = post->ne[2];
     const ggml_tensor * branch = post->src[0];
     const auto single_node = [&](const ggml_tensor * t, ggml_op op) {
@@ -334,24 +350,24 @@ static bool ggml_hrx_hc_expert8_match(const ggml_cgraph * g, int i, const ggml_t
         result.nodes.push_back(node);
         return true;
     };
-    if (nt < 256 || nt > 32768 || !ggml_hrx_hc_expert8_shape(branch, 2048, nt, 1, allocated) || !single_node(branch, GGML_OP_ADD)) {
+    if (nt < 256 || nt > 32768 || !ggml_hrx_hc_expert8_shape(branch, 2048, nt, 1) || !single_node(branch, GGML_OP_ADD)) {
         return false;
     }
     const ggml_tensor * acc = branch->src[0];
     const ggml_tensor * shared_mul = branch->src[1];
-    if (!ggml_hrx_hc_expert8_shape(shared_mul, 2048, nt, 1, allocated) || !single_node(shared_mul, GGML_OP_MUL)) {
+    if (!ggml_hrx_hc_expert8_shape(shared_mul, 2048, nt, 1) || !single_node(shared_mul, GGML_OP_MUL)) {
         return false;
     }
     result.shared = shared_mul->src[0];
     result.gate = shared_mul->src[1];
-    if (!ggml_hrx_hc_expert8_shape(result.shared, 2048, nt, 1, allocated) || !ggml_hrx_hc_expert8_shape(result.gate, 1, nt, 1, allocated)) {
+    if (!ggml_hrx_hc_expert8_shape(result.shared, 2048, nt, 1) || !ggml_hrx_hc_expert8_shape(result.gate, 1, nt, 1)) {
         return false;
     }
     const ggml_tensor * weighted = nullptr;
     for (int e = 7; e >= 0; --e) {
         const ggml_tensor * view = acc;
         if (e > 0) {
-            if (!ggml_hrx_hc_expert8_shape(acc, 2048, nt, 1, allocated) || !single_node(acc, GGML_OP_ADD)) {
+            if (!ggml_hrx_hc_expert8_shape(acc, 2048, nt, 1) || !single_node(acc, GGML_OP_ADD)) {
                 return false;
             }
             view = acc->src[1];
@@ -359,12 +375,12 @@ static bool ggml_hrx_hc_expert8_match(const ggml_cgraph * g, int i, const ggml_t
         }
         if (view == nullptr || view->op != GGML_OP_VIEW || view->type != GGML_TYPE_F32 ||
             view->ne[0] != 2048 || view->ne[1] != nt || view->ne[2] != 1 || view->ne[3] != 1 ||
-            (allocated && !ggml_hrx_tensor_on_device(view)) || !ggml_hrx_only_used_by(g, view, 1)) {
+            !ggml_hrx_tensor_on_device(view) || !ggml_hrx_only_used_by(g, view, 1)) {
             return false;
         }
         if (e == 7) {
             weighted = view->src[0];
-            if (!ggml_hrx_hc_expert8_shape(weighted, 2048, 8, nt, allocated) || weighted->op != GGML_OP_MUL ||
+            if (!ggml_hrx_hc_expert8_shape(weighted, 2048, 8, nt) || weighted->op != GGML_OP_MUL ||
                 !ggml_hrx_only_used_by(g, weighted, 8)) {
                 return false;
             }
@@ -381,11 +397,8 @@ static bool ggml_hrx_hc_expert8_match(const ggml_cgraph * g, int i, const ggml_t
     }
     result.routes = weighted->src[0];
     result.weights = weighted->src[1];
-    if (!ggml_hrx_hc_expert8_shape(result.routes, 2048, 8, nt, allocated) || !ggml_hrx_hc_expert8_shape(result.weights, 1, 8, nt, allocated)) {
+    if (!ggml_hrx_hc_expert8_shape(result.routes, 2048, 8, nt) || !ggml_hrx_hc_expert8_shape(result.weights, 1, 8, nt)) {
         return false;
-    }
-    if (!allocated) {
-        return true;
     }
     const int first = *std::min_element(result.nodes.begin(), result.nodes.end());
     // The allocator planned for the original uses. Do not extend an input over a write to its storage.
@@ -413,11 +426,10 @@ struct ggml_hrx_hc_shared {
     std::vector<int> nodes;
 };
 
-// GGML_HRX_HC_DEFERRED_SHARED=1: the deferred POST reads its block output as ADD(moe, MUL(shared, SIGMOID(gate))) (the FFN of a
+// The deferred POST reads its block output as ADD(moe, MUL(shared, SIGMOID(gate))) (the FFN of a
 // layer whose routed sum comes from the MoE combine) and computes those three nodes itself.
 static bool ggml_hrx_hc_shared_match(const ggml_cgraph * g, int i, const ggml_tensor * post, const std::vector<int> & gate_nodes,
                                      ggml_hrx_hc_shared & result) {
-    static const bool on = [] { const char * e = std::getenv("GGML_HRX_HC_DEFERRED_SHARED"); return e && std::strcmp(e, "1") == 0; }();
     const int64_t nt = post->ne[2];
     const auto single_node = [&](const ggml_tensor * t, ggml_op op) {
         if (t == nullptr || t->op != op || !ggml_hrx_only_used_by(g, t, 1) || (t->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) {
@@ -431,23 +443,23 @@ static bool ggml_hrx_hc_shared_match(const ggml_cgraph * g, int i, const ggml_te
         return true;
     };
     const ggml_tensor * add = post->src[0];
-    if (!on || !ggml_hrx_hc_expert8_shape(add, 2048, nt, 1, true) || !single_node(add, GGML_OP_ADD)) {
+    if (!ggml_hrx_hc_expert8_shape(add, 2048, nt, 1) || !single_node(add, GGML_OP_ADD)) {
         return false;
     }
     const ggml_tensor * mul = add->src[1];
     result.moe = add->src[0];
-    if (!ggml_hrx_hc_expert8_shape(result.moe, 2048, nt, 1, true) || !ggml_hrx_hc_expert8_shape(mul, 2048, nt, 1, true) ||
+    if (!ggml_hrx_hc_expert8_shape(result.moe, 2048, nt, 1) || !ggml_hrx_hc_expert8_shape(mul, 2048, nt, 1) ||
         !single_node(mul, GGML_OP_MUL)) {
         return false;
     }
     const ggml_tensor * sig = mul->src[1];
     result.shared = mul->src[0];
-    if (!ggml_hrx_hc_expert8_shape(result.shared, 2048, nt, 1, true) || !ggml_hrx_hc_expert8_shape(sig, 1, nt, 1, true) ||
+    if (!ggml_hrx_hc_expert8_shape(result.shared, 2048, nt, 1) || !ggml_hrx_hc_expert8_shape(sig, 1, nt, 1) ||
         sig->op != GGML_OP_UNARY || ggml_get_unary_op(sig) != GGML_UNARY_OP_SIGMOID || !single_node(sig, GGML_OP_UNARY)) {
         return false;
     }
     result.gate = sig->src[0];
-    if (!ggml_hrx_hc_expert8_shape(result.gate, 1, nt, 1, true)) {
+    if (!ggml_hrx_hc_expert8_shape(result.gate, 1, nt, 1)) {
         return false;
     }
     // The allocator planned for the original uses: no write between the first absorbed node and the POST may reach an input.
@@ -561,7 +573,10 @@ static int ggml_hrx_fuse_dsv4_hc_post_norm_impl(ggml_backend_hrx_context * ctx, 
         }
         kernel = ggml_hrx_get_kernel(ctx->device, sd);
     }
-    if ((experts || deferred) && kernel == nullptr) {
+    if (!experts && !deferred) {
+        kernel = ggml_hrx_get_kernel(ctx->device, desc);
+    }
+    if (kernel == nullptr) {
         return -1;
     }
     if (absorbed != nullptr) {
@@ -606,7 +621,7 @@ static int ggml_hrx_fuse_dsv4_hc_post_norm_impl(ggml_backend_hrx_context * ctx, 
         }
         return k;
     }
-    if (kernel != nullptr) {
+    if (experts) {
         const std::vector<const ggml_tensor *> writes = { n, mul };
         ctx->dispatch_writes = &writes;
         const bool ok = ggml_hrx_dispatch(ctx, kernel, { n->ne[2] },
@@ -623,7 +638,6 @@ static int ggml_hrx_fuse_dsv4_hc_post_norm_impl(ggml_backend_hrx_context * ctx, 
         return k;
     }
 
-    kernel = ggml_hrx_get_kernel(ctx->device, desc);
     const std::vector<const ggml_tensor *> writes = { mul };
     ctx->dispatch_writes = &writes;
     const bool ok = ggml_hrx_dispatch(ctx, kernel, { (rows + rows_per_group - 1) / rows_per_group },
@@ -641,60 +655,11 @@ static int ggml_hrx_fuse_dsv4_hc_post_norm_impl(ggml_backend_hrx_context * ctx, 
 }
 
 int ggml_hrx_fuse_dsv4_hc_expert8(ggml_backend_hrx_context * ctx, const ggml_cgraph * g, int i, std::vector<int> * absorbed) {
-    static const char * mode = std::getenv("GGML_HRX_HC_EXPERT8");
-    return ctx->npu == nullptr && mode && std::strcmp(mode, "1") == 0 ? ggml_hrx_fuse_dsv4_hc_post_norm_impl(ctx, g, i, absorbed, true) : -1;
+    return ctx->npu == nullptr ? ggml_hrx_fuse_dsv4_hc_post_norm_impl(ctx, g, i, absorbed, true) : -1;
 }
 
 int ggml_hrx_fuse_dsv4_hc_post_norm(ggml_backend_hrx_context * ctx, const ggml_cgraph * g, int i, std::vector<int> * absorbed) {
     return ggml_hrx_fuse_dsv4_hc_post_norm_impl(ctx, g, i, absorbed, false);
-}
-
-void ggml_hrx_dsv4_hc_post_norm_alloc_deps(ggml_cgraph * g, ggml_backend_graph_optimize_params * params) {
-    static const char * post_mode = std::getenv("GGML_HRX_HC_POST_NORM_DEPS");
-    static const char * expert_mode = std::getenv("GGML_HRX_HC_EXPERT8");
-    static const char * route_mode = std::getenv("GGML_HRX_HC_EXPERT8_ALLOC_DEPS");
-    const bool keep_post = post_mode != nullptr && std::strcmp(post_mode, "1") == 0;
-    const bool keep_routes = expert_mode != nullptr && std::strcmp(expert_mode, "1") == 0 &&
-                             route_mode != nullptr && std::strcmp(route_mode, "1") == 0;
-    if ((!keep_post && !keep_routes) || params == nullptr || params->add_alloc_dep == nullptr) {
-        return;
-    }
-    for (int i = 0; i < g->n_nodes; ++i) {
-        const ggml_tensor * post = g->nodes[i];
-        if (post->op != GGML_OP_DSV4_HC_POST || post->src[3] != nullptr || post->ne[0] != 2048 || post->ne[2] < 256 ||
-            (post->flags & GGML_TENSOR_FLAG_COMPUTE) == 0 || !ggml_hrx_supports_hc_post(post)) {
-            continue;
-        }
-        const int j = ggml_hrx_next_node(g, i);
-        const ggml_tensor * norm = j >= 0 ? g->nodes[j] : nullptr;
-        if (norm == nullptr || norm->op != GGML_OP_RMS_NORM || norm->src[0] != post || norm->type != GGML_TYPE_F32 ||
-            !ggml_hrx_only_used_by(g, norm, 1) || !(ggml_get_op_params_f32(norm, 0) >= 0.0f)) {
-            continue;
-        }
-        const int k = ggml_hrx_next_node(g, j);
-        ggml_tensor * mul = k >= 0 ? g->nodes[k] : nullptr;
-        if (mul == nullptr || mul->op != GGML_OP_MUL || mul->src[0] != norm || mul->type != GGML_TYPE_F32 || !ggml_are_same_shape(mul, post) ||
-            mul->src[1]->type != GGML_TYPE_F32 || mul->src[1]->ne[0] != 2048 || mul->src[1]->ne[1] != GGML_HRX_HC ||
-            mul->src[1]->ne[2] != 1 || mul->src[1]->ne[3] != 1) {
-            continue;
-        }
-        const auto keep = [&](const ggml_tensor * input) {
-            const ggml_tensor * base = input->view_src ? input->view_src : input;
-            params->add_alloc_dep(params->user_data, const_cast<ggml_tensor *>(base), mul);
-        };
-        if (keep_post) {
-            keep(post->src[0]);
-            keep(post->src[1]);
-        }
-        ggml_hrx_hc_expert8 expert;
-        if (keep_routes && ggml_hrx_hc_expert8_match(g, i, post, mul, {}, expert, false)) {
-            // The fused kernel reads the unweighted routes and shared branch after the original last use.
-            for (const ggml_tensor * input : { expert.routes, expert.weights, expert.shared, expert.gate }) {
-                keep(input);
-            }
-            keep(post->src[1]);
-        }
-    }
 }
 
 // The decode hc mix as two dispatches: MUL_MAT(inject), MUL_MAT(down), SCALE, SILU, MUL_MAT(up), DSV4_HC_PRE for up to 8 tokens, BF16
@@ -716,123 +681,15 @@ static bool ggml_hrx_hc_quant_weight(const ggml_tensor * w, int64_t k, int64_t r
            ggml_hrx_tensor_on_device(w) && ggml_nbytes(w) <= INT_MAX;
 }
 
-static bool ggml_hrx_hc_q8_decode_up_on(const ggml_hrx_device_context * dev) {
-    static const char * mode = std::getenv("GGML_HRX_HC_Q8_DECODE_UP");
-    return mode && std::strcmp(mode, "1") == 0 && std::strcmp(dev->arch->name, "gfx1151") == 0;
-}
-
-static int ggml_hrx_hc_q8_decode_up_match(const ggml_hrx_device_context * dev, const ggml_cgraph * g, int i) {
-    const ggml_tensor * up = g->nodes[i];
-    if (up->op != GGML_OP_MUL_MAT || (up->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) {
-        return -1;
-    }
-    const ggml_tensor * w = up->src[0];
-    const ggml_tensor * lo = up->src[1];
-    const int64_t nt = up->ne[1];
-    if (w->type != GGML_TYPE_Q8_0 || w->ne[0] != 256 || w->ne[1] != 8192 || w->ne[2] != 1 || w->ne[3] != 1 ||
-        nt < 1 || nt > 4 || nt > dev->tune->mul_mat_vec[GGML_TYPE_Q8_0].max_cols ||
-        lo->type != GGML_TYPE_F32 || lo->ne[0] != 256 || lo->ne[1] != nt || lo->ne[2] != 1 || lo->ne[3] != 1 ||
-        up->type != GGML_TYPE_F32 || up->ne[0] != 8192 || up->ne[2] != 1 || up->ne[3] != 1 ||
-        !ggml_is_contiguous(w) || !ggml_is_contiguous(lo) || !ggml_is_contiguous(up) ||
-        !ggml_hrx_only_used_by(g, up, 1)) {
-        return -1;
-    }
-    const int j = ggml_hrx_next_node(g, i);
-    const ggml_tensor * pre = j >= 0 ? g->nodes[j] : nullptr;
-    if (!pre || pre->op != GGML_OP_DSV4_HC_PRE || ggml_get_op_params_i32(pre, 1) == 0 ||
-        pre->type != GGML_TYPE_F32 || !ggml_hrx_supports_dsv4_hc(dev, pre)) {
-        return -1;
-    }
-    const ggml_tensor * gate = pre->src[1];
-    const ggml_tensor * xp = pre->src[0];
-    if (gate->op != GGML_OP_RESHAPE || gate->src[0] != up || !ggml_hrx_only_used_by(g, gate, 1) ||
-        xp->type != GGML_TYPE_F32 || xp->ne[0] != 2048 || xp->ne[1] != 4 || xp->ne[2] != nt || xp->ne[3] != 1 ||
-        pre->ne[0] != 2048 || pre->ne[1] != nt || pre->ne[2] != 1 || pre->ne[3] != 1 ||
-        !ggml_is_contiguous(xp) || !ggml_is_contiguous(pre)) {
-        return -1;
-    }
-    return j;
-}
-
-void ggml_hrx_hc_q8_decode_up_alloc_deps(const ggml_hrx_device_context * dev, ggml_cgraph * g, ggml_backend_graph_optimize_params * params) {
-    if (params == nullptr || params->add_alloc_dep == nullptr || !ggml_hrx_hc_q8_decode_up_on(dev)) {
-        return;
-    }
-    for (int i = 0; i < g->n_nodes; ++i) {
-        const int j = ggml_hrx_hc_q8_decode_up_match(dev, g, i);
-        if (j >= 0) {
-            // The fused up projection reads the low-rank tensor while it writes PRE.
-            ggml_tensor * lo = g->nodes[i]->src[1];
-            params->add_alloc_dep(params->user_data, lo->view_src ? lo->view_src : lo, g->nodes[j]);
-        }
-    }
-}
-
-int ggml_hrx_fuse_dsv4_hc_q8_decode_up(ggml_backend_hrx_context * ctx, const ggml_cgraph * g, int i, std::vector<int> * absorbed) {
-    if (ctx->npu != nullptr || !ggml_hrx_hc_q8_decode_up_on(ctx->device)) {
-        return -1;
-    }
-    const int j = ggml_hrx_hc_q8_decode_up_match(ctx->device, g, i);
-    if (j < 0) {
-        return -1;
-    }
-    const ggml_tensor * up = g->nodes[i];
-    const ggml_tensor * pre = g->nodes[j];
-    const ggml_tensor * w = up->src[0];
-    const ggml_tensor * lo = up->src[1];
-    const ggml_tensor * xp = pre->src[0];
-    const int64_t nt = up->ne[1];
-    static const char * census = std::getenv("GGML_HRX_HC_Q8_DECODE_CENSUS");
-    const bool log = absorbed && census && std::strcmp(census, "1") == 0;
-    if (!ggml_hrx_tensor_on_device(w) || !ggml_hrx_tensor_on_device(lo) || !ggml_hrx_tensor_on_device(xp) || !ggml_hrx_tensor_on_device(pre) ||
-        ggml_hrx_offset(w) % 16 != 0 || ggml_hrx_offset(lo) % 16 != 0 || ggml_hrx_offset(xp) % 16 != 0 || ggml_hrx_offset(pre) % 16 != 0 ||
-        ggml_hrx_overlap(pre, w) || ggml_hrx_overlap(pre, lo) || ggml_hrx_overlap(pre, xp)) {
-        if (log) std::fprintf(stderr, "hc-q8-decode\t%s\t%lld\tlayout\tlo_overlap=%d\n", up->name, (long long) nt, ggml_hrx_overlap(pre, lo));
-        return -1;
-    }
-    if (absorbed) {
-        if (log) std::fprintf(stderr, "hc-q8-decode\t%s\t%lld\tok\n", up->name, (long long) nt);
-        return j;
-    }
-    ggml_hrx_kernel_desc desc;
-    desc.file   = "fused/dsv4_hc_q8_decode_up.loom";
-    desc.symbol = "ggml_hc_q8_decode_up_mix";
-    desc.libs   = { "motifs/common.loom", "motifs/float.loom", "motifs/q8_0.loom", "matmul/lib/mm_vec.loom" };
-    desc.config = { { "ggml.dsv4_hc.q8_decode_cols", std::to_string(nt) } };
-    auto * kernel = ggml_hrx_get_kernel(ctx->device, desc);
-    if (!kernel) {
-        return -1;
-    }
-    const std::vector<const ggml_tensor *> writes = { pre };
-    ctx->dispatch_writes = &writes;
-    const bool ok = ggml_hrx_dispatch(ctx, kernel, {128}, {ggml_hrx_hc_bits(ggml_get_op_params_f32(pre, 0))}, {w, lo, xp, pre});
-    ctx->dispatch_writes = nullptr;
-    if (!ok) {
-        GGML_ABORT("%s: failed to run nodes %d..%d (%s)", __func__, i, j, pre->name);
-    }
-    return j;
-}
-
-
 int ggml_hrx_fuse_dsv4_hc_q8_up(ggml_backend_hrx_context * ctx, const ggml_cgraph * cgraph, int i, std::vector<int> * absorbed) {
-    static const char * mode = std::getenv("GGML_HRX_HC_FUSE_Q8_UP");
-    if (!mode || std::strcmp(mode, "1") != 0) {
-        return -1;
-    }
     const ggml_tensor * up = cgraph->nodes[i];
-    static const char * census = std::getenv("GGML_HRX_HC_FUSE_Q8_CENSUS");
-    const bool log = absorbed && census && std::strcmp(census, "1") == 0 &&
-        up->op == GGML_OP_MUL_MAT && up->ne[0] == 8192 && up->ne[1] >= 2048 &&
-        up->src[0]->type == GGML_TYPE_Q8_0 && up->src[0]->ne[0] == 256;
     if (!ggml_hrx_hc_q8_up_mat_ok(ctx->device, up) || !ggml_hrx_only_used_by(cgraph, up, 1)) {
-        if (log) std::fprintf(stderr, "hc-q8-census,%s,projection\n", up->name);
         return -1;
     }
     const int j = ggml_hrx_next_node(cgraph, i);
     const ggml_tensor * pre = j >= 0 ? cgraph->nodes[j] : nullptr;
     if (!pre || pre->op != GGML_OP_DSV4_HC_PRE || ggml_get_op_params_i32(pre, 1) == 0 || pre->type != GGML_TYPE_F32 ||
         !ggml_hrx_supports_dsv4_hc(ctx->device, pre)) {
-        if (log) std::fprintf(stderr, "hc-q8-census,%s,next=%s\n", up->name, pre ? ggml_op_desc(pre) : "end");
         return -1;
     }
     const ggml_tensor * gate = pre->src[1];
@@ -849,14 +706,10 @@ int ggml_hrx_fuse_dsv4_hc_q8_up(ggml_backend_hrx_context * ctx, const ggml_cgrap
         !ggml_hrx_tensor_on_device(pre) ||
         ggml_hrx_overlap(w, x) || ggml_hrx_overlap(w, xp) || ggml_hrx_overlap(x, xp) ||
         ggml_hrx_overlap(pre, w) || ggml_hrx_overlap(pre, xp)) {
-        if (log) std::fprintf(stderr, "hc-q8-census,%s,layout,pre_x=%d,pre_xp=%d,pre_w=%d,x_xp=%d\n",
-                              up->name, ggml_hrx_overlap(pre, x), ggml_hrx_overlap(pre, xp),
-                              ggml_hrx_overlap(pre, w), ggml_hrx_overlap(x, xp));
         return -1;
     }
     const bool staged = ggml_hrx_overlap(pre, x);
     if (absorbed) {
-        if (log) std::fprintf(stderr, "hc-q8-census,%s,eligible,staged=%d\n", up->name, staged);
         return j;
     }
     ggml_hrx_kernel_desc desc;
@@ -999,41 +852,10 @@ static const char * ggml_hrx_hc_deferred_find(const ggml_cgraph * g, int i, ggml
     return nullptr;
 }
 
-int ggml_hrx_fuse_dsv4_hc_deferred_census(ggml_backend_hrx_context * ctx, const ggml_cgraph * g, int i, std::vector<int> * absorbed) {
-    static const char * mode = std::getenv("GGML_HRX_HC_DEFERRED_CENSUS");
-    const ggml_tensor * post = g->nodes[i];
-    if (!mode || std::strcmp(mode, "1") != 0 || !absorbed || ctx->npu != nullptr ||
-        post->op != GGML_OP_DSV4_HC_POST || post->ne[2] < 256 || post->ne[2] > 32768) {
-        return -1;
-    }
-    ggml_hrx_hc_deferred_match m{};
-    const char * cause = ggml_hrx_hc_deferred_find(g, i, m);
-    if (cause) {
-        std::fprintf(stderr, "hc-deferred,%lld,%s,%s,list=%s|%s|%s|%s|%s|%s|%s|%s,uses=%d|%d\n",
-                (long long) post->ne[2], post->name, cause, m.norm ? m.norm->name : "", m.mul ? m.mul->name : "",
-                m.inject ? m.inject->name : "", m.down ? m.down->name : "", m.scale ? m.scale->name : "",
-                m.silu ? m.silu->name : "", m.up ? m.up->name : "", m.pre ? m.pre->name : "",
-                m.mul ? ggml_hrx_use_count(g, m.mul) : -1, m.flat ? ggml_hrx_use_count(g, m.flat) : -1);
-        return -1;
-    }
-    const auto post_alias = [&](const ggml_tensor * dst) { return ggml_hrx_overlap(post, dst); };
-    const unsigned alias = (unsigned) post_alias(m.inject) | ((unsigned) post_alias(m.down) << 1) |
-                          ((unsigned) post_alias(m.scale) << 2) | ((unsigned) post_alias(m.silu) << 3) |
-                          ((unsigned) post_alias(m.pre) << 4);
-    std::fprintf(stderr, "hc-deferred,%lld,%s,matched,raw_overlap=%u,rank_overlap=%d\n",
-            (long long) post->ne[2], post->name, alias, ggml_hrx_overlap(m.silu,m.pre));
-    return -1;
-}
-
-static bool ggml_hrx_hc_defer_enabled() {
-    static const char * mode = std::getenv("GGML_HRX_HC_DEFERRED_NORM");
-    return mode && std::strcmp(mode, "1") == 0;
-}
-
 int ggml_hrx_fuse_dsv4_hc_deferred(ggml_backend_hrx_context * ctx, const ggml_cgraph * g, int i, std::vector<int> * absorbed) {
     const ggml_tensor * post = g->nodes[i];
     const int64_t nt = post->ne[2];
-    if (!ggml_hrx_hc_defer_enabled() || ctx->npu != nullptr || post->op != GGML_OP_DSV4_HC_POST ||
+    if (ctx->npu != nullptr || post->op != GGML_OP_DSV4_HC_POST ||
         nt < 256 || nt > 32768 || std::strcmp(ctx->device->arch->name, "gfx1151") != 0) {
         return -1;
     }
@@ -1107,13 +929,10 @@ int ggml_hrx_fuse_dsv4_hc_deferred(ggml_backend_hrx_context * ctx, const ggml_cg
         return -1;
     }
     std::vector<int> back;
-    static const char * expert_mode = std::getenv("GGML_HRX_HC_EXPERT8");
-    bool expert = expert_mode && std::strcmp(expert_mode, "1") == 0 &&
-        ggml_hrx_fuse_dsv4_hc_post_norm_impl(ctx, g, i, &back, true, true) >= i;
-    // GGML_HRX_HC_DEFERRED_ROUTED=1: if an earlier fusion (the MoE combine) owns the routed expert nodes, keep the deferred norm
-    // without them. The plan sees free nodes, the run sees the nodes this fusion absorbed.
-    static const bool routed = [] { const char * e = std::getenv("GGML_HRX_HC_DEFERRED_ROUTED"); return e && std::strcmp(e, "1") == 0; }();
-    if (expert && routed) {
+    bool expert = ggml_hrx_fuse_dsv4_hc_post_norm_impl(ctx, g, i, &back, true, true) >= i;
+    // If an earlier fusion (the MoE combine) owns the routed expert nodes, keep the deferred norm without them. The plan sees
+    // free nodes, the run sees the nodes this fusion absorbed.
+    if (expert) {
         for (int k : back) {
             expert = expert && (ggml_hrx_fuse_node_free(ctx, k) || (absorbed == nullptr && ggml_hrx_fuse_absorbed(ctx, k)));
         }

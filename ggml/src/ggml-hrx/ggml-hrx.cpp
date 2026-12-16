@@ -1180,11 +1180,7 @@ static void ggml_backend_hrx_graph_optimize(ggml_backend_t backend, ggml_cgraph 
     ggml_hrx_flash_attn_alloc_deps(cgraph, params);
     const auto * ctx = (const ggml_backend_hrx_context *) backend->context;
     if (ctx->npu == nullptr) {
-        ggml_hrx_hc_q8_decode_up_alloc_deps(ctx->device, cgraph, params);
         ggml_hrx_qsa_expand_alloc_deps(ctx->device, cgraph, params);
-        if (std::strcmp(ctx->device->arch->name, "gfx1151") == 0) {
-            ggml_hrx_dsv4_hc_post_norm_alloc_deps(cgraph, params);
-        }
     }
 }
 
@@ -1615,45 +1611,6 @@ static bool ggml_backend_hrx_set_relative_positions(ggml_tensor * dst, const int
            GGML_HRX_CHECK(hrx_stream_barrier(upload.stream, nullptr));
 }
 
-static bool ggml_backend_hrx_qsa_value_cache_available(ggml_backend_dev_t dev) {
-    const auto * ctx = ggml_hrx_dev_ctx(dev);
-    return ctx->arch->wave64 && std::strcmp(ctx->arch->name, "gfx1151") == 0;
-}
-
-static bool ggml_backend_hrx_qsa_value_cache_sync(ggml_tensor * dst, uint32_t first, uint32_t last, bool clear) {
-    auto * buffer = ggml_hrx_tensor_buffer(dst);
-    auto * dev = static_cast<ggml_hrx_buffer_context *>(buffer->context)->dev;
-    const auto packed = std::min<int64_t>(65536, dst->ne[1] / 2);
-    const auto canonical = dst->ne[1] - packed;
-    if (dst->type != GGML_TYPE_F16 || dst->ne[0] != 512 || dst->ne[2] != 1 || dst->ne[3] != 1 ||
-        canonical < 2048 || canonical > 131072 || canonical % 256 || packed % 256 ||
-        packed < 2048 || first > last || last > canonical || !ggml_is_contiguous(dst)) {
-        return false;
-    }
-    if (!clear) {
-        last = std::min<uint32_t>(last, packed);
-    }
-    if (first >= last) {
-        return true;
-    }
-    ggml_hrx_kernel_desc desc;
-    desc.file = "rows/qsa_v_cache_sync.loom";
-    desc.symbol = "ggml_qsa_v_cache_sync";
-    auto * kernel = ggml_hrx_get_kernel(dev, desc);
-    if (!kernel) {
-        return false;
-    }
-    ggml_hrx_weight_changed(buffer);
-    std::lock_guard<std::mutex> lock(dev->buffer_mutex);
-    ggml_backend_hrx_context upload;
-    upload.device = dev;
-    upload.stream = dev->buffer_stream;
-    dev->upload_pending = true;
-    return GGML_HRX_CHECK(hrx_stream_barrier(upload.stream, nullptr)) &&
-           ggml_hrx_dispatch(&upload, kernel, { last - first }, { first, canonical, packed, clear }, { dst }) &&
-           GGML_HRX_CHECK(hrx_stream_barrier(upload.stream, nullptr));
-}
-
 static ggml_backend_dev_t ggml_backend_hrx_npu_device();
 
 static ggml_backend_feature * ggml_backend_hrx_get_features(ggml_backend_reg_t) {
@@ -1669,12 +1626,6 @@ static ggml_backend_feature * ggml_backend_hrx_get_features(ggml_backend_reg_t) 
 
 static void * ggml_backend_hrx_get_proc_address(ggml_backend_reg_t reg, const char * name) {
     GGML_UNUSED(reg);
-    if (strcmp(name, "ggml_backend_hrx_qsa_value_cache_available") == 0) {
-        return reinterpret_cast<void *>(ggml_backend_hrx_qsa_value_cache_available);
-    }
-    if (strcmp(name, "ggml_backend_hrx_qsa_value_cache_sync") == 0) {
-        return reinterpret_cast<void *>(ggml_backend_hrx_qsa_value_cache_sync);
-    }
     if (strcmp(name, "ggml_backend_hrx_qsa_visibility") == 0) {
         return reinterpret_cast<void *>(ggml_hrx_qsa_visibility);
     }

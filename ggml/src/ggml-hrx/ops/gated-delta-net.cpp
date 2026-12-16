@@ -1,7 +1,6 @@
 #include "ggml-hrx-ops.h"
 
 #include <cmath>
-#include <cstdlib>
 #include <cstring>
 #include <climits>
 
@@ -46,16 +45,16 @@ bool ggml_hrx_supports_gated_delta_net(const ggml_hrx_device_context * dev, cons
     return ggml_nbytes(g) < INT_MAX && ggml_nbytes(state) < INT_MAX && ggml_nbytes(op) < INT_MAX;
 }
 
-static ggml_hrx_kernel * ggml_hrx_gdn_kernel(const ggml_backend_hrx_context * ctx, bool cache, bool gather, bool window, bool verify = false) {
+static ggml_hrx_kernel * ggml_hrx_gdn_kernel(const ggml_backend_hrx_context * ctx, bool cache, bool gather, bool window) {
     ggml_hrx_kernel_desc desc;
     desc.file   = "ssm/gated_delta_net_f32.loom";
     desc.symbol = "ggml_gated_delta_net_f32";
     desc.config = { { "ggml.gdn.cache", cache ? "1" : "0" }, { "ggml.gdn.gather", gather ? "1" : "0" },
-                    { "ggml.gdn.window4", window ? "1" : "0" }, { "ggml.gdn.verify4", verify ? "1" : "0" } };
+                    { "ggml.gdn.window4", window ? "1" : "0" }, { "ggml.gdn.verify4", "0" } };
     return ggml_hrx_get_kernel(ctx->device, desc);
 }
 
-// GGML_HRX_GDN_CHUNK=1: one sequence of at least GGML_HRX_GDN_CHUNK_MIN_TOKENS tokens that keeps only the final state runs the
+// One sequence of at least GGML_HRX_GDN_CHUNK_MIN_TOKENS tokens that keeps only the final state runs the
 // chunked kernels (ssm/gated_delta_net_chunk.loom, F16 matrix products): prep writes T, P, gc and beta of each 32-token chunk to
 // scratch, then split walks the chunks with one workgroup for each head.
 // gfx1151, Qwen4-35B-A3B pp4096 (dispatch profile, per GDN layer): prep 0.60 ms + split 1.71 ms with the L2 and gate fusions, against
@@ -64,12 +63,8 @@ static constexpr int64_t GGML_HRX_GDN_CHUNK_MIN_TOKENS = 256;
 static constexpr int64_t GGML_HRX_GDN_CHUNK_TP_HALVES  = 2304; // T and P (2 x 32 x 32 F16), gc, beta and the q, k inverse norms (4 x 32 F32)
 
 static bool ggml_hrx_gdn_chunk_ok(const ggml_backend_hrx_context * ctx, const ggml_tensor * node, int64_t n_slots) {
-    static const bool on = [] {
-        const char * env = std::getenv("GGML_HRX_GDN_CHUNK");
-        return env != nullptr && std::strcmp(env, "1") == 0;
-    }();
     const ggml_tensor * v = node->src[2];
-    return on && std::strcmp(ctx->device->arch->name, "gfx1151") == 0 && n_slots == 1 && v->ne[3] == 1 &&
+    return std::strcmp(ctx->device->arch->name, "gfx1151") == 0 && n_slots == 1 && v->ne[3] == 1 &&
            v->ne[2] >= GGML_HRX_GDN_CHUNK_MIN_TOKENS && ctx->device->arch->matrix_op == GGML_HRX_MATRIX_OP_WMMA_GFX11;
 }
 
@@ -191,14 +186,9 @@ static bool ggml_hrx_gdn_run(ggml_backend_hrx_context * ctx, const ggml_tensor *
     ggml_hrx_elem_strides(k, ks);
     ggml_hrx_elem_strides(v, vs);
 
-    const char * mode = std::getenv("GGML_HRX_GDN_WINDOW4");
-    const bool window = n_tokens >= 256 && n_seqs == 1 && std::strcmp(ctx->device->arch->name, "gfx1151") == 0 &&
-                        mode != nullptr && std::strcmp(mode, "1") == 0;
-    static const char * verify_mode = std::getenv("GGML_HRX_GDN_VERIFY4");
-    const bool verify = n_tokens == 4 && n_slots == 4 && n_seqs == 1 && std::strcmp(ctx->device->arch->name, "gfx1151") == 0 &&
-                        verify_mode && std::strcmp(verify_mode, "1") == 0;
-    ggml_hrx_kernel * kernel = ggml_hrx_gdn_kernel(ctx, cache != nullptr, gather != nullptr, window, verify);
-    if (kernel == nullptr && (window || verify)) {
+    const bool window = n_tokens >= 256 && n_seqs == 1 && std::strcmp(ctx->device->arch->name, "gfx1151") == 0;
+    ggml_hrx_kernel * kernel = ggml_hrx_gdn_kernel(ctx, cache != nullptr, gather != nullptr, window);
+    if (kernel == nullptr && window) {
         kernel = ggml_hrx_gdn_kernel(ctx, cache != nullptr, gather != nullptr, false);
     }
 
@@ -286,16 +276,9 @@ static bool ggml_hrx_gdn_gather_match(const ggml_cgraph * g, int i, ggml_hrx_gdn
     return true;
 }
 
-// GGML_HRX_GDN_CHUNK_L2=1: with the chunked kernels, q and k come from build_gdn_l2_norm (SCALE(RMS_NORM(x, eps / 128), 1 / sqrt(128)),
+// With the chunked kernels, q and k come from build_gdn_l2_norm (SCALE(RMS_NORM(x, eps / 128), 1 / sqrt(128)),
 // used only here). The kernels normalize x themselves: x / sqrt(sum of squares + eps), and the RMS_NORM and SCALE nodes do not run.
 static bool ggml_hrx_gdn_l2_match(const ggml_backend_hrx_context * ctx, const ggml_cgraph * g, int i, ggml_hrx_gdn_cache_match & mt) {
-    static const bool on = [] {
-        const char * env = std::getenv("GGML_HRX_GDN_CHUNK_L2");
-        return env != nullptr && std::strcmp(env, "1") == 0;
-    }();
-    if (!on) {
-        return false;
-    }
     const ggml_tensor * node = g->nodes[i];
     float eps[2] = {};
     for (int s = 0; s < 2; ++s) {
@@ -330,15 +313,11 @@ static bool ggml_hrx_gdn_l2_match(const ggml_backend_hrx_context * ctx, const gg
     return true;
 }
 
-// GGML_HRX_GDN_CHUNK_GATE=1: with the chunked kernels, the 5 nodes that run next after the state copy are the f16 gated output norm
+// With the chunked kernels, the 5 nodes that run next after the state copy are the f16 gated output norm
 // of qwen4exp (build_norm_gated): CPY(MUL(MUL(RMS_NORM(o), w), SIGMOID(z))) to F16, and o has no other reader. split computes it
 // and writes only the F16 rows, the outputs o are not stored.
 static bool ggml_hrx_gdn_gate_match(const ggml_cgraph * g, int i, int j, int n_views, ggml_hrx_gdn_cache_match & mt) {
-    static const bool on = [] {
-        const char * env = std::getenv("GGML_HRX_GDN_CHUNK_GATE");
-        return env != nullptr && std::strcmp(env, "1") == 0;
-    }();
-    if (!on || n_views != 2) {
+    if (n_views != 2) {
         return false;
     }
     const ggml_tensor * node = g->nodes[i];

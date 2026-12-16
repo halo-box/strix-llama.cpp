@@ -179,7 +179,7 @@ static void usage(char ** argv) {
     LOG("  -v <N>                   Set log verbosity level\n");
     LOG("  -b, --backend <backend>  Run only on the given backend device\n");
     LOG("  --hrx-devices           Check automatic and explicit Inkling device placement\n");
-    LOG("  --mtp-cache-only        Test Qwen4Exp MTP cache growth on CPU and on the first ROCm and Vulkan devices\n");
+    LOG("  --mtp-cache-only        Test Qwen4Exp MTP cache growth on CPU, on the first ROCm and Vulkan devices and on HRX0\n");
     LOG("  --qwen4exp-merged       Test that a Qwen4Exp file with merged shared-input weights gives the logits of the separate weights\n");
     LOG("  --qwen35-merged         The same for a Qwen3.5 file\n");
     LOG("  --kv-shift               Check K-shift against a decode at the shifted positions (CPU only)\n");
@@ -1013,10 +1013,7 @@ static int test_mtp_cache_only(const size_t seed, const float stdev) {
             }
         }
     }
-    const char * wide = std::getenv("LLAMA_HRX_MTP_WIDE_CACHE_ONLY");
-    if (wide && std::strcmp(wide, "1") == 0) {
-        auto * dev = ggml_backend_dev_by_name("HRX0");
-        GGML_ASSERT(dev != nullptr);
+    if (auto * dev = ggml_backend_dev_by_name("HRX0")) {
         test_mtp_cache_only_dev(dev, seed, stdev, 4096, false);
         test_mtp_cache_only_dev(dev, seed, stdev, 8192);
     }

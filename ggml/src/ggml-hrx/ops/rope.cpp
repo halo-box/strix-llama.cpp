@@ -2,7 +2,6 @@
 
 #include <climits>
 #include <cmath>
-#include <cstdlib>
 #include <cstring>
 #include <string>
 
@@ -133,8 +132,7 @@ int ggml_hrx_fuse_qsa_norm_rotate(ggml_backend_hrx_context * ctx, const ggml_cgr
         !ggml_hrx_only_used_by(g, norm, 1)) {
         return -1;
     }
-    const char * mode = std::getenv("GGML_HRX_QSA_NORM_ROTATE");
-    if (!mode || std::strcmp(mode, "1") != 0 || !ggml_hrx_supports_rms_norm(ctx->device, norm)) {
+    if (!ggml_hrx_supports_rms_norm(ctx->device, norm)) {
         return -1;
     }
     const int j = ggml_hrx_next_node(g, i);

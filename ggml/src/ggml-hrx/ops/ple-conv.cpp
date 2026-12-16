@@ -2,7 +2,6 @@
 
 #include <algorithm>
 #include <climits>
-#include <cstdlib>
 #include <cstring>
 #include <vector>
 
@@ -397,13 +396,12 @@ bool ple_run_prefill(ggml_backend_hrx_context * ctx, const ple_match & m) {
 } // namespace
 
 int ggml_hrx_fuse_ple_conv_dilated(ggml_backend_hrx_context * ctx, const ggml_cgraph * cgraph, int i, std::vector<int> * absorbed) {
-    // GGML_HRX_PLE_CONV_PREFILL=1: also the prefill conv (T >= P), which reads the CONCAT sources in place
-    static const bool prefill_on = [] { const char * e = std::getenv("GGML_HRX_PLE_CONV_PREFILL"); return e && std::strcmp(e, "1") == 0; }();
+    // Also the prefill conv (T >= P), which reads the CONCAT sources in place
     ple_match m;
     bool prefill = false;
     if (!ple_match_at(cgraph, i, m, false)) {
         m = ple_match();
-        if (!prefill_on || !ple_match_at(cgraph, i, m, true)) {
+        if (!ple_match_at(cgraph, i, m, true)) {
             return -1;
         }
         prefill = true;

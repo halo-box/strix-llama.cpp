@@ -30,7 +30,6 @@
 #include <cassert>
 #include <cfloat>
 #include <cstdint>
-#include <cstdlib>
 #include <cstring>
 #include <cmath>
 #include <functional>
@@ -3128,24 +3127,21 @@ std::shared_ptr<const llama_mtp_draft_vocab> llama_model::mtp_draft_vocab_get(in
     constexpr int32_t compact_n_keep = 65536;
     constexpr int32_t compact_tail_first = 248044;
     constexpr int32_t compact_vocab = 248320;
-    const char * compact_env = std::getenv("LLAMA_HRX_MTP_COMPACT_Q4");
+    // HRX: the draft scores with a Q4_0 copy of the target's Q6_K head
     const ggml_tensor * target_out = head_src ? head_src->output : nullptr;
+    auto * target_dev = target_out && target_out->buffer ? ggml_backend_buft_get_device(ggml_backend_buffer_get_type(target_out->buffer)) : nullptr;
+    auto * target_reg = target_dev ? ggml_backend_dev_backend_reg(target_dev) : nullptr;
     bool compact = false;
-    if (compact_env != nullptr && std::strcmp(compact_env, "1") == 0) {
-        const bool compatible = arch == LLM_ARCH_QWEN4EXP && head_src != nullptr && head_src->arch == arch &&
+    if (target_reg != nullptr && std::strcmp(ggml_backend_reg_name(target_reg), "HRX") == 0) {
+        compact = arch == LLM_ARCH_QWEN4EXP && head_src != nullptr && head_src->arch == arch &&
             target_out != nullptr && target_out->buffer != nullptr && target_out->data != nullptr &&
             target_out->type == GGML_TYPE_Q6_K && target_out->ne[0] == 2048 && target_out->ne[1] == compact_vocab &&
             hparams.n_embd == target_out->ne[0] && output_s == nullptr && head_src->output_s == nullptr &&
             n_keep == compact_n_keep && vocab.n_tokens() == compact_vocab && head_src->vocab.n_tokens() == compact_vocab &&
             vocab.token_eos() >= compact_tail_first && vocab.token_eos() < compact_vocab &&
             head_src->vocab.token_eos() == vocab.token_eos();
-        if (compatible) {
-            auto * dev = ggml_backend_buft_get_device(ggml_backend_buffer_get_type(target_out->buffer));
-            auto * reg = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
-            compact = reg != nullptr && std::strcmp(ggml_backend_reg_name(reg), "HRX") == 0;
-        }
-        if (!compact && (target_out != nullptr || (output != nullptr && output->buffer != nullptr))) {
-            auto * buft = target_out && target_out->buffer ? ggml_backend_buffer_get_type(target_out->buffer) : nullptr;
+        if (!compact) {
+            auto * buft = ggml_backend_buffer_get_type(target_out->buffer);
             LLAMA_LOG_WARN("%s: Q4_0 compact MTP not available, using normal shortlist (arch %d/%d, head %s, buffer %s, shape %lld x %lld, embd %d, scale %d/%d, vocab %u/%u, cutoff %d, EOS %d/%d)\n",
                            __func__, (int) arch, head_src ? (int) head_src->arch : -1,
                            target_out ? ggml_type_name(target_out->type) : "none", buft ? ggml_backend_buft_name(buft) : "none",
@@ -3252,8 +3248,7 @@ std::shared_ptr<const llama_mtp_draft_vocab> llama_model::mtp_draft_vocab_get(in
     res->n_keep = n_keep;
     res->target_compact = compact;
 
-    const char * top_k_env = std::getenv("LLAMA_HRX_MTP_COMPACT_TOPK");
-    const bool top_k = compact && top_k_env != nullptr && std::strcmp(top_k_env, "1") == 0;
+    const bool top_k = compact;
     ggml_init_params ip = { (top_k ? 3 : 2) * ggml_tensor_overhead(), nullptr, true };
     res->ctx.reset(ggml_init(ip));
     res->head = ggml_new_tensor_2d(res->ctx.get(), head_type, out->ne[0], n_sel);

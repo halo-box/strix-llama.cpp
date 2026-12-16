@@ -106,11 +106,6 @@ llama_kv_cache::llama_kv_cache(
     }
 
     const uint32_t n_layer = hparams.n_layer_all;
-    const char * packed_env = std::getenv("LLAMA_HRX_QSA_PERSISTENT_V");
-    const bool pack_v = packed_env && std::strcmp(packed_env, "1") == 0 &&
-                        model.arch == LLM_ARCH_QWEN4EXP && !is_indexer && !other && n_stream == 1 &&
-                        !v_trans && type_k == GGML_TYPE_F16 && type_v == GGML_TYPE_F16 &&
-                        kv_size >= 2048 && kv_size <= 131072 && kv_size % 256 == 0;
 
     // define a comparator for the buft -> ctx map to ensure that the order is well-defined:
     struct ggml_backend_buft_comparator {
@@ -125,7 +120,7 @@ llama_kv_cache::llama_kv_cache(
         auto it = ctx_map.find(buft);
         if (it == ctx_map.end()) {
             ggml_init_params params = {
-                /*.mem_size   =*/ size_t((2u*(1 + n_stream) + (pack_v ? 1 : 0))*n_layer*ggml_tensor_overhead()),
+                /*.mem_size   =*/ size_t(2u*(1 + n_stream)*n_layer*ggml_tensor_overhead()),
                 /*.mem_buffer =*/ NULL,
                 /*.no_alloc   =*/ true,
             };
@@ -242,27 +237,7 @@ llama_kv_cache::llama_kv_cache(
         const bool has_v = !is_mla;
 
         ggml_tensor * k = has_k ? ggml_new_tensor_3d(ctx, type_k, n_embd_k_gqa, kv_size, n_stream) : nullptr;
-        ggml_tensor * v_joined = nullptr;
-        using supported_fn = bool (*)(ggml_backend_dev_t);
-        using sync_fn = bool (*)(ggml_tensor *, uint32_t, uint32_t, bool);
-        sync_fn sync_joined = nullptr;
-        if (pack_v && has_v && n_embd_v_gqa == 512 && n_embd_k_gqa == 512 &&
-            hparams.n_embd_head_v(il) == 256 && hparams.n_head_kv(il) == 2 && hparams.dsv4_compress_ratios[il] == 4) {
-            const auto dev = ggml_backend_buft_get_device(buft);
-            const auto reg = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
-            const auto supports = reg ? reinterpret_cast<supported_fn>(
-                ggml_backend_reg_get_proc_address(reg, "ggml_backend_hrx_qsa_value_cache_available")) : nullptr;
-            if (supports && supports(dev)) {
-                sync_joined = reinterpret_cast<sync_fn>(
-                    ggml_backend_reg_get_proc_address(reg, "ggml_backend_hrx_qsa_value_cache_sync"));
-                if (sync_joined) {
-                    v_joined = ggml_new_tensor_2d(ctx, type_v, n_embd_v_gqa, kv_size + std::min<uint32_t>(kv_size, 65536));
-                    ggml_format_name(v_joined, "cache_%sv_joined_l%d", name_tag, il);
-                }
-            }
-        }
-        ggml_tensor * v = v_joined ? ggml_view_2d(ctx, v_joined, n_embd_v_gqa, kv_size, v_joined->nb[1], 0) :
-                         has_v ? ggml_new_tensor_3d(ctx, type_v, n_embd_v_gqa, kv_size, n_stream) : nullptr;
+        ggml_tensor * v = has_v ? ggml_new_tensor_3d(ctx, type_v, n_embd_v_gqa, kv_size, n_stream) : nullptr;
 
         has_k && ggml_format_name(k, "cache_%sk_l%d", name_tag, il);
         has_v && ggml_format_name(v, "cache_%sv_l%d", name_tag, il);
@@ -278,8 +253,6 @@ llama_kv_cache::llama_kv_cache(
         map_layer_ids[il] = layers.size();
 
         layers.push_back({ il, k, v, model.layers[il].k_cache_s, model.layers[il].v_cache_s, k_stream, v_stream, });
-        layers.back().v_joined = v_joined;
-        layers.back().sync_v_joined = sync_joined;
     }
 
     if (reuse) {
@@ -1381,14 +1354,12 @@ uint32_t llama_kv_cache::get_stream(llama_seq_id seq_id) const {
     return seq_to_stream[seq_id];
 }
 
-static constexpr uint32_t LLAMA_KV_VIEW_PAD = 256;
-
 uint32_t llama_kv_cache::get_n_kv(const slot_info & sinfo) const {
     uint32_t result = 0;
 
     // pad the n_kv value so that the graph remains constant across batches and can be reused
     // note: this also helps some backends with performance (f.ex https://github.com/ggml-org/llama.cpp/pull/16812#issuecomment-3455112220)
-    const uint32_t n_pad = LLAMA_KV_VIEW_PAD;
+    const uint32_t n_pad = 256;
 
     for (uint32_t s = 0; s < sinfo.n_stream(); ++s) {
         const auto & cells = v_cells[sinfo.strm[s]];
@@ -1544,30 +1515,6 @@ ggml_tensor * llama_kv_cache::get_v(ggml_context * ctx, int32_t il, uint32_t n_k
             ggml_row_size(v->type, kv_size*n_embd_v_gqa)*sinfo.s0);
 }
 
-ggml_tensor * llama_kv_cache::get_v_packed(ggml_context * ctx, int32_t il, uint32_t n_kv, ggml_tensor * store) const {
-    const auto & layer = layers[map_layer_ids.at(il)];
-    if (!layer.v_joined || store->op_params[GGML_SET_ROWS_HRX_Q8_CACHE_PARAM] != GGML_SET_ROWS_HRX_FUSED_V_MARKER) {
-        return nullptr;
-    }
-    const auto cap = layer.v_joined->ne[1] - get_size();
-    if (n_kv > cap) {
-        return nullptr;
-    }
-    return ggml_view_4d(ctx, store, 16, 256, cap / 16, 2, 32, 8192, 512 * cap, ggml_nbytes(layer.v));
-}
-
-void llama_kv_cache::refresh_v_packed() {
-    if (!packed_restore_hi) {
-        return;
-    }
-    for (const auto & layer : layers) {
-        if (layer.v_joined && !layer.sync_v_joined(layer.v_joined, 0, packed_restore_hi, false)) {
-            GGML_ABORT("HRX packed V restore failed");
-        }
-    }
-    packed_restore_hi = 0;
-}
-
 llama_kv_cache::~llama_kv_cache() {
     if (other) {
         auto & v = other->sharers;
@@ -1595,13 +1542,7 @@ void llama_kv_cache::zero_rows(uint32_t strm, uint32_t r0, uint32_t r1) {
         for (const auto & layer : c->layers) {
             // V stored column-major (no flash attention) has no contiguous rows to wipe; that
             // path does not go through the WMMA accumulate the zeroing is for
-            if (layer.v_joined && layer.v_joined->buffer && r0 < uint32_t(layer.v_joined->ne[1] - c->get_size())) {
-                if (!layer.sync_v_joined(layer.v_joined, r0, r1, true)) {
-                    GGML_ABORT("HRX packed V clear failed");
-                }
-            }
-            const bool clear_joined = layer.v_joined && r0 < uint32_t(layer.v_joined->ne[1] - c->get_size());
-            for (ggml_tensor * t : { layer.k, c->v_trans || clear_joined ? nullptr : layer.v }) {
+            for (ggml_tensor * t : { layer.k, c->v_trans ? nullptr : layer.v }) {
                 if (!t || !t->buffer) {
                     continue;
                 }
@@ -1733,17 +1674,6 @@ ggml_tensor * llama_kv_cache::cpy_v(ggml_context * ctx, ggml_tensor * v_cur, ggm
             v = ggml_reshape_2d(ctx, v, n_embd_gqa, kv_size*n_stream);
         }
 
-        auto * joined = layers[ikv].v_joined;
-        if (joined) {
-            if (v_cur->type != GGML_TYPE_F32) {
-                v_cur = ggml_cast(ctx, v_cur, GGML_TYPE_F32);
-            } else if (!ggml_is_contiguous(v_cur)) {
-                v_cur = ggml_cont(ctx, v_cur);
-            }
-            auto * store = ggml_set_rows(ctx, joined, v_cur, v_idxs);
-            store->op_params[GGML_SET_ROWS_HRX_Q8_CACHE_PARAM] = GGML_SET_ROWS_HRX_FUSED_V_MARKER;
-            return store;
-        }
         return ggml_set_rows(ctx, v, v_cur, v_idxs);
     }
 
@@ -2424,7 +2354,7 @@ size_t llama_kv_cache::size_v_bytes() const {
     size_t size_v_bytes = 0;
 
     for (const auto & layer : layers) {
-        size_v_bytes += layer.v_joined ? ggml_nbytes(layer.v_joined) : layer.v ? ggml_nbytes(layer.v) : 0;
+        size_v_bytes += layer.v ? ggml_nbytes(layer.v) : 0;
     }
 
     return size_v_bytes;
@@ -3157,10 +3087,6 @@ bool llama_kv_cache::state_read_data(llama_io_read_i & io, uint32_t strm, uint32
             }
 
             for (const auto & r : runs) {
-                // State readers can defer the copy until destruction.
-                if (layer.v_joined) {
-                    packed_restore_hi = std::max(packed_restore_hi, r.to);
-                }
                 io.read_tensor(v, (size_t) r.from * v_size_row, (size_t) (r.to - r.from) * v_size_row);
             }
         }
@@ -3384,7 +3310,6 @@ bool llama_kv_cache_context::apply() {
         return true;
     }
 
-    kv->refresh_v_packed();
     kv->apply_ubatch(sinfos[i_cur], ubatches[i_cur]);
     n_kv      = kv->get_n_kv(sinfos[i_cur]);
     n_kv_rows = kv->get_n_kv_rows(ubatches[i_cur]);
@@ -3410,37 +3335,6 @@ uint32_t llama_kv_cache_context::get_n_kv_rows() const {
     return n_kv_rows;
 }
 
-// Only trim a view when later queries own every occupied cell beyond the earlier view.
-std::pair<uint32_t, uint32_t> llama_kv_cache_context::get_query_padding_split(const llama_ubatch & u) const {
-    if (sinfos.empty() || !u.token || u.is_mixed() || !u.pos || !u.seq_id || !u.n_seq_id ||
-            u.n_tokens < 2 || u.n_tokens > 4 || u.n_seqs_unq != 1 || n_kv <= (int32_t) LLAMA_KV_VIEW_PAD) {
-        return {};
-    }
-    const auto & slot = sinfos[i_cur];
-    if (slot.n_stream() != 1 || slot.idxs[0].size() != u.n_tokens || u.n_seq_id[0] != 1 || !u.seq_id[0]) {
-        return {};
-    }
-    const auto & idxs = slot.idxs[0];
-    const uint32_t prefix = (uint32_t) n_kv - LLAMA_KV_VIEW_PAD;
-    const uint32_t first = idxs[0];
-    if (prefix % LLAMA_KV_VIEW_PAD != 0 || first >= prefix || idxs.back() < prefix || idxs.back() >= (uint32_t) n_kv) {
-        return {};
-    }
-    const llama_seq_id seq = u.seq_id[0][0];
-    const auto & cells = kv->get_cells(seq);
-    if (idxs.back() + 1 != cells.used_max_p1()) {
-        return {};
-    }
-    for (uint32_t i = 0; i < u.n_tokens; ++i) {
-        if (idxs[i] != first + i || u.n_seq_id[i] != 1 || !u.seq_id[i] || u.seq_id[i][0] != seq ||
-                (i && u.pos[i] <= u.pos[i-1]) || (u.is_pos_2d() &&
-                (u.pos[i + u.n_tokens] != u.pos[i] || u.pos[i + 2*u.n_tokens] != u.pos[i]))) {
-            return {};
-        }
-    }
-    return {prefix - first, prefix};
-}
-
 ggml_type llama_kv_cache_context::type_k() const {
     return kv->type_k();
 }
@@ -3451,10 +3345,6 @@ ggml_type llama_kv_cache_context::type_v() const {
 
 ggml_tensor * llama_kv_cache_context::get_k(ggml_context * ctx, int32_t il) const {
     return kv->get_k(ctx, il, n_kv, sinfos[i_cur]);
-}
-
-ggml_tensor * llama_kv_cache_context::get_v_packed(ggml_context * ctx, int32_t il, ggml_tensor * store) const {
-    return kv->get_v_packed(ctx, il, n_kv, store);
 }
 
 ggml_tensor * llama_kv_cache_context::get_v(ggml_context * ctx, int32_t il) const {

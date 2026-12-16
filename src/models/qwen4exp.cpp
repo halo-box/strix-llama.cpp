@@ -323,9 +323,9 @@ void llama_model_qwen4exp::load_arch_tensors(llama_model_loader & ml) {
                 dp.direct_io = true;
             }
             if (const char * e = getenv("LLAMA_PLE_DIRECT")) { dp.direct_io = atoi(e) != 0; }
-            if (const char * e = getenv("LLAMA_HRX_PLE_FILE_MAP")) {
+            {
                 auto dev = dev_output();
-                dp.buffered_map = atoi(e) != 0 && dev && strncmp(ggml_backend_dev_name(dev), "HRX", 3) == 0 &&
+                dp.buffered_map = dev && strncmp(ggml_backend_dev_name(dev), "HRX", 3) == 0 &&
                         ple_w->tensor->type == GGML_TYPE_IQ4_NL;
             }
 
@@ -577,11 +577,7 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params)
 
     // gfx1151 HIP, 2026-10-22: cache-only matched upstream logits and state at b/ub4096 with one sequence.
     // Metadata growth is covered on CPU and ROCm (test-qwen4exp-mtp-cache-only). Widen the configured batch/sequence limits only after the same 60127-token HIP logits/state comparison passes.
-    static const bool wide_cache_opt = [] {
-        const char * mode = std::getenv("LLAMA_HRX_MTP_WIDE_CACHE_ONLY");
-        return mode != nullptr && std::strcmp(mode, "1") == 0;
-    }();
-    const auto draft_dev = wide_cache_opt ? model.dev_layer(il) : nullptr;
+    const auto draft_dev = model.dev_layer(il);
     const bool wide_cache_only = draft_dev && std::strncmp(ggml_backend_dev_name(draft_dev), "HRX", 3) == 0 &&
             cparams.n_ubatch <= 8192 && cparams.n_batch <= 32768;
     const bool cache_only = cparams.n_seq_max == 1 && cparams.n_ubatch >= 4096 &&
@@ -869,7 +865,13 @@ ggml_tensor * llama_model_qwen4exp::bf16_twin(const ggml_tensor * w) const {
     return it == bf16_twins.end() ? nullptr : it->second;
 }
 
-// Decode reads conv taps one at a time. A transposed f32 twin makes each tap a contiguous row, so the
+// a meta device has no backend reg
+static bool qwen4exp_dev_is_hrx(ggml_backend_dev_t dev) {
+    ggml_backend_reg_t reg = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
+    return reg != nullptr && strcmp(ggml_backend_reg_name(reg), "HRX") == 0;
+}
+
+// HRX decode reads conv taps one at a time. A transposed f32 twin makes each tap a contiguous row, so the
 // strided cont and the f16-to-f32 cast copies can be dropped from the graph.
 void llama_model_qwen4exp::load_ple_conv_f32() {
     std::map<ggml_backend_buffer_type_t, std::vector<ggml_tensor *>> by_buft;
@@ -878,6 +880,10 @@ void llama_model_qwen4exp::load_ple_conv_f32() {
         if (t == nullptr || t->buffer == nullptr || t->data == nullptr || t->ne[2] != 1 || t->ne[3] != 1 ||
             t->ne[0] <= 0 || t->ne[1] <= 0 || !ggml_is_contiguous(t) ||
             (t->type != GGML_TYPE_F16 && t->type != GGML_TYPE_F32)) {
+            continue;
+        }
+        auto * dev = ggml_backend_buft_get_device(ggml_backend_buffer_get_type(t->buffer));
+        if (!qwen4exp_dev_is_hrx(dev)) {
             continue;
         }
         by_buft[ggml_backend_buffer_get_type(t->buffer)].push_back(t);
@@ -926,8 +932,10 @@ void llama_model_qwen4exp::load_ple_conv_f32() {
         }
         ple_conv_f32_bufs.emplace_back(std::move(ctx), std::move(buf));
     }
-    LLAMA_LOG_INFO("%s: ple conv f32 twins: %zu weights copied (%.1f MiB)\n",
-            __func__, n_twins, bytes / (1024.0 * 1024.0));
+    if (n_twins > 0) {
+        LLAMA_LOG_INFO("%s: ple conv f32 twins: %zu weights copied (%.1f MiB)\n",
+                __func__, n_twins, bytes / (1024.0 * 1024.0));
+    }
 }
 
 ggml_tensor * llama_model_qwen4exp::ple_conv_f32(const ggml_tensor * w) const {
@@ -1254,17 +1262,13 @@ static bool qwen4exp_gdn_panel_q8_tokens(int64_t n) {
     return n >= 256 && n <= 32768;
 }
 
-static bool qwen4exp_gdn_panel_q8_enabled(const ggml_tensor * w) {
-    static const bool enabled = [] {
-        const char * value = getenv("LLAMA_HRX_GDN_PANEL_Q8");
-        return value != nullptr && strcmp(value, "1") == 0;
-    }();
+static bool qwen4exp_on_hrx_gfx1151(const ggml_tensor * w) {
     const ggml_tensor * base = w->view_src ? w->view_src : w;
-    if (!enabled || base->buffer == nullptr) {
+    if (base->buffer == nullptr) {
         return false;
     }
     const ggml_backend_dev_t dev = ggml_backend_buft_get_device(ggml_backend_buffer_get_type(base->buffer));
-    return dev != nullptr && strcmp(ggml_backend_reg_name(ggml_backend_dev_backend_reg(dev)), "HRX") == 0 &&
+    return qwen4exp_dev_is_hrx(dev) &&
            strstr(ggml_backend_dev_description(dev), "(gfx1151)") != nullptr;
 }
 
@@ -1288,7 +1292,7 @@ std::pair<ggml_tensor *, ggml_tensor *> llama_model_qwen4exp::graph::build_qkvz(
             qkvz->op_params[1] != GGML_HINT_EXACT_BATCH &&
             ggml_prec_get_acc(qkvz) != GGML_PREC_F32 &&
             (ggml_prec_get_src(qkvz, 1) == GGML_PREC_UNDEFINED || ggml_prec_get_src(qkvz, 1) >= GGML_PREC_F16) &&
-            qwen4exp_gdn_panel_q8_enabled(w)) {
+            qwen4exp_on_hrx_gfx1151(w)) {
             auto project = [&](int64_t rows, size_t offset) {
                 ggml_tensor * view = ggml_view_2d(ctx0, w, w->ne[0], rows, w->nb[1], offset);
                 ggml_tensor * mm = ggml_mul_mat(ctx0, view, qkvz->src[1]);
@@ -1324,7 +1328,7 @@ std::pair<ggml_tensor *, ggml_tensor *> llama_model_qwen4exp::graph::build_qkvz(
                mm->src[0]->type == GGML_TYPE_Q8_0 && ggml_is_contiguous(mm->src[0]) && ggml_is_matrix(mm->src[0]) &&
                mm->op_params[1] != GGML_HINT_EXACT_BATCH && ggml_prec_get_acc(mm) != GGML_PREC_F32 &&
                (ggml_prec_get_src(mm, 1) == GGML_PREC_UNDEFINED || ggml_prec_get_src(mm, 1) >= GGML_PREC_F16) &&
-               qwen4exp_gdn_panel_q8_enabled(mm->src[0]);
+               qwen4exp_on_hrx_gfx1151(mm->src[0]);
     };
     if (n_seqs == 1 && n_seq_tokens >= 2048 && qwen4exp_gdn_panel_q8_tokens(n_seq_tokens) && loras->empty() &&
         input->ne[0] == 2048 && input->type == GGML_TYPE_F32 && ggml_is_matrix(input) && ggml_is_contiguous(input) &&
@@ -1536,20 +1540,9 @@ static ggml_tensor * qwen4exp_finish_strips(ggml_context * ctx, ggml_cgraph * gr
 
 // QSA attends to a budget of whole blocks of compress_ratio tokens, plus the incomplete tail
 // one mean-pooled indexer key scores each block; set_input resolves the cache layout
-static std::pair<uint32_t, uint32_t> qwen4exp_qsa_padding_split(const llama_memory_hybrid_idx_context * mctx,
-        const llama_ubatch & ubatch, const llama_cparams & cparams) {
-    static const char * mode = std::getenv("LLAMA_HRX_QSA_ATTN_KV_STABLE");
-    if (!mode || std::strcmp(mode, "1") != 0 || !cparams.causal_attn || !cparams.flash_attn || !cparams.offload_kqv) {
-        return {};
-    }
-    const auto * attn = mctx->get_attn();
-    return attn ? attn->get_query_padding_split(ubatch) : std::pair<uint32_t, uint32_t>{};
-}
-
 static int32_t qsa_score_clip_begin(const llama_memory_hybrid_idx_context * mctx,
         const llama_ubatch & ubatch, bool masked_causal) {
-    static const char * mode = std::getenv("GGML_HRX_QSA_SCORE_CLIP");
-    if (!masked_causal || !mode || std::strcmp(mode, "1") != 0 ||
+    if (!masked_causal ||
             ubatch.n_tokens < 128 || ubatch.n_tokens > 32768 || mctx->get_n_stream() != 1) {
         return -1;
     }
@@ -1614,11 +1607,10 @@ public:
                 params.hparams.indexer_top_k/ratio, compact && n_stream == 1);
         res &= score_strip == next_strip;
         res &= score_key_limits == next_limits;
-        res &= clip_begin == qsa_score_clip_begin(mctx, params.ubatch, blk_bias && causal_attn && ratio == 4);
+        res &= clip_begin == qsa_score_clip_begin(mctx, params.ubatch, clip_hrx && blk_bias && causal_attn && ratio == 4);
         if (device_mask) {
             res &= mctx->qsa_score_clip_prefix(params.ubatch, true);
         }
-        res &= padding_split == qwen4exp_qsa_padding_split(mctx, params.ubatch, params.cparams);
 
         return res;
     }
@@ -1631,8 +1623,6 @@ public:
     ggml_tensor * bias      = nullptr;   // F32 [n_blocks or n_kv, n_tokens/n_stream, n_stream], or the compact
                                          // I32 [n_seq_max*n_blocks + 2*n_tps] visibility limits
 
-    std::pair<uint32_t, uint32_t> padding_split{};
-
     // complete-block selection (see qwen4exp_use_block_selection): the query's own partial block, -1 padded
     ggml_tensor * tail_idxs = nullptr;   // I32 [ratio-1, n_tokens/n_stream, n_stream]
     bool compact  = false;               // I32 limits instead of the F32 per-block bias
@@ -1640,6 +1630,7 @@ public:
     std::vector<ggml_tensor *> bias_strips;
     std::vector<ggml_tensor *> mask_strips;
     int32_t clip_begin = -1;
+    bool clip_hrx = false;               // only the HRX rank bitmap reads clip_begin
     ggml_tensor * device_mask = nullptr;
     ggml_tensor * device_bias = nullptr;
     int64_t score_strip = 0;
@@ -1728,8 +1719,7 @@ void llama_model_qwen4exp::graph::build_qsa_store_k(
 }
 
 static bool qwen4exp_hrx_qsa_device_mask(ggml_backend_dev_t dev, int64_t n_kv, int64_t n_q, int64_t streams) {
-    static const char * mode = std::getenv("GGML_HRX_QSA_DEVICE_MASK");
-    if (!mode || std::strcmp(mode, "1") != 0 || !dev || n_q < 1 || n_q > 4 || streams != 1 || n_kv < 2048 || n_kv > 65536) {
+    if (!dev || n_q < 1 || n_q > 4 || streams != 1 || n_kv < 2048 || n_kv > 65536) {
         return false;
     }
     const auto reg = ggml_backend_dev_backend_reg(dev);
@@ -1797,9 +1787,10 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_top_k(
                 mctx_hyb->qsa_scalar_visibility(ubatch, (uint32_t) r);
         qsa->compact  = scalar;   // I32 limits: one stream, or split streams of one sequence each
         qsa->maskless = scalar;
-        qsa->padding_split = qwen4exp_qsa_padding_split(mctx_hyb, ubatch, cparams);
         qsa->score_strip = qwen4exp_score_strip(n_tps, n_stream, n_blocks, hparams.indexer_n_head);
-        qsa->clip_begin = qsa_score_clip_begin(mctx_hyb, ubatch, blk_bias && cparams.causal_attn && r == 4);
+        auto * clip_reg = model.dev_layer(il) ? ggml_backend_dev_backend_reg(model.dev_layer(il)) : nullptr;
+        qsa->clip_hrx = clip_reg && std::strcmp(ggml_backend_reg_name(clip_reg), "HRX") == 0;
+        qsa->clip_begin = qsa_score_clip_begin(mctx_hyb, ubatch, qsa->clip_hrx && blk_bias && cparams.causal_attn && r == 4);
         qsa->score_key_limits = qwen4exp_score_key_limits(mctx_hyb, ubatch, n_blocks, qsa->score_strip, r,
                 hparams.indexer_top_k/r, qsa->compact && n_stream == 1);
         qsa->bias = !qsa->compact ? ggml_new_tensor_3d(ctx0, GGML_TYPE_F32, blk_bias ? n_blocks : n_kv, n_tps, n_stream) :
@@ -1934,21 +1925,16 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_top_k(
         ggml_build_forward_expand(gf, bias_all);
     }
 
-    static const char * qsa_index_join = std::getenv("GGML_HRX_QSA_INDEX_JOIN");
     const auto dev = model.dev_layer(il);
     const auto reg = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
-    const bool keep_index_on_hrx = qsa_index_join && std::strcmp(qsa_index_join, "1") == 0 &&
-            n_stream == 1 && n_tps >= 127 && cparams.flash_attn && cparams.offload_kqv &&
+    const bool keep_index_on_hrx = n_stream == 1 && n_tps >= 127 && cparams.flash_attn && cparams.offload_kqv &&
             reg && std::strcmp(ggml_backend_reg_name(reg), "HRX") == 0;
 
     using rank_bitmap_fn = ggml_tensor * (*)(ggml_context *, ggml_tensor *, ggml_tensor *, ggml_tensor *, bool);
     rank_bitmap_fn rank_bitmap = nullptr;
-    const char * exact_mode = std::getenv("GGML_HRX_QSA_EXACT_BITMAP");
-    const char * selected_mode = std::getenv("GGML_HRX_QSA_SELECTED_SCHEDULE");
     const auto * attn = mctx_hyb->get_attn();
     // Qwen4 on gfx1151, 4352 cells: direct bitmaps took 6 ms vs 33 ms to expand, select, join and pack. Keep the smaller grids on top-k.
-    if (exact_mode && std::strcmp(exact_mode, "1") == 0 && selected_mode && std::strcmp(selected_mode, "1") == 0 &&
-        !tail_idxs && keep_index_on_hrx && blk_bias && r == 4 && hparams.indexer_top_k == 2048 &&
+    if (!tail_idxs && keep_index_on_hrx && blk_bias && r == 4 && hparams.indexer_top_k == 2048 &&
         n_kv >= 4096 && n_kv <= 49152 && n_kv % 256 == 0 && n_blocks <= 16384 &&
         strip >= 128 && strip <= 512 && (n_tps % strip == 0 || n_tps % strip >= 128) && q_first == 0 &&
         cparams.causal_attn && !hparams.attn_soft_cap && hparams.f_max_alibi_bias == 0.0f &&
@@ -1957,6 +1943,25 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_top_k(
         hparams.n_embd_head_k() == 256 && hparams.n_embd_head_v() == 256 && hparams.n_head(il) == 8*hparams.n_head_kv(il)) {
         rank_bitmap = reinterpret_cast<rank_bitmap_fn>(ggml_backend_reg_get_proc_address(reg, "ggml_backend_hrx_qsa_rank_bitmap"));
         if (rank_bitmap) {
+            // Only a linear text prefix has cell == position and complete blocks [0, end/4).
+            ggml_tensor * device_mask = inp->device_mask;
+            ggml_tensor * device_bias = inp->device_bias;
+            ggml_backend_t device_backend = nullptr;
+            if (!device_mask && inp->clip_begin >= 0 && hparams.n_swa == 0 &&
+                    n_blocks*4 == n_kv && cparams.n_seq_max == 1 && mctx_hyb->qsa_score_clip_prefix(ubatch, true)) {
+                using visibility_fn = ggml_tensor * (*)(ggml_context *, int32_t, int64_t, int64_t, bool);
+                auto make = reinterpret_cast<visibility_fn>(ggml_backend_reg_get_proc_address(reg, "ggml_backend_hrx_qsa_visibility"));
+                for (int i = 0; make && i < ggml_backend_sched_get_n_backends(sched); ++i) {
+                    auto backend = ggml_backend_sched_get_backend(sched, i);
+                    if (ggml_backend_get_device(backend) == dev) {
+                        device_mask = make(ctx0, inp->clip_begin, n_kv, n_tps, false);
+                        device_bias = make(ctx0, inp->clip_begin, n_kv, n_tps, true);
+                        device_backend = backend;
+                        break;
+                    }
+                }
+            }
+            // probe the node build_attn will make, with the mask it will read: the bitmap has no fallback once built
             auto * probe_q = ggml_new_tensor_3d(ctx0, GGML_TYPE_F32, 256, n_tps, hparams.n_head(il));
             auto * probe_k = ggml_permute(ctx0, attn->get_k(ctx0, il), 0, 2, 1, 3);
             auto * v_raw = attn->get_v(ctx0, il);
@@ -1964,33 +1969,20 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_top_k(
             if (v_raw->nb[1] > v_raw->nb[2]) {
                 probe_v = ggml_transpose(ctx0, probe_v);
             }
-            auto * probe = ggml_flash_attn_ext(ctx0, probe_q, probe_k, probe_v, kq_mask, 1.0f, 0.0f, 0.0f);
+            auto * probe = ggml_flash_attn_ext(ctx0, probe_q, probe_k, probe_v, device_mask ? device_mask : kq_mask, 1.0f, 0.0f, 0.0f);
             probe->src[6] = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, n_kv/32, n_tps);
             probe->op_params[GGML_FLASH_ATTN_EXT_HRX_QSA_PARAM] = GGML_FLASH_ATTN_EXT_HRX_QSA_BITMAP_MARKER;
             if (!ggml_backend_dev_supports_op(dev, probe)) {
                 rank_bitmap = nullptr;
+            } else if (device_backend) {
+                ggml_backend_sched_set_tensor_backend(sched, device_mask, device_backend);
+                ggml_backend_sched_set_tensor_backend(sched, device_bias, device_backend);
+                inp->device_mask = device_mask;
+                inp->device_bias = device_bias;
             }
         }
     }
 
-    // Only a linear text prefix has cell == position and complete blocks [0, end/4).
-    if (rank_bitmap && !inp->device_mask && inp->clip_begin >= 0 && hparams.n_swa == 0 &&
-            n_blocks*4 == n_kv && cparams.n_seq_max == 1 && mctx_hyb->qsa_score_clip_prefix(ubatch, true)) {
-        using visibility_fn = ggml_tensor * (*)(ggml_context *, int32_t, int64_t, int64_t, bool);
-        auto make = reinterpret_cast<visibility_fn>(ggml_backend_reg_get_proc_address(reg, "ggml_backend_hrx_qsa_visibility"));
-        if (make) {
-            for (int i = 0; i < ggml_backend_sched_get_n_backends(sched); ++i) {
-                auto backend = ggml_backend_sched_get_backend(sched, i);
-                if (ggml_backend_get_device(backend) == dev) {
-                    inp->device_mask = make(ctx0, inp->clip_begin, n_kv, n_tps, false);
-                    inp->device_bias = make(ctx0, inp->clip_begin, n_kv, n_tps, true);
-                    ggml_backend_sched_set_tensor_backend(sched, inp->device_mask, backend);
-                    ggml_backend_sched_set_tensor_backend(sched, inp->device_bias, backend);
-                    break;
-                }
-            }
-        }
-    }
     if (inp->device_mask) {
         kq_mask = inp->device_mask;
         bias_all = inp->device_bias;
@@ -2035,14 +2027,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_top_k(
 
         // rectify each head dot product before the sum, as in the DeepSeek lightning indexer
         // mul_mat matches ne[2], so the queries of stream s only meet the blocks of stream s
-        static const char * stable_score = std::getenv("LLAMA_HRX_QSA_SCORE_QUERY_BATCH");
-        const bool batch_queries = stable_score && std::strcmp(stable_score, "1") == 0 &&
-                whole && n_stream == 1 && n_query >= 1 && n_query <= 4 && idx_dim == 128 && n_idx_h == 4 &&
-                q->type == GGML_TYPE_F32 && score_keys->type == GGML_TYPE_F32 && ggml_is_contiguous(q) &&
-                q->ne[2] == n_query && q->ne[3] == 1 && score_keys->ne[2] == 1 && score_keys->ne[3] == 1 &&
-                reg && std::strcmp(ggml_backend_reg_name(reg), "HRX") == 0;
-        ggml_tensor * score = ggml_mul_mat(ctx0, score_keys, batch_queries ? q :
-                whole ? ggml_reshape_3d(ctx0, q, idx_dim, n_idx_h*n_tps, n_stream) :
+        ggml_tensor * score = ggml_mul_mat(ctx0, score_keys, whole ? ggml_reshape_3d(ctx0, q, idx_dim, n_idx_h*n_tps, n_stream) :
                 ggml_view_3d(ctx0, q, idx_dim, n_idx_h*n_query, n_stream, q->nb[1], q->nb[2]*(n_tps - q_first), (first - q_first)*q->nb[2]));
         if (rank_bitmap && inp->clip_begin >= 0 && n_idx_h == 4 && idx_dim == 128 && hparams.n_swa == 0) {
             const int32_t start = inp->clip_begin + first;
@@ -2160,17 +2145,13 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
 
     ggml_build_forward_expand(gf, q_cur);
     ggml_build_forward_expand(gf, v_cur);
-    const char * mode = std::getenv("GGML_HRX_QSA_V_APPEND");
     const auto dev = model.dev_layer(il);
     const auto reg = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
-    const bool append = mode && std::strcmp(mode, "1") == 0 && reg &&
-        std::strcmp(ggml_backend_reg_name(reg), "HRX") == 0 && cparams.flash_attn && cparams.offload_kqv &&
+    const bool append = reg && std::strcmp(ggml_backend_reg_name(reg), "HRX") == 0 && cparams.flash_attn && cparams.offload_kqv &&
         ubatch.n_seqs == 1 && v_cur->ne[2] >= 128 && !inp->self_v_rot[il];
     ggml_tensor * v_store = mctx_cur->cpy_v(ctx0, v_cur, v_idxs, il);
     if (append && v_store->type == GGML_TYPE_F16) {
-        if (v_store->op_params[GGML_SET_ROWS_HRX_Q8_CACHE_PARAM] != GGML_SET_ROWS_HRX_FUSED_V_MARKER) {
-            v_store->op_params[GGML_SET_ROWS_HRX_Q8_CACHE_PARAM] = 1;
-        }
+        v_store->op_params[GGML_SET_ROWS_HRX_Q8_CACHE_PARAM] = 1;
         ggml_build_forward_expand(gf, v_store);
     }
 
@@ -2183,8 +2164,6 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
     ggml_build_forward_expand(gf, k_store);
     ggml_build_forward_expand(gf, v_store);
 
-    ggml_tensor * packed_v = mctx_cur->get_v_packed(ctx0, il, v_store);
-    ggml_tensor * packed_decode_v = q_cur->ne[2] == 2 ? packed_v : nullptr;
     ggml_tensor * kq_mask = inp->get_kq_mask();
 
     // complete-block selection lists only the cells a query may see (-1 elsewhere), so the selected-key kernels
@@ -2207,8 +2186,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
     }
 
     const bool bitmap_ids = top_k->op_params[qsa_graph_bitmap_slot] == GGML_FLASH_ATTN_EXT_HRX_QSA_BITMAP_MARKER;
-    const char * selected_mode = std::getenv("GGML_HRX_QSA_SELECTED_SCHEDULE");
-    if (selected_mode && std::strcmp(selected_mode, "1") == 0 && cparams.flash_attn && cparams.offload_kqv &&
+    if (cparams.flash_attn && cparams.offload_kqv &&
         q_cur->ne[3] == 1 && q_cur->ne[2] >= 127 && q_cur->ne[2] <= 32768 && !hparams.attn_soft_cap &&
         hparams.f_max_alibi_bias == 0.0f && kq_mask->type == GGML_TYPE_F16 && kq_mask->ne[3] == 1 &&
         top_k->ne[3] == 1 && ggml_is_contiguous(kq_mask) && kq_mask->ne[0] % 256 == 0) {
@@ -2236,12 +2214,6 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
             ggml_prec_set_acc(fa, GGML_PREC_F32);
             fa->op_params[GGML_FLASH_ATTN_EXT_HRX_QSA_PARAM] =
                 bitmap_ids ? GGML_FLASH_ATTN_EXT_HRX_QSA_BITMAP_MARKER : GGML_FLASH_ATTN_EXT_HRX_QSA_MARKER;
-            // Layers below this index keep the reference arithmetic of the selected kernel (GGML_HRX_QSA_QUAD).
-            static const char * quad_min = std::getenv("LLAMA_HRX_QSA_QUAD_MIN_LAYER");
-            if (quad_min && il < std::atoi(quad_min)) {
-                fa->op_params[GGML_FLASH_ATTN_EXT_HRX_QSA_EXACT_PARAM] = GGML_FLASH_ATTN_EXT_HRX_QSA_EXACT_MARKER;
-            }
-            fa->src[7] = packed_v;
             if (supports(dev, fa)) {
                 for (int i = 0; i < ggml_backend_sched_get_n_backends(sched); ++i) {
                     auto backend = ggml_backend_sched_get_backend(sched, i);
@@ -2292,29 +2264,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
                 cb(mask, "qsa_device_mask", il);
                 ggml_tensor * k = mctx_cur->get_k(ctx0, il);
                 ggml_tensor * v = mctx_cur->get_v(ctx0, il);
-                ggml_tensor * cur;
-                const auto split = shared_qsa != qsa_inps.end() ? shared_qsa->second->padding_split : std::pair<uint32_t, uint32_t>{};
-                if (!packed_decode_v && split.first > 0 && split.first < nq && split.second < nk && k->ne[2] == nk && v->ne[2] == nk &&
-                        k->ne[3] == 1 && v->ne[3] == 1 && v->nb[1] <= v->nb[2] && k->type == GGML_TYPE_F16 && v->type == GGML_TYPE_F16) {
-                    // Keep the earlier row's gfx1151 reduction order when a later row extends the padded view.
-                    const auto attend = [&](int64_t start, int64_t count, int64_t extent) {
-                        ggml_tensor * q = ggml_view_3d(ctx0, q_cur, q_cur->ne[0], q_cur->ne[1], count,
-                                q_cur->nb[1], q_cur->nb[2], start*q_cur->nb[2]);
-                        ggml_tensor * ms = ggml_view_2d(ctx0, mask, extent, count, mask->nb[1], start*mask->nb[1]);
-                        if (!ggml_is_contiguous(ms)) {
-                            ms = ggml_cont(ctx0, ms);
-                        }
-                        ggml_tensor * ks = extent == nk ? k : ggml_view_3d(ctx0, k, k->ne[0], k->ne[1], extent, k->nb[1], k->nb[2], 0);
-                        ggml_tensor * vs = extent == nk ? v : ggml_view_3d(ctx0, v, v->ne[0], v->ne[1], extent, v->nb[1], v->nb[2], 0);
-                        return build_attn_mha(q, ks, vs, nullptr, ms, nullptr, nullptr, nullptr, 0, kq_scale, il);
-                    };
-                    ggml_tensor * early = attend(0, split.first, split.second);
-                    ggml_tensor * late  = attend(split.first, nq - split.first, nk);
-                    cur = ggml_concat(ctx0, early, late, 1);
-                } else {
-                    cur = build_attn_mha(q_cur, k, v, nullptr, mask, nullptr, nullptr, nullptr, 0, kq_scale, il, top_k, 0,
-                            false, nullptr, nullptr, packed_decode_v);
-                }
+                ggml_tensor * cur = build_attn_mha(q_cur, k, v, nullptr, mask, nullptr, nullptr, nullptr, 0, kq_scale, il, top_k, 0);
                 cb(cur, "kqv_out", il);
                 if (inp->self_v_rot[il]) {
                     cur = llama_mul_mat_hadamard(ctx0, cur, inp->self_v_rot[il]);
@@ -2357,8 +2307,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
     // TODO: enable sparse attention when we are ready
     // ref: https://github.com/ggml-org/llama.cpp/pull/27970
     //ggml_tensor * cur = build_attn_mha(q, k, v, nullptr, kq_mask_top_k, nullptr, nullptr, nullptr, top_k->ne[0], kq_scale, il);
-    ggml_tensor * cur = build_attn_mha(q, k, v, nullptr, kq_mask_top_k, nullptr, nullptr, nullptr, 0, kq_scale, il, top_k, 0,
-            false, nullptr, nullptr, packed_decode_v);
+    ggml_tensor * cur = build_attn_mha(q, k, v, nullptr, kq_mask_top_k, nullptr, nullptr, nullptr, 0, kq_scale, il, top_k, 0);
     cb(cur, "kqv_out", il);
 
     // the rotation is its own inverse, so undo it on the value side of the output
@@ -2578,10 +2527,9 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn(
 static bool qwen4exp_gdn_panel_prefill(const ggml_tensor * qkv) {
     const ggml_tensor * mm = qkv->src[0];
     return qkv->op == GGML_OP_RESHAPE && qkv->ne[0] == 8192 &&
-           qkv->ne[2] == 1 && mm->op == GGML_OP_MUL_MAT && mm->src[0]->ne[0] == 2048 &&
+           qkv->ne[2] == 1 && mm->op == GGML_OP_MUL_MAT && mm->src[0]->ne[0] == 2048 && qwen4exp_on_hrx_gfx1151(mm->src[0]) &&
            ((qkv->ne[1] >= 1024 && qkv->ne[1] <= 8192 && qkv->ne[1] % 256 == 0 && (mm->src[0]->type == GGML_TYPE_Q4_K || mm->src[0]->type == GGML_TYPE_Q6_K)) ||
-            (mm->src[0]->type == GGML_TYPE_Q8_0 && qwen4exp_gdn_panel_q8_tokens(qkv->ne[1]) &&
-             qwen4exp_gdn_panel_q8_enabled(mm->src[0])));
+            (mm->src[0]->type == GGML_TYPE_Q8_0 && qwen4exp_gdn_panel_q8_tokens(qkv->ne[1])));
 }
 
 ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn_linear(
@@ -2652,8 +2600,8 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn_linear(
     };
     ggml_tensor * conv_input = panel_prefill ? nullptr : build_conv_input();
 
-    // with the identity mapping of the sequences the state is read from its cache row, a copy of it is not made
-    const bool in_place = inp->s_copy_main_identity;
+    // HRX: with the identity mapping of the sequences the state is read from its cache row, a copy of it is not made
+    const bool in_place = inp->s_copy_main_identity && qwen4exp_on_hrx_gfx1151(ssm_states_all);
     ggml_tensor * state = build_rs(inp, ssm_states_all, hparams.n_embd_s(), n_seqs, in_place ? llm_graph_get_rows_fn() : llm_graph_get_rows_fn(ggml_get_rows), in_place);
     state = ggml_reshape_4d(ctx0, state, head_v_dim, head_v_dim, num_v_heads, n_seqs);
     cb(state, "state_predelta", il);
@@ -2750,20 +2698,15 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_ffn(ggml_tensor * cur, co
     if (model.layers[il].ffn_up_shexp != nullptr && model.layers[il].ffn_gate_shexp != nullptr &&
             !(il >= 0 && hparams.swiglu_clamp_shexp[il] > 1e-6f)) {
         const auto & layer = model.layers[il];
-        static const bool stage_glu = [] {
-            const char * glu = getenv("GGML_HRX_SHEXP_GLU");
-            const char * mode = getenv("GGML_HRX_Q8_PREFILL_STAGE");
-            return glu && strcmp(glu, "1") == 0 && mode && strcmp(mode, "f16") == 0;
-        }();
         // gfx1151, Qwen4 at 4096 tokens: the shared GLU and down projection took 51 ms vs 64 ms with separate staging.
-        const bool stage = stage_glu && layer.ffn_down_shexp && n_tokens >= 512 && n_tokens <= 32768 && n_tokens % 128 == 0 &&
+        const bool stage = layer.ffn_down_shexp && n_tokens >= 512 && n_tokens <= 32768 && n_tokens % 128 == 0 &&
             cur->type == GGML_TYPE_F32 && ggml_is_matrix(cur) && ggml_is_contiguous(cur) && cur->ne[0] == 2048 && cur->ne[1] == n_tokens &&
             loras->empty() && !layer.ffn_up_shexp_s && !layer.ffn_gate_shexp_s && !layer.ffn_down_shexp_s &&
             ggml_are_same_shape(layer.ffn_up_shexp, layer.ffn_gate_shexp) && layer.ffn_up_shexp->ne[1] == 512 &&
             layer.ffn_down_shexp->ne[0] == 512 && layer.ffn_down_shexp->ne[1] == 2048 && layer.ffn_up_shexp->type == GGML_TYPE_Q8_0 &&
             layer.ffn_gate_shexp->type == GGML_TYPE_Q8_0 && layer.ffn_down_shexp->type == GGML_TYPE_Q8_0 &&
-            qwen4exp_gdn_panel_q8_enabled(layer.ffn_up_shexp) && qwen4exp_gdn_panel_q8_enabled(layer.ffn_gate_shexp) &&
-            qwen4exp_gdn_panel_q8_enabled(layer.ffn_down_shexp);
+            qwen4exp_on_hrx_gfx1151(layer.ffn_up_shexp) && qwen4exp_on_hrx_gfx1151(layer.ffn_gate_shexp) &&
+            qwen4exp_on_hrx_gfx1151(layer.ffn_down_shexp);
         ggml_tensor * input = stage ? ggml_cast(ctx0, cur, GGML_TYPE_F16) : cur;
         ggml_tensor * up = build_lora_mm(layer.ffn_up_shexp, input, layer.ffn_up_shexp_s);
         cb(up, "ffn_up", il);
@@ -2778,10 +2721,9 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_ffn(ggml_tensor * cur, co
         ggml_build_forward_expand(gf, shexp_act);
     }
 
-    // From this layer on, a prefill router may take the split-input matrix-op kernel (GGML_HRX_ROUTER_SPLIT).
-    static const char * router_split_min = std::getenv("LLAMA_HRX_ROUTER_SPLIT_MIN_LAYER");
+    // HRX: a prefill router takes the split-input matrix-op kernel
     ggml_tensor * router_logits = nullptr;
-    if (router_split_min && il >= std::atoi(router_split_min) && n_tokens > 8 && loras->empty()) {
+    if (n_tokens > 8 && loras->empty() && qwen4exp_on_hrx_gfx1151(model.layers[il].ffn_gate_inp)) {
         router_logits = build_lora_mm(model.layers[il].ffn_gate_inp, cur);
         router_logits->op_params[GGML_MUL_MAT_HRX_ROUTER_SPLIT] = 1;
         cb(router_logits, "ffn_moe_logits", il);
@@ -3369,7 +3311,9 @@ ggml_tensor * llama_model_qwen4exp::graph::build_conv_state_at(
 
     auto it = rs_rows.find(conv_states_all);
     if (it == rs_rows.end()) {
-        it = rs_rows.emplace(conv_states_all, build_rs(inp, conv_states_all, row_total, n_seqs, nullptr, inp->s_copy_main_identity)).first;
+        const bool in_place = inp->s_copy_main_identity && qwen4exp_on_hrx_gfx1151(conv_states_all);
+        it = rs_rows.emplace(conv_states_all, in_place ? build_rs(inp, conv_states_all, row_total, n_seqs, nullptr, true) :
+                build_rs(inp, conv_states_all, row_total, n_seqs)).first;
     }
     ggml_tensor * rows = it->second;
 

@@ -3,7 +3,6 @@
 #include <algorithm>
 #include <climits>
 #include <cmath>
-#include <cstdlib>
 #include <cstring>
 #include <string>
 
@@ -35,8 +34,7 @@ static bool ggml_hrx_top_k_dispatch(ggml_backend_hrx_context * ctx, bool in_pair
     ggml_hrx_kernel_desc desc;
     desc.file   = "sort/top_k_f32.loom";
     desc.symbol = "ggml_top_k_f32";
-    static const char * weight4 = std::getenv("GGML_HRX_QSA_TOP_K_WEIGHT4");
-    if (weight4 && std::strcmp(weight4, "1") == 0 && std::strcmp(ctx->device->arch->name, "gfx1151") == 0 &&
+    if (std::strcmp(ctx->device->arch->name, "gfx1151") == 0 &&
         !in_pairs && !out_pairs && !lds && wg == 1024 && chunks == 1 && chunk == ne0 && k == 2051 &&
         ne0 >= 8192 && ne0 <= 65536 && ne0 % 256 == 0 && rows >= 128 && rows <= 512 &&
         ggml_is_matrix(src) && ggml_is_matrix(dst) && ggml_is_contiguous(src) && ggml_is_contiguous(dst) &&
@@ -198,13 +196,12 @@ bool ggml_hrx_op_qsa_rank_bitmap(ggml_backend_hrx_context * ctx, const ggml_tens
     ggml_hrx_kernel_desc desc;
     desc.file = "sort/qsa_rank_bitmap.loom";
     desc.symbol = "ggml_qsa_rank_bitmap";
-    static const char * sample = std::getenv("GGML_HRX_QSA_RANK_SAMPLE");
     desc.config = {
         { "ggml.qsa_rank.bias", bias ? "1" : "0" },
         { "ggml.qsa_rank.groups", std::to_string(cap) },
         { "ggml.qsa_rank.wg", cells <= 16384 ? "256" : "512" },
         { "ggml.qsa_rank.visible", node->op_params[rank_bitmap_visible_slot] ? "1" : "0" },
-        { "ggml.qsa_rank.sample", cells >= 8192 && sample && std::strcmp(sample, "1") == 0 ? "1" : "0" },
+        { "ggml.qsa_rank.sample", cells >= 8192 ? "1" : "0" },
     };
     return ggml_hrx_dispatch(ctx, ggml_hrx_get_kernel(ctx->device, desc), { score->ne[1] },
         { cells, score->ne[0], ggml_nelements(score), ggml_nelements(mask), ggml_nelements(node) },

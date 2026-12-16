@@ -1,7 +1,6 @@
 #include "ggml-hrx-ops.h"
 
 #include <climits>
-#include <cstdlib>
 #include <cstring>
 #include <string>
 
@@ -54,8 +53,7 @@ static int ggml_hrx_qsa_expand_match(const ggml_hrx_device_context * dev, const 
     if (trans->op != GGML_OP_CONT || !ggml_hrx_qsa_swap(trans->src[0])) {
         return -1;
     }
-    static const char * mode = std::getenv("GGML_HRX_QSA_EXPAND_SCORES");
-    if (!mode || std::strcmp(mode, "1") != 0 || std::strcmp(dev->arch->name, "gfx1151") != 0) {
+    if (std::strcmp(dev->arch->name, "gfx1151") != 0) {
         return -1;
     }
     ggml_tensor * score = trans->src[0]->src[0];
@@ -105,8 +103,7 @@ static int ggml_hrx_qsa_expand_match(const ggml_hrx_device_context * dev, const 
 }
 
 void ggml_hrx_qsa_expand_alloc_deps(const ggml_hrx_device_context * dev, ggml_cgraph * g, ggml_backend_graph_optimize_params * params) {
-    static const char * mode = std::getenv("GGML_HRX_QSA_EXPAND_DEPS");
-    if (mode == nullptr || std::strcmp(mode, "1") != 0 || params == nullptr || params->add_alloc_dep == nullptr) {
+    if (params == nullptr || params->add_alloc_dep == nullptr) {
         return;
     }
     for (int i = 0; i < g->n_nodes; ++i) {
@@ -157,13 +154,8 @@ int ggml_hrx_fuse_qsa_expand_scores(ggml_backend_hrx_context * ctx, const ggml_c
 bool ggml_hrx_supports_get_rows(const ggml_hrx_device_context * dev, const ggml_tensor * op) {
     const ggml_tensor * src = op->src[0];
     const ggml_tensor * ids = op->src[1];
-    if (src->type == GGML_TYPE_IQ4_NL) {
-        static const char * embedding = std::getenv("GGML_HRX_IQ4_NL_GET_ROWS");
-        static const char * ple = std::getenv("LLAMA_HRX_PLE_PACKED");
-        const char * mode = src->ne[0] == 2048 ? (embedding ? embedding : "1") : src->ne[0] == 128 ? ple : nullptr;
-        if (!mode || std::strcmp(mode, "1") != 0 || std::strcmp(dev->arch->name, "gfx1151") != 0) {
-            return false;
-        }
+    if (src->type == GGML_TYPE_IQ4_NL && (src->ne[0] != 2048 || std::strcmp(dev->arch->name, "gfx1151") != 0)) {
+        return false;
     }
     // i32 rows are copied as f32 bits.
     const bool i32 = src->type == GGML_TYPE_I32 && op->type == GGML_TYPE_I32;
@@ -263,28 +255,10 @@ bool ggml_hrx_op_get_rows(ggml_backend_hrx_context * ctx, const ggml_tensor * no
         { src, ids, node });
 }
 
-static bool ggml_hrx_set_rows_packed_v(const ggml_tensor * op) {
-    return ggml_get_op_params_i32(op, GGML_SET_ROWS_HRX_Q8_CACHE_PARAM) == GGML_SET_ROWS_HRX_PACKED_V_MARKER;
-}
-
-static bool ggml_hrx_set_rows_fused_v(const ggml_tensor * op) {
-    return ggml_get_op_params_i32(op, GGML_SET_ROWS_HRX_Q8_CACHE_PARAM) == GGML_SET_ROWS_HRX_FUSED_V_MARKER;
-}
-
 bool ggml_hrx_supports_set_rows(const ggml_hrx_device_context * dev, const ggml_tensor * op) {
+    GGML_UNUSED(dev);
     const ggml_tensor * src = op->src[0];
     const ggml_tensor * ids = op->src[1];
-    const bool fused = ggml_hrx_set_rows_fused_v(op);
-    if (ggml_hrx_set_rows_packed_v(op) || fused) {
-        const int64_t cap = fused ? std::min<int64_t>(65536, op->ne[1] / 2) : op->ne[1];
-        const int64_t canonical = op->ne[1] - (fused ? cap : 0);
-        return std::strcmp(dev->arch->name, "gfx1151") == 0 && dev->arch->wave64 &&
-               op->type == GGML_TYPE_F16 && src->type == GGML_TYPE_F32 && ids->type == GGML_TYPE_I64 &&
-               op->ne[0] == 512 && cap >= 2048 && cap <= 65536 && cap % 256 == 0 && canonical % 256 == 0 && canonical <= 131072 &&
-               src->ne[0] == 512 && src->ne[1] >= 1 && src->ne[1] <= (fused ? 131072 : 32768) && src->ne[2] == 1 && src->ne[3] == 1 &&
-               ids->ne[0] == src->ne[1] && ggml_is_vector(ids) && op->ne[2] == 1 && op->ne[3] == 1 &&
-               ggml_is_contiguous(op) && ggml_is_contiguous(src) && ggml_is_contiguous(ids);
-    }
     if (src->type != GGML_TYPE_F32 || (op->type != GGML_TYPE_F32 && op->type != GGML_TYPE_F16) ||
         (ids->type != GGML_TYPE_I64 && ids->type != GGML_TYPE_I32)) {
         return false;
@@ -299,30 +273,6 @@ bool ggml_hrx_supports_set_rows(const ggml_hrx_device_context * dev, const ggml_
 bool ggml_hrx_op_set_rows(ggml_backend_hrx_context * ctx, const ggml_tensor * node) {
     const ggml_tensor * src = node->src[0];
     const ggml_tensor * ids = node->src[1];
-    const bool fused = ggml_hrx_set_rows_fused_v(node);
-    if (ggml_hrx_set_rows_packed_v(node) || fused) {
-        if (!ggml_hrx_supports_set_rows(ctx->device, node) || ggml_hrx_offset(node) % 16 != 0 || ggml_hrx_offset(src) % 16 != 0) {
-            return false;
-        }
-        const char * tiny_env = std::getenv("GGML_HRX_QSA_PACKED_V_TINY");
-        const bool tiny = tiny_env && std::strcmp(tiny_env, "1") == 0 && src->ne[1] <= 8;
-        ggml_hrx_kernel_desc packed;
-        if (fused) {
-            packed.file = tiny ? "rows/qsa_v_append_fused_tiny.loom" : "rows/qsa_v_append_fused.loom";
-            packed.symbol = tiny ? "ggml_qsa_v_append_fused_tiny" : "ggml_qsa_v_append_fused";
-        } else {
-            packed.file = tiny ? "rows/qsa_v_append_packed_tiny.loom" : "rows/qsa_v_append_packed.loom";
-            packed.symbol = tiny ? "ggml_qsa_v_append_packed_tiny" : "ggml_qsa_v_append_packed";
-        }
-        const int64_t cap = fused ? std::min<int64_t>(65536, node->ne[1] / 2) : node->ne[1];
-        std::vector<int64_t> args = { src->ne[1], cap };
-        if (fused) {
-            args.push_back(node->ne[1] - cap);
-        }
-        return ggml_hrx_dispatch(ctx, ggml_hrx_get_kernel(ctx->device, packed), { tiny ? src->ne[1] : (src->ne[1] + 15) / 16 },
-                                 args, { src, ids, node });
-    }
-
 
     const int64_t n = ggml_nelements(src);
     if (n == 0) {

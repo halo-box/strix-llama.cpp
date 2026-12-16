@@ -14,14 +14,12 @@ struct ggml_hrx_fusion {
 // Tried in order. Put a fusion that covers a longer chain before one that covers a part of it.
 static const ggml_hrx_fusion ggml_hrx_fusions[] = {
     { { GGML_OP_CONCAT, GGML_OP_RMS_NORM }, "rms_norm_mix", ggml_hrx_fuse_rms_norm_mix },
-    { { GGML_OP_DSV4_HC_POST }, "dsv4_hc_deferred_census", ggml_hrx_fuse_dsv4_hc_deferred_census },
     { { GGML_OP_DSV4_HC_POST }, "dsv4_hc_deferred", ggml_hrx_fuse_dsv4_hc_deferred },
     { { GGML_OP_DSV4_HC_POST }, "dsv4_hc_expert8", ggml_hrx_fuse_dsv4_hc_expert8 },
     { { GGML_OP_DSV4_HC_POST }, "dsv4_hc_post_norm", ggml_hrx_fuse_dsv4_hc_post_norm },
     { { GGML_OP_DSV4_HC_POST }, "dsv4_hc_post_gate", ggml_hrx_fuse_dsv4_hc_post_gate },
     { { GGML_OP_MUL_MAT }, "dsv4_hc_q4_down_silu", ggml_hrx_fuse_dsv4_hc_q4_down_silu },
     { { GGML_OP_MUL_MAT }, "dsv4_hc_mix", ggml_hrx_fuse_dsv4_hc_mix },
-    { { GGML_OP_MUL_MAT }, "dsv4_hc_q8_decode_up", ggml_hrx_fuse_dsv4_hc_q8_decode_up },
     { { GGML_OP_MUL_MAT }, "dsv4_hc_q8_up", ggml_hrx_fuse_dsv4_hc_q8_up },
     { { GGML_OP_CONCAT }, "ple_conv_dilated", ggml_hrx_fuse_ple_conv_dilated },
     { { GGML_OP_CONCAT }, "ssm_conv_tail", ggml_hrx_fuse_ssm_conv_tail },
