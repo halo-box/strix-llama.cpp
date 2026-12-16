@@ -27,6 +27,16 @@ public:
 
         std::vector<uint32_t> ssrc;
         std::vector<uint32_t> sdst;
+
+        // rows [r0, r1) of stream strm to zero after the first n_copy copies
+        struct zero_range {
+            size_t   n_copy;
+            uint32_t strm;
+            uint32_t r0;
+            uint32_t r1;
+        };
+
+        std::vector<zero_range> zeros;
     };
 
     // for each ubatch, create a slot_info that contains information about where the ubatch should be inserted in the
@@ -216,6 +226,7 @@ public:
     // Called for every cell that becomes free, so a masked-out cell never holds stale content:
     // on gfx11 WMMA, P*V with P == +0.0 is not exact for V != +0.0, so the FA output would
     // otherwise depend on whatever the masked-out cells last held.
+    // While stream copies are pending, the rows are zeroed in update(), in order with the copies.
     void zero_rows(uint32_t strm, uint32_t r0, uint32_t r1);
     void zero_idxs(uint32_t strm, const std::vector<uint32_t> & idxs);   // ascending cell indices
     ggml_tensor * get_k_scale(int32_t il) const;

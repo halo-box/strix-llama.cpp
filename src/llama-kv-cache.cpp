@@ -442,6 +442,9 @@ void llama_kv_cache::init_rotation(const char * name_tag) {
 }
 
 void llama_kv_cache::clear(bool data) {
+    // the copies would bring back the rows wiped below
+    sc_info = {};
+
     if (!other) {
         // every cell becomes free: wipe the rows that were ever written (the sharers' rows too,
         // their own clear() may not run, and a buffer clear below only covers our buffers)
@@ -909,6 +912,8 @@ bool llama_kv_cache::update(llama_context * lctx, bool do_shift, const stream_co
 
         const size_t n_copy = sc_info.ssrc.size();
 
+        size_t i_zero = 0;
+
         for (size_t i = 0; i < n_copy; ++i) {
             const auto ssrc = sc_info.ssrc[i];
             const auto sdst = sc_info.sdst[i];
@@ -932,6 +937,12 @@ bool llama_kv_cache::update(llama_context * lctx, bool do_shift, const stream_co
                 if (layer.v_stream[ssrc]) {
                     ggml_backend_tensor_copy(layer.v_stream[ssrc], layer.v_stream[sdst]);
                 }
+            }
+
+            for (; i_zero < sc_info.zeros.size() && sc_info.zeros[i_zero].n_copy == i + 1; ++i_zero) {
+                const auto & z = sc_info.zeros[i_zero];
+
+                zero_rows(z.strm, z.r0, z.r1);
             }
         }
     }
@@ -1535,6 +1546,12 @@ void llama_kv_cache::zero_rows(uint32_t strm, uint32_t r0, uint32_t r1) {
     r1 = std::min(r1, get_size());
 
     if (r0 >= r1) {
+        return;
+    }
+
+    // zeroing now would let a pending copy read zeroed rows, or overwrite them with the rows of its source
+    if (!sc_info.empty()) {
+        sc_info.zeros.push_back({ sc_info.ssrc.size(), strm, r0, r1 });
         return;
     }
 
