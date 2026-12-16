@@ -136,6 +136,22 @@ llama_memory_hybrid_idx::llama_memory_hybrid_idx(
     if (!mem_idx || !offload || n_swa != 0) { return; }
     qsa_prefix = qsa_prefix_state(kv_size);
     const int layers = model.hparams.n_layer_all;
+    if (!no_alloc && model.arch == LLM_ARCH_QWEN4EXP && type_k == GGML_TYPE_F16 && type_v == GGML_TYPE_F16 &&
+        n_seq_max == 1) {
+        bool any = false;
+        bool all = true;
+        for (int il = 0; il < layers; ++il) {
+            if (!model.hparams.has_kv(il) || !filter_idx(il) || model.hparams.dsv4_compress_ratios[il] != 4) {
+                continue;
+            }
+            auto * dev = model.dev_layer(il);
+            auto * reg = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
+            any = true;
+            all = all && reg && std::strcmp(ggml_backend_reg_name(reg), "HRX") == 0 &&
+                  std::strstr(ggml_backend_dev_name(dev), "+XDNA") == nullptr;
+        }
+        qsa_hrx_cache = any && all;
+    }
     qsa_keys.resize(layers, nullptr); qsa_ready.resize(layers, 0);
     std::map<ggml_backend_buffer_type_t, ggml_context_ptr> contexts;
     for (int il=0; il<layers; ++il) {
@@ -144,7 +160,7 @@ llama_memory_hybrid_idx::llama_memory_hybrid_idx(
         // validated on ROCm, Vulkan and CPU
         const char * reg = ggml_backend_reg_name(ggml_backend_dev_backend_reg(dev));
         const bool validated = std::strcmp(reg, "ROCm") == 0 || std::strcmp(reg, "Vulkan") == 0 || std::strcmp(reg, "CPU") == 0;
-        if (!validated) { continue; }
+        if (!validated && !qsa_hrx_cache) { continue; }
         incremental_qsa = true;
         auto * buft = ggml_backend_dev_buffer_type(dev);
         auto & ctx = contexts[buft];
@@ -546,7 +562,7 @@ bool llama_memory_hybrid_idx::set_input_qsa_prefix(
     int32_t * dst_blk_pos   = (int32_t *) blk_pos->data;
     float   * dst_bias      = (float   *) bias->data;
     // the incremental key-cache graph leaves the member and position arrays unallocated, as the scan expects
-    if (!dst_cell_blk || !dst_bias) {
+    if (!dst_cell_blk) {
         return false;
     }
 
@@ -570,6 +586,10 @@ bool llama_memory_hybrid_idx::set_input_qsa_prefix(
                 dst_blk_pos[sec*n_blocks + b] = tracked ? qsa_prefix.block_axis(b, (int) sec) : (int32_t) (b*r);
             }
         }
+    }
+    // A device-generated block bias leaves the host input unallocated.
+    if (!dst_bias) {
+        return true;
     }
     for (int64_t i = 0; i < n_tokens; ++i) {
         const int64_t tail_start = tracked ? qsa_prefix.tail_start(qsa_prefix.begin + i) : ((int64_t) qsa_prefix.begin + i + 1)/r*r;
@@ -1728,6 +1748,36 @@ bool llama_memory_hybrid_idx_context::qsa_position_prefix(const llama_ubatch & u
     return qsa_single_sequence_prefix(mem->get_mem_idx()->get_cells(seq),qsa_n_cells_seen(),seq);
 }
 
+bool llama_memory_hybrid_idx_context::qsa_score_clip_prefix(const llama_ubatch & u, bool linear) const {
+    if (reserve || !qsa_prefix_matches(u) || !mem->qsa_prefix_identity()) {
+        return false;
+    }
+    const int64_t end = int64_t(u.pos[0]) + u.n_tokens;
+    const auto seq = u.seq_id[0][0];
+    const auto & index = mem->get_mem_idx()->get_cells(seq);
+    const auto & attn = mem->get_mem_attn()->get_cells(seq);
+    const uint32_t n_kv = get_idx()->get_n_kv();
+    if (u.pos[0] < 0 || end > n_kv || index.get_used() != end || n_kv > index.size() || n_kv > attn.size()) {
+        return false;
+    }
+    if (linear && (attn.get_used() != end || get_attn()->get_n_kv() != n_kv)) {
+        return false;
+    }
+    for (uint32_t slot = 0; slot < n_kv; ++slot) {
+        if (linear && slot < end &&
+                (index.is_empty(slot) || attn.is_empty(slot) || index.pos_get(slot) != (llama_pos) slot ||
+                 index.seq_count(slot) != 1 || attn.seq_count(slot) != 1 || !index.seq_has(slot, seq) ||
+                 !attn.seq_has(slot, seq) || attn.ext_get(slot).is_2d_gt(slot, slot))) {
+            return false;
+        }
+        if (!index.is_empty(slot) && (attn.is_empty(slot) ||
+                index.pos_get(slot) != attn.pos_get(slot))) {
+            return false;
+        }
+    }
+    return true;
+}
+
 uint32_t llama_memory_hybrid_idx_context::qsa_n_cells_seen() const {
     // graph reservation sizes the buffers for the route of an empty cache, as at load. With the live cells, a resident
     // image conversation next to another sequence turns the reserved worst case ([n_kv, n_ubatch] at the full cache)
@@ -1840,6 +1890,7 @@ bool llama_memory_hybrid_idx::qsa_prefix_matches(const llama_ubatch & u) const {
             qsa_prefix.pos_of[k] != u.pos[i]) { return false; }
         if (!qsa_text_pos(u, i)) { return false; }
     }
+    if (qsa_hrx_cache && !qsa_prefix.identity()) { return false; }
     // rank blocks are the selection's blocks only while this sequence is all the cache holds (otherwise it does not rank)
     if ((qsa_prefix.ranked() || !qsa_prefix.identity()) && mem_idx->get_cells(qsa_prefix.sequence).get_used() != qsa_prefix.cells.size()) { return false; }
     return true;
@@ -1858,12 +1909,19 @@ bool llama_memory_hybrid_idx::qsa_fast(int il, const llama_ubatch & u) const {
 
 bool llama_memory_hybrid_idx::qsa_fast_fits(int il, uint32_t n_tokens) const {
     static const int max_tokens = getenv("QSA_FAST_MAX") ? atoi(getenv("QSA_FAST_MAX")) : 512;
+    if (qsa_hrx_cache) {
+        return n_tokens <= 32768 && qsa_keys.at(il);
+    }
     return int(n_tokens) <= max_tokens && n_tokens <= 512 && qsa_keys.at(il);
 }
 
 ggml_tensor * llama_memory_hybrid_idx::qsa_cache(ggml_context * ctx, int il, int64_t blocks) const {
     if (!incremental_qsa || !qsa_keys.at(il)) { return nullptr; }
-    auto * k = qsa_keys[il]; GGML_ASSERT(blocks + 1 <= k->ne[1]);
+    auto * k = qsa_keys[il];
+    if (qsa_hrx_cache && (blocks < 0 || blocks >= k->ne[1])) {
+        return nullptr;
+    }
+    GGML_ASSERT(blocks + 1 <= k->ne[1]);
     return ggml_view_2d(ctx, k, k->ne[0], blocks + 1, k->nb[1], 0);
 }
 

@@ -2,6 +2,8 @@
 
 config.decl @ggml.rms_norm.lanes : %value: index where [range(%value, 16, 64)]
 config.decl @ggml.rms_norm.vecs : %value: index where [range(%value, 1, 8)]
+// 1: L2_NORM, x / max(sqrt(sum of squares), eps). 0: RMS_NORM.
+config.decl @ggml.rms_norm.l2 : %value: index where [range(%value, 0, 1)]
 
 config.decl @ggml.norm.wg_size : %value: index where [range(%value, 64, 1024), multiple_of(%value, 64)]
 
@@ -173,7 +175,13 @@ kernel.def target(@ggml_wave64) export("ggml_rms_norm_f32_rows") @ggml_rms_norm_
   %c1_f32 = scalar.constant 1.0 : f32
   %mean = scalar.divf %sum, %ne0_f32 : f32
   %biased = scalar.addf %mean, %eps : f32
-  %root = scalar.sqrtf %biased : f32
+  %root_rms = scalar.sqrtf %biased : f32
+  %norm = scalar.sqrtf %sum : f32
+  %root_l2 = scalar.maxnumf %norm, %eps : f32
+  %l2 = config.get @ggml.rms_norm.l2 : index
+  %c1_idx = index.constant 1 : index
+  %is_l2 = index.cmp eq, %l2, %c1_idx : index
+  %root = scf.select %is_l2, %root_l2, %root_rms : f32
   %scale = scalar.divf %c1_f32, %root : f32
   %scale4 = vector.splat %scale : vector<4xf32>
 
@@ -332,7 +340,13 @@ kernel.def target(@ggml_wave64) export("ggml_rms_norm_f32_wg") @ggml_rms_norm_f3
   %c1_f32 = scalar.constant 1.0 : f32
   %mean = scalar.divf %sum, %ne0_f32 : f32
   %biased = scalar.addf %mean, %eps : f32
-  %root = scalar.sqrtf %biased : f32
+  %root_rms = scalar.sqrtf %biased : f32
+  %norm = scalar.sqrtf %sum : f32
+  %root_l2 = scalar.maxnumf %norm, %eps : f32
+  %l2 = config.get @ggml.rms_norm.l2 : index
+  %c1_idx = index.constant 1 : index
+  %is_l2 = index.cmp eq, %l2, %c1_idx : index
+  %root = scf.select %is_l2, %root_l2, %root_rms : f32
   %scale = scalar.divf %c1_f32, %root : f32
 
   // Each work item stores only the values that it read. Thus dst can alias src.

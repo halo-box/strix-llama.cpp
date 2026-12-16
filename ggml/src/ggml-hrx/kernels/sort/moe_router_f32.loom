@@ -1,0 +1,223 @@
+// MoE router: SOFT_MAX of a row of logits, the k largest probabilities with their indices, and the k weights normalized by
+// their sum. Same values as the separate kernels: the soft_max sums go in the same order as soft_max_rows_f32.loom (64 lanes,
+// lane strided), the k weights are summed over 16 lanes as sum_rows_f32.loom does. Ties take the lowest index, as argsort_f32.loom.
+// One wave (64 lanes) for each row. Strides are in elements. ids gets k indices, weights k values for each row.
+
+// Values of a lane: lane, lane + 64, ... The row has at most 64 * per_lane logits.
+config.decl @ggml.router.per_lane : %value: index where [range(%value, 1, 8)]
+// 1: the weights are scaled after the division, w * s + b.
+config.decl @ggml.router.scale : %value: index where [range(%value, 0, 1)]
+
+target.decl @ggml_wave64
+
+func.def inline @ggml_hrx_router_param(%bits: index) -> (f32) {
+  %bits_i32 = index.cast %bits : index to i32
+  %vec = vector.from_elements %bits_i32 : vector<1xi32>
+  %fvec = vector.bitcast %vec : vector<1xi32> to vector<1xf32>
+  %value = vector.extract %fvec[0] : vector<1xf32> -> f32
+  func.return %value : f32
+}
+
+// Signed integer key with the same order as the f32 values. -0 and +0 are equal.
+func.def inline @ggml_hrx_router_key(%x: f32) -> (i32) {
+  %c0_f32 = scalar.constant 0.0 : f32
+  %c0_i32 = scalar.constant 0 : i32
+  %mag = scalar.constant 2147483647 : i32
+  %bits = scalar.bitcast %x : f32 to i32
+  %is_zero = scalar.cmpf oeq, %x, %c0_f32 : f32
+  %neg = scalar.cmpi slt, %bits, %c0_i32 : i32
+  %flipped = scalar.xori %bits, %mag : i32
+  %signed = scf.select %neg, %flipped, %bits : i32
+  %key = scf.select %is_zero, %c0_i32, %signed : i32
+  func.return %key : i32
+}
+
+kernel.def target(@ggml_wave64) export("ggml_moe_router_f32") @ggml_moe_router_f32(%rows: index) {
+  %one = index.constant 1 : index
+  %wave = index.constant 64 : index
+  kernel.launch.config workgroups(%rows, %one, %one) workgroup_size(%wave, %one, %one) : index
+} launch(%ne0_in: index, %k_in: index, %s1_in: index, %src_span_in: index, %scale_bits: index, %ids_s1_in: index, %ids_span_in: index, %w_s1_in: index, %w_span_in: index, %cmin_bits: index, %cmax_bits: index, %ws_bits: index, %wb_bits: index, %src: buffer, %ids: buffer, %weights: buffer) {
+  // The caller checks these ranges.
+  %ne0 = index.assume %ne0_in [range(%ne0_in, 1, 512)] : index
+  %k = index.assume %k_in [range(%k_in, 1, 16)] : index
+  %s1 = index.assume %s1_in [range(%s1_in, 0, 2147483647)] : index
+  %src_span = index.assume %src_span_in [range(%src_span_in, 1, 2147483647)] : index
+  %ids_s1 = index.assume %ids_s1_in [range(%ids_s1_in, 0, 2147483647)] : index
+  %ids_span = index.assume %ids_span_in [range(%ids_span_in, 1, 2147483647)] : index
+  %w_s1 = index.assume %w_s1_in [range(%w_s1_in, 0, 2147483647)] : index
+  %w_span = index.assume %w_span_in [range(%w_span_in, 1, 2147483647)] : index
+  %per_lane = config.get @ggml.router.per_lane : index
+  %do_scale = config.get @ggml.router.scale : index
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c64 = index.constant 64 : index
+  %zero = index.constant 0 : offset
+  %row = kernel.workgroup.id<x> : index
+  %lane_raw = kernel.workitem.id<x> : index
+  %lane = index.assume %lane_raw [range(%lane_raw, 0, 63)] : index
+  %src_base = index.mul %row, %s1 : index
+  %ids_base = index.mul %row, %ids_s1 : index
+  %w_base = index.mul %row, %w_s1 : index
+  %src_view = buffer.view %src[%zero] : buffer -> view<[%src_span]xf32>
+  %ids_view = buffer.view %ids[%zero] : buffer -> view<[%ids_span]xi32>
+  %w_view = buffer.view %weights[%zero] : buffer -> view<[%w_span]xf32>
+
+  // Each lane reads and writes only its own slots j * 64 + lane. Thus no barrier is necessary.
+  %lds_bytes = index.constant 4096 : offset
+  %lds_e = buffer.alloca<workgroup> align(16) %lds_bytes : buffer
+  %lds_k = buffer.alloca<workgroup> align(16) %lds_bytes : buffer
+  %e_view = buffer.view %lds_e[%zero] : buffer -> view<512xf32>
+  %k_view = buffer.view %lds_k[%zero] : buffer -> view<512xi32>
+
+  %scale = func.call @ggml_hrx_router_param(%scale_bits) : (index) -> (f32)
+  %c0_f32 = scalar.constant 0.0 : f32
+  %c1_f32 = scalar.constant 1.0 : f32
+  %lowest = scalar.constant -3.4028234663852886e+38 : f32
+  %min_key = scalar.constant -2147483648 : i32
+  %max_idx = scalar.constant 2147483647 : i32
+
+  %partial_max = scf.for %j = [%c0 to %per_lane step %c1](%acc = %lowest : f32) -> (f32) {
+    %idx = index.madd %j, %c64, %lane : index
+    %valid = index.cmp ult, %idx, %ne0 : index
+    %next = scf.if %valid -> (f32) {
+      %off_raw = index.add %src_base, %idx : index
+      %off = index.assume %off_raw [range(%off_raw, 0, 2147483646)] : index
+      %ok = index.cmp ult, %off, %src_span : index
+      %r = scf.if %ok -> (f32) {
+        %x = view.load %src_view[%off] : view<[%src_span]xf32> -> f32
+        %xs = scalar.mulf %x, %scale : f32
+        %mx = scalar.maxnumf %acc, %xs : f32
+        scf.yield %mx : f32
+      } else {
+        scf.yield %acc : f32
+      }
+      scf.yield %r : f32
+    } else {
+      scf.yield %acc : f32
+    }
+    scf.yield %next : f32
+  }
+  %row_max = kernel.subgroup.reduce<maxnumf> %partial_max : f32
+
+  %partial_sum = scf.for %j = [%c0 to %per_lane step %c1](%acc = %c0_f32 : f32) -> (f32) {
+    %idx = index.madd %j, %c64, %lane : index
+    %slot = index.assume %idx [range(%idx, 0, 511)] : index
+    %valid = index.cmp ult, %idx, %ne0 : index
+    %next = scf.if %valid -> (f32) {
+      %off_raw = index.add %src_base, %idx : index
+      %off = index.assume %off_raw [range(%off_raw, 0, 2147483646)] : index
+      %ok = index.cmp ult, %off, %src_span : index
+      %r = scf.if %ok -> (f32) {
+        %x = view.load %src_view[%off] : view<[%src_span]xf32> -> f32
+        %xs = scalar.mulf %x, %scale : f32
+        %shifted = scalar.subf %xs, %row_max : f32
+        %e = scalar.expf<afn> %shifted : f32
+        view.store %e, %e_view[%slot] : f32, view<512xf32>
+        %sum = scalar.addf %acc, %e : f32
+        scf.yield %sum : f32
+      } else {
+        scf.yield %acc : f32
+      }
+      scf.yield %r : f32
+    } else {
+      scf.yield %acc : f32
+    }
+    scf.yield %next : f32
+  }
+  %row_sum = kernel.subgroup.reduce<addf> %partial_sum : f32
+  %inv_sum = scalar.divf %c1_f32, %row_sum : f32
+
+  // Probabilities and keys of the lane. A slot past the row never wins.
+  scf.for %j = [%c0 to %per_lane step %c1] {
+    %idx = index.madd %j, %c64, %lane : index
+    %slot = index.assume %idx [range(%idx, 0, 511)] : index
+    %valid = index.cmp ult, %idx, %ne0 : index
+    %key = scf.if %valid -> (i32) {
+      %e = view.load %e_view[%slot] : view<512xf32> -> f32
+      %y = scalar.mulf %e, %inv_sum : f32
+      view.store %y, %e_view[%slot] : f32, view<512xf32>
+      %kk = func.call @ggml_hrx_router_key(%y) : (f32) -> (i32)
+      scf.yield %kk : i32
+    } else {
+      scf.yield %min_key : i32
+    }
+    view.store %key, %k_view[%slot] : i32, view<512xi32>
+  }
+
+  // Round r takes the largest key left, the lowest index among equal keys.
+  %sel_id, %sel_val = scf.for %r = [%c0 to %k step %c1](%my_id = %max_idx : i32, %my_val = %c0_f32 : f32) -> (i32, f32) {
+    %lane_key = scf.for %j = [%c0 to %per_lane step %c1](%acc = %min_key : i32) -> (i32) {
+      %idx = index.madd %j, %c64, %lane : index
+      %slot = index.assume %idx [range(%idx, 0, 511)] : index
+      %kk = view.load %k_view[%slot] : view<512xi32> -> i32
+      %mx = scalar.maxsi %acc, %kk : i32
+      scf.yield %mx : i32
+    }
+    %best = kernel.subgroup.reduce<maxsi> %lane_key : i32
+    %lane_idx = scf.for %j = [%c0 to %per_lane step %c1](%acc = %max_idx : i32) -> (i32) {
+      %idx = index.madd %j, %c64, %lane : index
+      %slot = index.assume %idx [range(%idx, 0, 511)] : index
+      %kk = view.load %k_view[%slot] : view<512xi32> -> i32
+      %hit = scalar.cmpi eq, %kk, %best : i32
+      %idx_i32 = index.cast %idx : index to i32
+      %cand = scf.select %hit, %idx_i32, %max_idx : i32
+      %mn = scalar.minsi %acc, %cand : i32
+      scf.yield %mn : i32
+    }
+    %win = kernel.subgroup.reduce<minsi> %lane_idx : i32
+    %win_raw = index.cast %win : i32 to index
+    %win_idx = index.assume %win_raw [range(%win_raw, 0, 511)] : index
+    %owner = index.rem %win_idx, %c64 : index
+    %owner_j = index.div %win_idx, %c64 : index
+    %mine = index.cmp eq, %owner, %lane : index
+    %win_slot_raw = index.madd %owner_j, %c64, %lane : index
+    %win_slot = index.assume %win_slot_raw [range(%win_slot_raw, 0, 511)] : index
+    %val_lane = scf.if %mine -> (f32) {
+      %y = view.load %e_view[%win_slot] : view<512xf32> -> f32
+      view.store %min_key, %k_view[%win_slot] : i32, view<512xi32>
+      scf.yield %y : f32
+    } else {
+      scf.yield %c0_f32 : f32
+    }
+    %val = kernel.subgroup.reduce<addf> %val_lane : f32
+    %is_r = index.cmp eq, %r, %lane : index
+    %next_id = scf.select %is_r, %win, %my_id : i32
+    %next_val = scf.select %is_r, %val, %my_val : f32
+    scf.yield %next_id, %next_val : i32, f32
+  }
+
+  // Lane r holds the r-th largest. The sum goes over 16 lanes, as sum_rows_f32.loom does for rows of at most 16 values.
+  %active = index.cmp ult, %lane, %k : index
+  %sum_in = scf.select %active, %sel_val, %c0_f32 : f32
+  %sum = kernel.subgroup.reduce<addf> %sum_in {cluster_size = 16} : f32
+  %cmin = func.call @ggml_hrx_router_param(%cmin_bits) : (index) -> (f32)
+  %cmax = func.call @ggml_hrx_router_param(%cmax_bits) : (index) -> (f32)
+  %upper = scalar.minnumf %sum, %cmax : f32
+  %clamped = scalar.maxnumf %upper, %cmin : f32
+  %w0 = scalar.divf %sel_val, %clamped : f32
+  %is_scale = index.cmp eq, %do_scale, %c1 : index
+  %w = scf.if %is_scale -> (f32) {
+    %ws = func.call @ggml_hrx_router_param(%ws_bits) : (index) -> (f32)
+    %wb = func.call @ggml_hrx_router_param(%wb_bits) : (index) -> (f32)
+    %m = scalar.mulf %w0, %ws : f32
+    %a = scalar.addf %m, %wb : f32
+    scf.yield %a : f32
+  } else {
+    scf.yield %w0 : f32
+  }
+  scf.if %active {
+    %ids_off_raw = index.add %ids_base, %lane : index
+    %ids_off = index.assume %ids_off_raw [range(%ids_off_raw, 0, 2147483646)] : index
+    %ids_ok = index.cmp ult, %ids_off, %ids_span : index
+    scf.if %ids_ok {
+      view.store %sel_id, %ids_view[%ids_off] : i32, view<[%ids_span]xi32>
+    }
+    %w_off_raw = index.add %w_base, %lane : index
+    %w_off = index.assume %w_off_raw [range(%w_off_raw, 0, 2147483646)] : index
+    %w_ok = index.cmp ult, %w_off, %w_span : index
+    scf.if %w_ok {
+      view.store %w, %w_view[%w_off] : f32, view<[%w_span]xf32>
+    }
+  }
+  kernel.return
+}

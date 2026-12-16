@@ -1,0 +1,182 @@
+// Plain ggml block_q6_K for MUL_MAT_ID: 128 bytes of low nibbles ql, 64 bytes of high bit pairs qh, 16 signed 8-bit scales, f16 d.
+// A block has 256 values and 210 bytes, so a row is only 2-byte aligned. The value index v = 128 h + 32 s + l (h < 2, s < 4,
+// l < 32) has the low bits ql[64 h + 32 (s % 2) + l] >> (4 (s / 2)), the high bits qh[32 h + l] >> (2 s) and the scale
+// scales[v / 16]. Value = d * scale * (q - 32).
+
+template.decl @ggml.mmid.kload(%wtype: index, %weight: buffer, %w_span: index, %row_base: index, %k: index, %part: index) -> (vector<16xi32>)
+
+template.decl @ggml.mmid.kdecode(%wtype: index, %raw: vector<16xi32>, %k: index, %part: index) -> (vector<8xf16>, vector<8xf16>, vector<8xf16>, vector<8xf16>)
+
+// The signed scale at byte b of a word, times d, as f32.
+func.def inline @ggml_mmid_q6k_dsc(%word: i32, %byte: i32, %d: f32) -> (f32) {
+  %c3 = scalar.constant 3 : i32
+  %c128 = scalar.constant 128 : i32
+  %c255 = scalar.constant 255 : i32
+  %shift = scalar.shli %byte, %c3 : i32
+  %moved = scalar.shrui %word, %shift : i32
+  %raw = scalar.andi %moved, %c255 : i32
+  %flip = scalar.xori %raw, %c128 : i32
+  %signed = scalar.subi %flip, %c128 : i32
+  %sc = scalar.sitofp %signed : i32 to f32
+  %dsc = scalar.mulf %d, %sc : f32
+  func.return %dsc : f32
+}
+
+func.def inline @ggml_mmid_q6k_d(%bits: i16) -> (f32) {
+  %h = scalar.bitcast %bits : i16 to f16
+  %d = scalar.extf %h : f16 to f32
+  func.return %d : f32
+}
+
+// Raw words of the 64 values at k (a multiple of 64) for the part p (0 or 1) of a row: words 0 to 3 are the ql bytes
+// 64 h + 16 p to +15 (the values 16 p to 16 p + 15 of the 64), words 4 to 7 the ql bytes 64 h + 32 + 16 p to +15 (the values
+// 32 + 16 p to +15), words 8 to 11 the qh bytes 32 h + 16 p to +15, word 12 the four scales at 8 h + 4 (m % 2) (m: 64-value group,
+// h = m / 2), word 13 d. row_base and w_span are in halves. The block index is clamped into the span. Thus a row past the last row
+// reads valid memory.
+template.def<@ggml.mmid.kload> device @ggml_mmid_kload_q6k(%wtype: index, %weight: buffer, %w_span: index, %row_base: index, %k: index, %part: index) -> (vector<16xi32>) where [eq(%wtype, 14)] {
+  %c2 = index.constant 2 : index
+  %c4 = index.constant 4 : index
+  %c8 = index.constant 8 : index
+  %c16 = index.constant 16 : index
+  %c32 = index.constant 32 : index
+  %c64 = index.constant 64 : index
+  %c96 = index.constant 96 : index
+  %c104 = index.constant 104 : index
+  %c105 = index.constant 105 : index
+  %c0_offset = index.constant 0 : offset
+  %zero = scalar.constant 0 : i32
+  %span105 = index.assume %w_span [range(%w_span, 105, 2147483647)] : index
+  %span_last = index.sub %span105, %c105 : index
+  %limit0 = index.sub %span105, %c104 : index
+  %k_bounded = index.assume %k [range(%k, 0, 2147483646)] : index
+  %m_all = index.div %k_bounded, %c64 : index
+  %block = index.div %m_all, %c4 : index
+  %m = index.rem %m_all, %c4 : index
+  %h = index.div %m, %c2 : index
+  %mm = index.rem %m, %c2 : index
+  %block_halves = index.mul %block, %c105 : index
+  %base0 = index.add %row_base, %block_halves : index
+  %base1 = index.assume %base0 [range(%base0, 0, 2147483600)] : index
+  %clamped0 = index.min %base1, %span_last : index
+  %clamped, %limit = index.assume %clamped0, %limit0 [lt(%clamped0, %limit0)] : index, index
+  %extent = index.add %limit, %c104 : index
+  %halves = buffer.view %weight[%c0_offset] : buffer -> view<[%extent]xi16>
+  %h32 = index.mul %h, %c32 : index
+  %h16 = index.mul %h, %c16 : index
+  %h4 = index.mul %h, %c4 : index
+  %mm2 = index.mul %mm, %c2 : index
+  %p8 = index.mul %part, %c8 : index
+  // Halves: ql 32 h + 8 p and 32 h + 16 + 8 p, qh 64 + 16 h + 8 p, the scales 96 + 4 h + 2 (m % 2), d 104.
+  %ql0_a = index.add %clamped, %h32 : index
+  %ql0_i = index.add %ql0_a, %p8 : index
+  %ql1_i = index.add %ql0_i, %c16 : index
+  %qh_a = index.add %clamped, %c64 : index
+  %qh_b = index.add %qh_a, %h16 : index
+  %qh_i = index.add %qh_b, %p8 : index
+  %sc_a = index.add %clamped, %c96 : index
+  %sc_b = index.add %sc_a, %h4 : index
+  %sc_i = index.add %sc_b, %mm2 : index
+  %d_i = index.add %clamped, %c104 : index
+  %ql0_v = vector.load %halves[%ql0_i] : view<[%extent]xi16> -> vector<8xi16>
+  %ql1_v = vector.load %halves[%ql1_i] : view<[%extent]xi16> -> vector<8xi16>
+  %qh_v = vector.load %halves[%qh_i] : view<[%extent]xi16> -> vector<8xi16>
+  %sc_v = vector.load %halves[%sc_i] : view<[%extent]xi16> -> vector<2xi16>
+  %d_h = view.load %halves[%d_i] : view<[%extent]xi16> -> i16
+  %w0 = vector.bitcast %ql0_v : vector<8xi16> to vector<4xi32>
+  %w1 = vector.bitcast %ql1_v : vector<8xi16> to vector<4xi32>
+  %w2 = vector.bitcast %qh_v : vector<8xi16> to vector<4xi32>
+  %w3 = vector.bitcast %sc_v : vector<2xi16> to vector<1xi32>
+  %a0 = vector.extract %w0[0] : vector<4xi32> -> i32
+  %a1 = vector.extract %w0[1] : vector<4xi32> -> i32
+  %a2 = vector.extract %w0[2] : vector<4xi32> -> i32
+  %a3 = vector.extract %w0[3] : vector<4xi32> -> i32
+  %b0 = vector.extract %w1[0] : vector<4xi32> -> i32
+  %b1 = vector.extract %w1[1] : vector<4xi32> -> i32
+  %b2 = vector.extract %w1[2] : vector<4xi32> -> i32
+  %b3 = vector.extract %w1[3] : vector<4xi32> -> i32
+  %e0 = vector.extract %w2[0] : vector<4xi32> -> i32
+  %e1 = vector.extract %w2[1] : vector<4xi32> -> i32
+  %e2 = vector.extract %w2[2] : vector<4xi32> -> i32
+  %e3 = vector.extract %w2[3] : vector<4xi32> -> i32
+  %sc = vector.extract %w3[0] : vector<1xi32> -> i32
+  %dw = scalar.extui %d_h : i16 to i32
+  %raw = vector.from_elements %a0, %a1, %a2, %a3, %b0, %b1, %b2, %b3, %e0, %e1, %e2, %e3, %sc, %dw, %zero, %zero : vector<16xi32>
+  template.return %raw : vector<16xi32>
+}
+
+template.def<@ggml.mmid.kdecode> device @ggml_mmid_kdecode_q6k(%wtype: index, %raw: vector<16xi32>, %k: index, %part: index) -> (vector<8xf16>, vector<8xf16>, vector<8xf16>, vector<8xf16>) where [eq(%wtype, 14)] {
+  %c2 = index.constant 2 : index
+  %c4 = index.constant 4 : index
+  %c64 = index.constant 64 : index
+  %nibbles = vector.splati 252645135 : vector<4xi32>
+  %pairs = vector.splati 50529027 : vector<4xi32>
+  %c4_i32 = scalar.constant 4 : i32
+  %c2_i32 = scalar.constant 2 : i32
+  %four = vector.splat %c4_i32 : vector<4xi32>
+  %k_bounded = index.assume %k [range(%k, 0, 2147483646)] : index
+  %m_all = index.div %k_bounded, %c64 : index
+  %mm = index.rem %m_all, %c2 : index
+  %mm4 = index.mul %mm, %c4 : index
+  %mm4_i32 = index.cast %mm4 : index to i32
+  %sa = vector.splat %mm4_i32 : vector<4xi32>
+  %mm4_2 = scalar.addi %mm4_i32, %c2_i32 : i32
+  %sb = vector.splat %mm4_2 : vector<4xi32>
+  %a0 = vector.extract %raw[0] : vector<16xi32> -> i32
+  %a1 = vector.extract %raw[1] : vector<16xi32> -> i32
+  %a2 = vector.extract %raw[2] : vector<16xi32> -> i32
+  %a3 = vector.extract %raw[3] : vector<16xi32> -> i32
+  %b0 = vector.extract %raw[4] : vector<16xi32> -> i32
+  %b1 = vector.extract %raw[5] : vector<16xi32> -> i32
+  %b2 = vector.extract %raw[6] : vector<16xi32> -> i32
+  %b3 = vector.extract %raw[7] : vector<16xi32> -> i32
+  %e0 = vector.extract %raw[8] : vector<16xi32> -> i32
+  %e1 = vector.extract %raw[9] : vector<16xi32> -> i32
+  %e2 = vector.extract %raw[10] : vector<16xi32> -> i32
+  %e3 = vector.extract %raw[11] : vector<16xi32> -> i32
+  %sc = vector.extract %raw[12] : vector<16xi32> -> i32
+  %dw = vector.extract %raw[13] : vector<16xi32> -> i32
+  %ql0 = vector.from_elements %a0, %a1, %a2, %a3 : vector<4xi32>
+  %ql1 = vector.from_elements %b0, %b1, %b2, %b3 : vector<4xi32>
+  %qh = vector.from_elements %e0, %e1, %e2, %e3 : vector<4xi32>
+  // The low nibble shift and the first high bits shift are 4 (m % 2), the second high bits shift is 2 more.
+  %lo0_s = vector.shrui %ql0, %sa : vector<4xi32>
+  %lo1_s = vector.shrui %ql1, %sa : vector<4xi32>
+  %lo0 = vector.andi %lo0_s, %nibbles : vector<4xi32>
+  %lo1 = vector.andi %lo1_s, %nibbles : vector<4xi32>
+  %hi0_s = vector.shrui %qh, %sa : vector<4xi32>
+  %hi1_s = vector.shrui %qh, %sb : vector<4xi32>
+  %hi0_m = vector.andi %hi0_s, %pairs : vector<4xi32>
+  %hi1_m = vector.andi %hi1_s, %pairs : vector<4xi32>
+  %hi0 = vector.shli %hi0_m, %four : vector<4xi32>
+  %hi1 = vector.shli %hi1_m, %four : vector<4xi32>
+  %q0 = vector.ori %lo0, %hi0 : vector<4xi32>
+  %q1 = vector.ori %lo1, %hi1 : vector<4xi32>
+  %bytes0 = vector.bitcast %q0 : vector<4xi32> to vector<16xi8>
+  %bytes1 = vector.bitcast %q1 : vector<4xi32> to vector<16xi8>
+  %codes0 = vector.uitofp %bytes0 : vector<16xi8> to vector<16xf16>
+  %codes1 = vector.uitofp %bytes1 : vector<16xi8> to vector<16xf16>
+  %d_bits = scalar.trunci %dw : i32 to i16
+  %d = func.call @ggml_mmid_q6k_d(%d_bits) : (i16) -> (f32)
+  %part_i32 = index.cast %part : index to i32
+  %part2 = scalar.addi %part_i32, %c2_i32 : i32
+  %dsc0 = func.call @ggml_mmid_q6k_dsc(%sc, %part_i32, %d) : (i32, i32, f32) -> (f32)
+  %dsc1 = func.call @ggml_mmid_q6k_dsc(%sc, %part2, %d) : (i32, i32, f32) -> (f32)
+  %minus32 = scalar.constant -32.0 : f32
+  %bias0 = scalar.mulf %dsc0, %minus32 : f32
+  %bias1 = scalar.mulf %dsc1, %minus32 : f32
+  %dsc0_h = scalar.fptrunc %dsc0 : f32 to f16
+  %dsc1_h = scalar.fptrunc %dsc1 : f32 to f16
+  %bias0_h = scalar.fptrunc %bias0 : f32 to f16
+  %bias1_h = scalar.fptrunc %bias1 : f32 to f16
+  %dsc0_v = vector.splat %dsc0_h : vector<16xf16>
+  %dsc1_v = vector.splat %dsc1_h : vector<16xf16>
+  %bias0_v = vector.splat %bias0_h : vector<16xf16>
+  %bias1_v = vector.splat %bias1_h : vector<16xf16>
+  %first = vector.fmaf %codes0, %dsc0_v, %bias0_v : vector<16xf16>
+  %second = vector.fmaf %codes1, %dsc1_v, %bias1_v : vector<16xf16>
+  %v0 = vector.slice %first[0] : vector<16xf16> -> vector<8xf16>
+  %v1 = vector.slice %first[8] : vector<16xf16> -> vector<8xf16>
+  %v2 = vector.slice %second[0] : vector<16xf16> -> vector<8xf16>
+  %v3 = vector.slice %second[8] : vector<16xf16> -> vector<8xf16>
+  template.return %v0, %v1, %v2, %v3 : vector<8xf16>, vector<8xf16>, vector<8xf16>, vector<8xf16>
+}

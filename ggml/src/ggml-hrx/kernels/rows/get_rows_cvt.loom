@@ -1,5 +1,5 @@
 // get_rows to f32 dst. dst must be contiguous. A row id out of range leaves the dst values unchanged.
-// src_type is the ggml type: 0 f32, 1 f16, 8 q8_0, 30 bf16. Strides and spans are in elements, for q8_0 in 2-byte units.
+// src_type is the ggml type. Strides and spans use elements or halfwords for quantized blocks.
 
 config.decl @ggml.get_rows.src_type : %value: index where [range(%value, 0, 30)]
 
@@ -8,6 +8,11 @@ config.decl @ggml.elementwise.wg_size : %value: index where [range(%value, 64, 1
 target.decl @ggml_wave64
 
 template.decl @ggml.weight.values4(%wtype: index, %weight: buffer, %w_span: index, %block_base: index, %j: index) -> (vector<4xf32>)
+
+template.decl @ggml.f16.bits_f32(%bits: i16) -> (f32)
+template.decl @ggml.mem.half(%weight: buffer, %span: index, %index: index) -> (i16)
+template.decl @ggml.mem.half_word(%weight: buffer, %span: index, %index: index) -> (vector<1xi32>)
+
 
 // Returns the src row of dst element j and if the row is valid. i0 is the column, i2 and i3 the src batch.
 func.def inline @ggml_hrx_get_rows_row(%j: index, %ne0: index, %ne1: index, %ne2: index, %src_rows: index, %ids: buffer, %ids_s0: index, %ids_s1: index, %ids_s2: index, %ids_span: index) -> (index, index, index, index, i1) {
@@ -78,48 +83,136 @@ func.def inline @ggml_hrx_get_rows_load1(%stype: index, %src: buffer, %span: ind
   func.return %v : f32
 }
 
-// For q8_0, base is the 2-byte unit of the block and i0 the column in the row.
+
+// GGML's kvalues_iq4nl table, four signed bytes per word.
+func.def inline @ggml_hrx_get_rows_iq4_value(%code: i32, %d: f32) -> (f32) {
+  %four = scalar.constant 4 : i32
+  %eight = scalar.constant 8 : i32
+  %three = scalar.constant 3 : i32
+  %a = scalar.constant -1079142271 : i32
+  %b = scalar.constant -152379953 : i32
+  %c = scalar.constant 639175937 : i32
+  %z = scalar.constant 1901675829 : i32
+  %group_bit = scalar.andi %code, %four : i32
+  %first = scalar.cmpi ult, %group_bit, %four : i32
+  %lo = scf.select %first, %a, %b : i32
+  %hi = scf.select %first, %c, %z : i32
+  %half = scalar.cmpi ult, %code, %eight : i32
+  %word = scf.select %half, %lo, %hi : i32
+  %byte = scalar.andi %code, %three : i32
+  %shift = scalar.muli %byte, %eight : i32
+  %shifted = scalar.shrui %word, %shift : i32
+  %s = scalar.trunci %shifted : i32 to i8
+  %f = scalar.sitofp %s : i8 to f32
+  %value = scalar.mulf %d, %f : f32
+  func.return %value : f32
+}
+
+func.def inline @ggml_hrx_get_rows_iq4_load4(%src: buffer, %span: index, %base: index, %col: index) -> (vector<4xf32>) {
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c2 = index.constant 2 : index
+  %c4 = index.constant 4 : index
+  %c9 = index.constant 9 : index
+  %c16 = index.constant 16 : index
+  %c32 = index.constant 32 : index
+  %mask = scalar.constant 15 : i32
+  %i0 = index.assume %col [range(%col, 0, 2047), multiple_of(%col, 4)] : index
+  %block = index.div %i0, %c32 : index
+  %j = index.rem %i0, %c32 : index
+  %delta = index.mul %block, %c9 : index
+  %start = index.add %base, %delta : index
+  %bits = template.apply<@ggml.mem.half>(%src, %span, %start) : (buffer, index, index) -> (i16)
+  %d = template.apply<@ggml.f16.bits_f32>(%bits) : (i16) -> (f32)
+  %byte = index.rem %j, %c16 : index
+  %half = index.div %byte, %c2 : index
+  %codes0 = index.add %start, %c1 : index
+  %codes = index.add %codes0, %half : index
+  %q_word = template.apply<@ggml.mem.half_word>(%src, %span, %codes) : (buffer, index, index) -> (vector<1xi32>)
+  %q = vector.extract %q_word[0] : vector<1xi32> -> i32
+  %high = index.div %j, %c16 : index
+  %nibble = index.mul %high, %c4 : index
+  %init = vector.splatf 0.0 : vector<4xf32>
+  %out = scf.for %i = [%c0 to %c4 step %c1](%o = %init : vector<4xf32>) -> (vector<4xf32>) unroll {
+    %c8 = index.constant 8 : index
+    %s0 = index.mul %i, %c8 : index
+    %s1 = index.add %s0, %nibble : index
+    %shift = index.cast %s1 : index to i32
+    %shifted = scalar.shrui %q, %shift : i32
+    %code = scalar.andi %shifted, %mask : i32
+    %value = func.call @ggml_hrx_get_rows_iq4_value(%code, %d) : (i32, f32) -> (f32)
+    %next = vector.insert %value into %o[%i] : f32, vector<4xf32>
+    scf.yield %next : vector<4xf32>
+  }
+  func.return %out : vector<4xf32>
+}
+
+// For quantized rows, base is in halfwords and i0 is the column.
 func.def inline @ggml_hrx_get_rows_load4(%stype: index, %src: buffer, %span: index, %base: index, %i0: index) -> (vector<4xf32>) {
   %c3 = index.constant 3 : index
   %c17 = index.constant 17 : index
   %c32 = index.constant 32 : index
+  %c72 = index.constant 72 : index
+  %c256 = index.constant 256 : index
   %t_f16 = index.constant 1 : index
   %t_q8_0 = index.constant 8 : index
+  %t_q4_k = index.constant 12 : index
+  %t_iq4_nl = index.constant 20 : index
   %wtype_q8_0 = index.constant 4 : index
+  %wtype_q4_k = index.constant 5 : index
   %zero = index.constant 0 : offset
   %zero4 = vector.splatf 0.0 : vector<4xf32>
   %is_f16 = index.cmp eq, %stype, %t_f16 : index
   %is_q8_0 = index.cmp eq, %stype, %t_q8_0 : index
-  %v = scf.if %is_q8_0 -> (vector<4xf32>) {
-    %col = index.assume %i0 [range(%i0, 0, 2147483644)] : index
-    %block = index.div %col, %c32 : index
-    %jb = index.rem %col, %c32 : index
-    %block_units = index.mul %block, %c17 : index
-    %block_base = index.add %base, %block_units : index
-    %q = template.apply<@ggml.weight.values4>(%wtype_q8_0, %src, %span, %block_base, %jb) : (index, buffer, index, index, index) -> (vector<4xf32>)
+  %is_q4_k = index.cmp eq, %stype, %t_q4_k : index
+  %is_iq4_nl = index.cmp eq, %stype, %t_iq4_nl : index
+  %v = scf.if %is_iq4_nl -> (vector<4xf32>) {
+    %q = func.call @ggml_hrx_get_rows_iq4_load4(%src, %span, %base, %i0) : (buffer, index, index, index) -> (vector<4xf32>)
     scf.yield %q : vector<4xf32>
   } else {
-    %idx = index.add %base, %i0 : index
-    %off = index.assume %idx [range(%idx, 0, 2147483640)] : index
-    %last = index.add %off, %c3 : index
-    %ok = index.cmp ult, %last, %span : index
-    %h = scf.if %ok -> (vector<4xf32>) {
-      %x = scf.if %is_f16 -> (vector<4xf32>) {
-        %view = buffer.view %src[%zero] : buffer -> view<[%span]xf16>
-        %l = vector.load %view[%off] : view<[%span]xf16> -> vector<4xf16>
-        %w = vector.extf %l : vector<4xf16> to vector<4xf32>
-        scf.yield %w : vector<4xf32>
-      } else {
-        %view = buffer.view %src[%zero] : buffer -> view<[%span]xbf16>
-        %l = vector.load %view[%off] : view<[%span]xbf16> -> vector<4xbf16>
-        %w = vector.extf %l : vector<4xbf16> to vector<4xf32>
-        scf.yield %w : vector<4xf32>
-      }
-      scf.yield %x : vector<4xf32>
+    %other = scf.if %is_q8_0 -> (vector<4xf32>) {
+      %col = index.assume %i0 [range(%i0, 0, 2147483644)] : index
+      %block = index.div %col, %c32 : index
+      %jb = index.rem %col, %c32 : index
+      %block_units = index.mul %block, %c17 : index
+      %block_base = index.add %base, %block_units : index
+      %q = template.apply<@ggml.weight.values4>(%wtype_q8_0, %src, %span, %block_base, %jb) : (index, buffer, index, index, index) -> (vector<4xf32>)
+      scf.yield %q : vector<4xf32>
     } else {
-      scf.yield %zero4 : vector<4xf32>
+      %k = scf.if %is_q4_k -> (vector<4xf32>) {
+        %col = index.assume %i0 [range(%i0, 0, 2147483644)] : index
+        %block = index.div %col, %c256 : index
+        %jb = index.rem %col, %c256 : index
+        %block_units = index.mul %block, %c72 : index
+        %block_base = index.add %base, %block_units : index
+        %q = template.apply<@ggml.weight.values4>(%wtype_q4_k, %src, %span, %block_base, %jb) : (index, buffer, index, index, index) -> (vector<4xf32>)
+        scf.yield %q : vector<4xf32>
+      } else {
+        %idx = index.add %base, %i0 : index
+        %off = index.assume %idx [range(%idx, 0, 2147483640)] : index
+        %last = index.add %off, %c3 : index
+        %ok = index.cmp ult, %last, %span : index
+        %h = scf.if %ok -> (vector<4xf32>) {
+          %x = scf.if %is_f16 -> (vector<4xf32>) {
+            %view = buffer.view %src[%zero] : buffer -> view<[%span]xf16>
+            %l = vector.load %view[%off] : view<[%span]xf16> -> vector<4xf16>
+            %w = vector.extf %l : vector<4xf16> to vector<4xf32>
+            scf.yield %w : vector<4xf32>
+          } else {
+            %view = buffer.view %src[%zero] : buffer -> view<[%span]xbf16>
+            %l = vector.load %view[%off] : view<[%span]xbf16> -> vector<4xbf16>
+            %w = vector.extf %l : vector<4xbf16> to vector<4xf32>
+            scf.yield %w : vector<4xf32>
+          }
+          scf.yield %x : vector<4xf32>
+        } else {
+          scf.yield %zero4 : vector<4xf32>
+        }
+        scf.yield %h : vector<4xf32>
+      }
+      scf.yield %k : vector<4xf32>
     }
-    scf.yield %h : vector<4xf32>
+    scf.yield %other : vector<4xf32>
   }
   func.return %v : vector<4xf32>
 }

@@ -322,6 +322,9 @@ private:
 
     // create a new backend scheduler with the given parameters, unless the current one can be reused
     void sched_new(const sched_params & params);
+    void sched_select_verifier(uint32_t width);
+    void sched_clear_verifier();
+
 
     // ggml_backend_sched copy callback, copies only the experts used by MUL_MAT_ID and updates the MoE cache
     static bool sched_copy_experts(ggml_backend_t backend, const ggml_tensor * src, ggml_tensor * dst, ggml_cgraph * graph, void * user_data);
@@ -476,6 +479,19 @@ private:
     llm_graph_result_ptr gf_res_reserve;
 
     llm_graph_result * gf_res_prev_active = nullptr;
+
+    struct verifier_graph_slot {
+        std::array<llm_graph_result_ptr, 2> results;
+        ggml_backend_sched_ptr sched;
+        llm_graph_result * active_result = nullptr;
+    };
+    struct verifier_graph_cache {
+        static constexpr uint32_t max_width = 4;
+        std::array<verifier_graph_slot, max_width + 1> parked;
+        uint32_t active_width = 0;
+    };
+    std::unique_ptr<verifier_graph_cache> verifier_graphs;
+    bool verifier_graphs_enabled = false;
 
     // host buffer for the model output (logits and embeddings)
     ggml_backend_buffer_ptr buf_output;

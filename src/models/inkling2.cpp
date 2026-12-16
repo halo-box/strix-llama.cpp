@@ -195,6 +195,28 @@ static bool prefers_stacked_depth_mix(const ggml_tensor * query) {
     return llama_backend_has_feature(dev, "STACKED_DEPTH_MIX");
 }
 
+static bool prefers_padded_row_pitch(const ggml_tensor * weight) {
+    const auto dev = weight->buffer ? ggml_backend_buft_get_device(ggml_backend_buffer_get_type(weight->buffer)) : nullptr;
+    return llama_backend_has_feature(dev, "PADDED_ROW_PITCH");
+}
+
+static bool prefers_f16_activations(const ggml_tensor * weight) {
+    const auto dev = weight->buffer ? ggml_backend_buft_get_device(ggml_backend_buffer_get_type(weight->buffer)) : nullptr;
+    return llama_backend_has_feature(dev, "F16_ACTIVATIONS");
+}
+
+ggml_tensor * llama_model_inkling2::graph::mm_f16(ggml_tensor * w, ggml_tensor * x16) {
+    if (x16 == nullptr) {
+        return nullptr;
+    }
+    ggml_tensor * res = build_lora_mm(w, x16);
+    const auto    dev = w->buffer ? ggml_backend_buft_get_device(ggml_backend_buffer_get_type(w->buffer)) : nullptr;
+    if (res->op != GGML_OP_MUL_MAT || res->src[0] != w || res->src[1] != x16 || dev == nullptr || !ggml_backend_dev_supports_op(dev, res)) {
+        return nullptr;
+    }
+    return res;
+}
+
 // attention over the depth, one [n_embd, n_tokens] tensor per query: per-source norm, one score matmul, elementwise weighted sum (no transpose, no small-k mat-vec)
 std::vector<ggml_tensor *> llama_model_inkling2::graph::mix_split(const std::vector<ggml_tensor *> & blocks, ggml_tensor * cur, ggml_tensor * query) {
     const int64_t nq = query->ne[1];
@@ -381,14 +403,34 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
         inputs[2] = build_norm(inputs[2], layer.attn_v_inp_norm, nullptr, LLM_NORM_RMS, il);
     }
 
+    // F16 copies of the inputs for the projections whose backend reads F16 (HRX: the norm kernel also stores the RNE cast).
+    // gfx1151 (HRX, 2026-12-04, Inkling pp8192 device profile): rows padded to 4736 bytes took 8109 ms against 8171 ms for 4608-byte rows (one run each).
+    ggml_tensor * inputs16[3] = {};
+    if (n_tokens >= kF16InputMinTokens && prefers_f16_activations(layer.wq)) {
+        for (int j = 0; j < 3; ++j) {
+            if (j > 0 && inputs[j] == inputs[j - 1]) {
+                inputs16[j] = inputs16[j - 1];
+                continue;
+            }
+            if (!attn_in_pad16[j] || attn_in_pad16[j]->ne[0] != n_embd + 64) {
+                attn_in_pad16[j] = ggml_new_tensor_2d(ctx0, GGML_TYPE_F16, n_embd + 64, n_tokens);
+            }
+            inputs16[j] = ggml_cpy(ctx0, inputs[j], ggml_view_2d(ctx0, attn_in_pad16[j], n_embd, n_tokens, attn_in_pad16[j]->nb[1], 0));
+        }
+    }
+    auto mm = [&](ggml_tensor * w, int j) {
+        ggml_tensor * res = mm_f16(w, inputs16[j]);
+        return res ? res : build_lora_mm(w, inputs[j]);
+    };
+
     // self-attention
     {
-        ggml_tensor * Qcur = build_lora_mm(layer.wq, inputs[0]);
-        ggml_tensor * Kcur = convolve(build_lora_mm(layer.wk, inputs[1]), layer.attn_k_conv,
-                is_swa ? nullptr : build_lora_mm(layer.attn_k_conv_proj, inputs[1]), state, history, recr, 0);
-        ggml_tensor * Vcur = convolve(build_lora_mm(layer.wv, inputs[2]), layer.attn_v_conv,
-                is_swa ? nullptr : build_lora_mm(layer.attn_v_conv_proj, inputs[2]), state, history, recr, n_embd_k_gqa);
-        ggml_tensor * Rcur = build_lora_mm(layer.attn_rel, inputs[0]);
+        ggml_tensor * Qcur = mm(layer.wq, 0);
+        ggml_tensor * Kcur = convolve(mm(layer.wk, 1), layer.attn_k_conv,
+                is_swa ? nullptr : mm(layer.attn_k_conv_proj, 1), state, history, recr, 0);
+        ggml_tensor * Vcur = convolve(mm(layer.wv, 2), layer.attn_v_conv,
+                is_swa ? nullptr : mm(layer.attn_v_conv_proj, 2), state, history, recr, n_embd_k_gqa);
+        ggml_tensor * Rcur = mm(layer.attn_rel, 0);
 
         Qcur = clip(ggml_reshape_3d(ctx0, Qcur, n_embd_head, n_head,    n_tokens), layer.attn_q_clip, hparams.f_qk_clip);
         Kcur = clip(ggml_reshape_3d(ctx0, Kcur, n_embd_head, n_head_kv, n_tokens), nullptr,           hparams.f_qk_clip);
@@ -405,7 +447,7 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
         cb(Vcur, "Vcur", il);
         cb(Rcur, "Rcur", il);
 
-        ggml_tensor * sinks = build_lora_mm(layer.attn_sink_proj, inputs[0]);
+        ggml_tensor * sinks = mm(layer.attn_sink_proj, 0);
 
         ggml_tensor * table = ggml_mul_mat(ctx0, ggml_pad(ctx0, layer.attn_rel_bias, 0, 1, 0, 0), Rcur);
 
@@ -418,8 +460,25 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
                 nullptr, nullptr, nullptr,
                 Qcur, Kcur, Vcur, table, sinks, 1.0f/sqrtf(n_embd_head), il);
 
-        cur = ggml_mul(ctx0, cur, ggml_sigmoid(ctx0, build_lora_mm(layer.wqkv_gate, inputs[0])));
-        cur = convolve(build_lora_mm(layer.wo, cur), layer.attn_post_conv, nullptr, state, history, recr, 2*n_embd_k_gqa);
+        cur = ggml_mul(ctx0, cur, ggml_sigmoid(ctx0, mm(layer.wqkv_gate, 0)));
+        // gfx1151 (HRX, 2026-12-03): this Q8_0 [3072,2304] GEMM at 4096 tokens took 2643-2724 us with a 12288-byte (3 x 4096) input row pitch
+        // and 2224-2331 us at 12544 bytes (test-backend-ops perf); in the model 3150 -> 2113 us per call. autofuse writes the padded rows. Remove when the GEMM is pitch-insensitive.
+        ggml_tensor * out = nullptr;
+        if (n_tokens >= kPadRowPitchMinTokens && prefers_padded_row_pitch(layer.wo)) {
+            if (inputs16[0]) {
+                if (!attn_o_pad16 || attn_o_pad16->ne[0] != cur->ne[0] + 64) {
+                    attn_o_pad16 = ggml_new_tensor_2d(ctx0, GGML_TYPE_F16, cur->ne[0] + 64, n_tokens);
+                }
+                out = mm_f16(layer.wo, ggml_cpy(ctx0, cur, ggml_view_2d(ctx0, attn_o_pad16, cur->ne[0], n_tokens, attn_o_pad16->nb[1], 0)));
+            }
+            if (!out) {
+                if (!attn_o_pad || attn_o_pad->ne[0] != cur->ne[0] + 64) {
+                    attn_o_pad = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, cur->ne[0] + 64, n_tokens);
+                }
+                cur = ggml_cpy(ctx0, cur, ggml_view_2d(ctx0, attn_o_pad, cur->ne[0], n_tokens, attn_o_pad->nb[1], 0));
+            }
+        }
+        cur = convolve(out ? out : build_lora_mm(layer.wo, cur), layer.attn_post_conv, nullptr, state, history, recr, 2*n_embd_k_gqa);
         cb(cur, "attn_out", il);
     }
 

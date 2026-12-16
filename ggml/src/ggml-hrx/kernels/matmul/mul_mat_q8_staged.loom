@@ -1,0 +1,27 @@
+target.decl @ggml_wave32
+
+kernel.def target(@ggml_wave32) export("ggml_q8_stage_f16") @ggml_q8_stage_f16(%vecs: index) {
+  %c1 = index.constant 1 : index
+  %c255 = index.constant 255 : index
+  %c256 = index.constant 256 : index
+  %rounded = index.add %vecs, %c255 : index
+  %groups = index.div %rounded, %c256 : index
+  kernel.launch.config workgroups(%groups, %c1, %c1) workgroup_size(%c256, %c1, %c1) : index
+} launch(%vecs: index, %src: buffer, %dst: buffer) {
+  %z = index.constant 0 : offset
+  %c256 = index.constant 256 : index
+  %g = kernel.workgroup.id<x> : index
+  %lid = kernel.workitem.id<x> : index
+  %i = index.madd %g, %c256, %lid : index
+  %valid = index.cmp ult, %i, %vecs : index
+  scf.if %valid {
+    %ii = index.assume %i [range(%i, 0, 2147483646), lt(%i, %vecs)] : index
+    %in = buffer.view %src[%z] : buffer -> view<[%vecs]x4xf32>
+    %out = buffer.view %dst[%z] : buffer -> view<[%vecs]x4xf16>
+    %c0 = index.constant 0 : index
+    %v = vector.load %in[%ii, %c0] : view<[%vecs]x4xf32> -> vector<4xf32>
+    %h = vector.fptrunc %v : vector<4xf32> to vector<4xf16>
+    vector.store %h, %out[%ii, %c0] : vector<4xf16>, view<[%vecs]x4xf16>
+  }
+  kernel.return
+}

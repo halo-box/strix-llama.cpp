@@ -2479,6 +2479,10 @@ struct llama_model_inkling2 : public llama_model_base {
         static constexpr int64_t kMixSplitMinTokens = 32;
         // mix_split's per-source norm of each finished block, built once per graph: a block is mixed again by every later layer
         std::unordered_map<const ggml_tensor *, ggml_tensor *> block_norms;
+        // from this many tokens the attention output rows get a padded pitch on PADDED_ROW_PITCH backends (see build_layer)
+        static constexpr int64_t kPadRowPitchMinTokens = 128;
+        // from this many tokens the dense projections may read F16 inputs on F16_ACTIVATIONS backends (see mm_f16)
+        static constexpr int64_t kF16InputMinTokens = 256;
         ggml_tensor * clip(ggml_tensor * cur, ggml_tensor * scale, float threshold);
         ggml_tensor * convolve(
                 ggml_tensor * cur,
@@ -2489,6 +2493,8 @@ struct llama_model_inkling2 : public llama_model_base {
                 llm_graph_input_rs * inp,
                 int64_t offset);
         ggml_tensor * control(ggml_tensor * cur, ggml_tensor * message, const loop_layer & loop, int ctrl);
+        // w x x16 if the backend of w takes this F16 input, else nullptr
+        ggml_tensor * mm_f16(ggml_tensor * w, ggml_tensor * x16);
 
     protected:
         // the helpers alone, a derived graph builds its own body
@@ -2507,6 +2513,9 @@ struct llama_model_inkling2 : public llama_model_base {
 
         ggml_tensor * inp_out_ids = nullptr;
         ggml_tensor * tau         = nullptr; // log-scaled positions
+        ggml_tensor * attn_o_pad  = nullptr; // input rows of the attention output projection with a padded pitch, shared by the layers
+        ggml_tensor * attn_o_pad16 = nullptr; // the same rows in F16
+        ggml_tensor * attn_in_pad16[3] = {}; // F16 Q, K and V inputs of the projections with a padded pitch, shared by the layers
     };
 
     std::unique_ptr<llm_graph_context> build_arch_graph(const llm_graph_params & params) const override;
@@ -2909,6 +2918,12 @@ struct llama_model_qwen4exp : public llama_model_base {
     std::map<const ggml_tensor *, ggml_tensor *> bf16_twins;
     std::vector<std::pair<ggml_context_ptr, ggml_backend_buffer_ptr>> bf16_twin_bufs;
 
+    // f32 twins of the f16 PLE conv weights, laid out [hc_dim, kern] so each tap is one contiguous row
+    void load_ple_conv_f32();
+    ggml_tensor * ple_conv_f32(const ggml_tensor * w) const;
+    std::map<const ggml_tensor *, ggml_tensor *> ple_conv_f32_twins;
+    std::vector<std::pair<ggml_context_ptr, ggml_backend_buffer_ptr>> ple_conv_f32_bufs;
+
     // the PLE rows of the batch gathered one ubatch ahead on a worker thread (LLAMA_PLE_ASYNC=0: page-cache advice only)
     void prefetch_begin(std::unique_ptr<llama_model_prefetch> & state, const llama_batch & batch, uint32_t n_ubatch) const override;
     void prefetch_end(llama_model_prefetch * state) const override;
@@ -3007,6 +3022,7 @@ struct llama_model_qwen4exp : public llama_model_base {
         // first node, so per-layer buffers would all stay resident (2.8 GB of Flash-Next's 5.3 GB compute buffer at ub 2048)
         ggml_tensor * hc_xn_pad_buf    = nullptr;
         ggml_tensor * gdn_norm_pad_buf = nullptr;
+        ggml_tensor * shexp_buf        = nullptr;
         ggml_tensor * pad_buf(ggml_tensor ** slot, int64_t ne0, int64_t ne1, const char * name);
 
         // one conv history per cache tensor: delta-net and PLE each have their own

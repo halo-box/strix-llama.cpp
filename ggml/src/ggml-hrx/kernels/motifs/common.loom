@@ -41,3 +41,40 @@ template.def<@ggml.mem.half_word> device @ggml_mem_half_word(%weight: buffer, %s
   %word = vector.bitcast %pair : vector<2xi16> to vector<1xi32>
   template.return %word : vector<1xi32>
 }
+
+// Halves of a weight from index. The caller makes sure that all of them are in the span. The bounds let the loads use 32-bit offsets.
+func.def inline @ggml_hrx_halves8_at(%weight: buffer, %w_span: index, %index: index) -> (vector<8xi16>) {
+  %c7 = index.constant 7 : index
+  %c0_offset = index.constant 0 : offset
+  %span8 = index.assume %w_span [range(%w_span, 8, 2147483647)] : index
+  %limit0 = index.sub %span8, %c7 : index
+  %index0 = index.assume %index [range(%index, 0, 2147483640)] : index
+  %at, %limit = index.assume %index0, %limit0 [lt(%index0, %limit0)] : index, index
+  %extent = index.add %limit, %c7 : index
+  %view = buffer.view %weight[%c0_offset] : buffer -> view<[%extent]xi16>
+  %values = vector.load %view[%at] : view<[%extent]xi16> -> vector<8xi16>
+  func.return %values : vector<8xi16>
+}
+
+func.def inline @ggml_hrx_halves4_at(%weight: buffer, %w_span: index, %index: index) -> (vector<4xi16>) {
+  %c3 = index.constant 3 : index
+  %c0_offset = index.constant 0 : offset
+  %span4 = index.assume %w_span [range(%w_span, 4, 2147483647)] : index
+  %limit0 = index.sub %span4, %c3 : index
+  %index0 = index.assume %index [range(%index, 0, 2147483640)] : index
+  %at, %limit = index.assume %index0, %limit0 [lt(%index0, %limit0)] : index, index
+  %extent = index.add %limit, %c3 : index
+  %view = buffer.view %weight[%c0_offset] : buffer -> view<[%extent]xi16>
+  %values = vector.load %view[%at] : view<[%extent]xi16> -> vector<4xi16>
+  func.return %values : vector<4xi16>
+}
+
+func.def inline @ggml_hrx_half_at(%weight: buffer, %w_span: index, %index: index) -> (i16) {
+  %c0_offset = index.constant 0 : offset
+  %span1 = index.assume %w_span [range(%w_span, 1, 2147483647)] : index
+  %index0 = index.assume %index [range(%index, 0, 2147483640)] : index
+  %at, %limit = index.assume %index0, %span1 [lt(%index0, %span1)] : index, index
+  %view = buffer.view %weight[%c0_offset] : buffer -> view<[%limit]xi16>
+  %value = view.load %view[%at] : view<[%limit]xi16> -> i16
+  func.return %value : i16
+}

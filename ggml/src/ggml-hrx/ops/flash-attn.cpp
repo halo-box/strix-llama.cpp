@@ -46,6 +46,11 @@ static bool ggml_hrx_fa_wide_rows(const ggml_tensor * op) {
            (ids && ggml_nbytes(ids) / sizeof(int32_t) >= INT_MAX);
 }
 
+static bool ggml_hrx_fa_selected(const ggml_tensor * op) {
+    const int32_t mode = ggml_get_op_params_i32(op, GGML_FLASH_ATTN_EXT_HRX_QSA_PARAM);
+    return mode == GGML_FLASH_ATTN_EXT_HRX_QSA_MARKER || mode == GGML_FLASH_ATTN_EXT_HRX_QSA_BITMAP_MARKER;
+}
+
 bool ggml_hrx_supports_flash_attn_ext(const ggml_hrx_device_context * dev, const ggml_tensor * op) {
     const ggml_tensor * q    = op->src[0];
     const ggml_tensor * k    = op->src[1];
@@ -90,6 +95,21 @@ bool ggml_hrx_supports_flash_attn_ext(const ggml_hrx_device_context * dev, const
     }
     if (q->ne[2] % k->ne[2] != 0 || q->ne[2] % v->ne[2] != 0 || q->ne[3] % k->ne[3] != 0 || q->ne[3] % v->ne[3] != 0) {
         return false;
+    }
+    if (ggml_hrx_fa_selected(op)) {
+        const ggml_tensor * ids = op->src[6];
+        if (std::strcmp(dev->arch->name, "gfx1151") != 0 || sinks || !mask || !ids ||
+            ggml_flash_attn_ext_has_indexed_bias(op) || ggml_hrx_fa_wide_rows(op) ||
+            ggml_get_op_params_i32(op, 4) != 0 || d_k != 256 || d_v != 256 ||
+            q->ne[2] / k->ne[2] != 8 || q->ne[3] != 1 || q->ne[1] < 127 || q->ne[1] > 32768 ||
+            n_kv < 2048 || n_kv > 65536 || n_kv % 256 != 0 || !ggml_hrx_flash_attn_ext_use_wmma(dev, k, v) ||
+            mask->ne[0] != n_kv || mask->ne[1] != q->ne[1] || mask->ne[2] != 1 || mask->ne[3] != 1 ||
+            !ggml_is_contiguous(mask) || ids->type != GGML_TYPE_I32 || ids->ne[0] < 1 || ids->ne[0] > 4096 ||
+            ids->ne[1] != q->ne[1] || ids->ne[2] != 1 || ids->ne[3] != 1 || !ggml_is_contiguous(ids) ||
+            (ggml_get_op_params_i32(op, GGML_FLASH_ATTN_EXT_HRX_QSA_PARAM) == GGML_FLASH_ATTN_EXT_HRX_QSA_BITMAP_MARKER &&
+             ids->ne[0] != n_kv/32)) {
+            return false;
+        }
     }
     if (q->nb[0] != sizeof(float) || k->nb[0] != sizeof(ggml_fp16_t) || v->nb[0] != sizeof(ggml_fp16_t)) {
         return false;
@@ -308,14 +328,38 @@ static int64_t ggml_hrx_flash_attn_ext_waves(const ggml_hrx_tune * tune, int64_t
     return n_sub >= tune->fa_mid_kv_subblocks ? 8 : 4;
 }
 
+// Recompute the split decision of the WMMA path so a fusion cannot plan a gated reduce that the run path declines.
+bool ggml_hrx_flash_attn_ext_gate_ok(const ggml_hrx_device_context * dev, const ggml_tensor * node) {
+    if (node == nullptr || node->op != GGML_OP_FLASH_ATTN_EXT) {
+        return false;
+    }
+    const ggml_tensor * q = node->src[0];
+    const ggml_tensor * k = node->src[1];
+    const ggml_tensor * v = node->src[2];
+    if (q == nullptr || k == nullptr || v == nullptr || k->ne[2] < 1 || !ggml_hrx_flash_attn_ext_use_wmma(dev, k, v) ||
+        ggml_hrx_flash_attn_ext_tile_ok(dev, node)) {
+        return false;
+    }
+    const ggml_hrx_tune * tune = dev->tune;
+    const int64_t n_q    = q->ne[1];
+    const int64_t n_kv   = k->ne[1];
+    const int64_t n_sub  = (n_kv + 15) / 16;
+    int64_t       chunk  = n_sub;
+    if (n_q <= tune->fa_small_batch) {
+        chunk = std::max(tune->fa_min_split_subblocks, (n_sub + tune->fa_max_splits - 1) / tune->fa_max_splits);
+    }
+    return (n_sub + chunk - 1) / chunk > 1;
+}
+
 // sub: see ggml_hrx_fa_bias_args. Only the WMMA kernel takes it. s_copy: the FA output shares memory with the SUB value s,
 // so some workgroups would write it while others still read s. The kernel then reads a copy of s in the scratch.
 static bool ggml_hrx_flash_attn_ext_run(ggml_backend_hrx_context * ctx, const ggml_tensor * node, const ggml_tensor * sub, bool s_copy,
-                                        const ggml_tensor * mm = nullptr) {
+                                        const ggml_tensor * mm = nullptr, const ggml_tensor * base_mask = nullptr,
+                                        const ggml_tensor * gate = nullptr, const ggml_tensor * gate_out = nullptr) {
     const ggml_tensor * q    = node->src[0];
     const ggml_tensor * k    = node->src[1];
     const ggml_tensor * v    = node->src[2];
-    const ggml_tensor * mask  = node->src[3];
+    const ggml_tensor * mask  = base_mask ? base_mask : node->src[3];
     const ggml_tensor * sinks = node->src[4];
 
     int64_t qs[GGML_MAX_DIMS];
@@ -387,24 +431,56 @@ static bool ggml_hrx_flash_attn_ext_run(ggml_backend_hrx_context * ctx, const gg
         const int64_t tqt = pf ? (16 + thg - 1) / thg : std::max<int64_t>(1, std::min<int64_t>(4, 8 / thg));
         // Toeplitz tiles get the bias from matrix products. Their LDS (1728 bytes a wave) fits 18 waves.
         const bool    toep      = use_range && bias.mm_on && thg * tqt <= 18;
+        // Inkling's 5120-cell SWA cache takes about 3.5 ms per mature call on gfx1151 with four query tiles and three heads per group.
+        const bool swa = strcmp(ctx->device->arch->name, "gfx1151") == 0 && use_range && bias.mm_on && bias.sub_on &&
+                         ggml_hrx_flash_attn_ext_vec_mask(node) && n_seq == 1 && m_ne3 == 1 && n_head == 24 && ratio == 3 &&
+                         bias.n_bins == 1025 && n_q >= 64 && n_kv % 64 == 0 && n_kv >= n_q + 1024 && n_kv <= 5120;
         const int64_t r_span    = use_range ? 36 * n_rowsb * n_words : 2;
         const ggml_tensor * cls = q;
         bool                cls_hit = false;
         if (use_range) {
             const int64_t key[12] = { (int64_t) (intptr_t) mask->data, (int64_t) (intptr_t) bias.indices->data, n_q, n_kv, m_ne2, m_ne3,
-                                      ms[1], ms[2], ms[3], bias.on ? bias.n_bins : 0, bias.i_s1, n_rowsb };
+                                      ms[1], ms[2], ms[3], bias.on ? bias.n_bins : 0, bias.i_s1, swa ? -n_rowsb : n_rowsb };
             const bool cache = ggml_hrx_fa_cls_static(mask) && (!bias.on || ggml_hrx_fa_cls_static(bias.indices));
-            ggml_hrx_fa_cls_slot * slot = ggml_hrx_fa_cls_get(ctx, key, cache, (size_t) r_span * sizeof(int32_t), cls_hit);
+            const int64_t swa_words = swa ? (n_q + 63) / 64 * (n_kv / 32 + 1) : 0;
+            ggml_hrx_fa_cls_slot * slot = ggml_hrx_fa_cls_get(ctx, key, cache, (size_t) (r_span + swa_words) * sizeof(int32_t), cls_hit);
             if (slot == nullptr) {
                 return false;
             }
             cls = &slot->tensor;
         }
-        // The copy of s follows the partial results in the scratch.
+        // Far keys (flash_attn_ext_far_f16.loom): the leading keys of a group of 128 queries that are plain for all its rows. The
+        // far kernel runs them after the tile kernel without mask and bias loads, and a combine kernel merges both into dst. Only with
+        // the long-KV tile config: the window layers of Inkling 2 (5120 keys) have no plain tiles.
+        const int64_t n_fgroups = (n_q + 127) / 128;
+        const bool    far = use_tile && use_range && bias.on && thg == 3 && ratio == 3 && n_seq == 1 && k->ne[3] == 1 && m_ne2 == 1 &&
+                            m_ne3 == 1 && n_q >= 128 && n_fgroups <= 1024 && n_head <= 192 && pf;
+        const int64_t f_ml   = 1024 + 2 * n_q * n_head;
+        const int64_t f_off  = (1024 + 4 * n_q * n_head + 63) / 64 * 64;
+        const int64_t f_span = f_off + r_span;
+        const ggml_tensor * fcls    = cls;
+        bool                fcls_hit = false;
+        if (far) {
+            if (f_span >= INT_MAX) {
+                return false;
+            }
+            const int64_t fkey[12] = { (int64_t) (intptr_t) mask->data, (int64_t) (intptr_t) bias.indices->data, n_q, n_kv, m_ne2, m_ne3,
+                                       ms[1], ms[2], ms[3], bias.n_bins + (n_head << 32), bias.i_s1, -n_rowsb - 1 };
+            const bool cache = ggml_hrx_fa_cls_static(mask) && ggml_hrx_fa_cls_static(bias.indices);
+            ggml_hrx_fa_cls_slot * slot = ggml_hrx_fa_cls_get(ctx, fkey, cache, (size_t) f_span * sizeof(int32_t), fcls_hit);
+            if (slot == nullptr) {
+                return false;
+            }
+            fcls = &slot->tensor;
+        }
+        // The copy of s follows the partial results in the scratch, the O of the far keys follows the copy of s.
         const size_t s_offset   = n_split > 1 ? ((size_t) part_span * sizeof(float) + 255) / 256 * 256 : 0;
         const size_t part_bytes = s_offset + (s_copy ? ggml_nbytes(bias.s) : 0);
-        if (n_split > 1 || s_copy) {
-            part = ggml_hrx_scratch(ctx, part_bytes);
+        const size_t fo_offset  = (part_bytes + 255) / 256 * 256;
+        const bool   use_part   = n_split > 1 || s_copy || far;
+        const size_t part_size  = far ? fo_offset + ggml_nbytes(node) : part_bytes;
+        if (use_part) {
+            part = ggml_hrx_scratch(ctx, part_size);
             if (part == nullptr) {
                 return false;
             }
@@ -418,9 +494,31 @@ static bool ggml_hrx_flash_attn_ext_run(ggml_backend_hrx_context * ctx, const gg
             std::vector<const ggml_tensor *> cls_writes = { cls };
             const std::vector<const ggml_tensor *> * old_writes = ctx->dispatch_writes;
             ctx->dispatch_writes = &cls_writes;
-            const bool ok = ggml_hrx_dispatch(ctx, ggml_hrx_get_kernel(ctx->device, rdesc), { n_rowsb, n_words },
+            bool ok = ggml_hrx_dispatch(ctx, ggml_hrx_get_kernel(ctx->device, rdesc), { n_rowsb, n_words },
                     { n_kv, n_q, m_ne2, ms[1], ms[2], ms[3], m_span, bias.i_s1, bias.i_span, bias.n_bins, n_rowsb, n_words, 0, r_span },
                     { mask, bias.indices, cls });
+            if (ok && swa) {
+                ggml_hrx_kernel_desc prep;
+                prep.file = "flash_attn/flash_attn_ext_swa_f16.loom";
+                prep.symbol = "ggml_flash_attn_ext_swa_prep";
+                prep.libs = { "flash_attn/flash_attn_ext_f32_f16_tile.loom" };
+                ok = ggml_hrx_dispatch(ctx, ggml_hrx_get_kernel(ctx->device, prep), { (n_q + 63) / 64 }, { n_q, n_kv, n_words, r_span }, { cls });
+            }
+            ctx->dispatch_writes = old_writes;
+            if (!ok) {
+                return false;
+            }
+        }
+        if (far && !fcls_hit) {
+            ggml_hrx_kernel_desc pdesc;
+            pdesc.file   = "flash_attn/flash_attn_ext_far_f16.loom";
+            pdesc.symbol = "ggml_flash_attn_ext_far_prep";
+            pdesc.config = { { "ggml.flash_attn.n_head", std::to_string(n_head) } };
+            std::vector<const ggml_tensor *> f_writes = { fcls };
+            const std::vector<const ggml_tensor *> * old_writes = ctx->dispatch_writes;
+            ctx->dispatch_writes = &f_writes;
+            const bool ok = ggml_hrx_dispatch(ctx, ggml_hrx_get_kernel(ctx->device, pdesc), { n_fgroups },
+                    { n_kv, n_q, n_qb, n_words, r_span, f_off, f_span }, { cls, fcls });
             ctx->dispatch_writes = old_writes;
             if (!ok) {
                 return false;
@@ -473,20 +571,76 @@ static bool ggml_hrx_flash_attn_ext_run(ggml_backend_hrx_context * ctx, const gg
                              { "ggml.flash_attn.mask", mask != nullptr ? "1" : "0" }, { "ggml.flash_attn.bias", bias.on ? "1" : "0" },
                              { "ggml.flash_attn.bias_sub", bias.sub_on ? "1" : "0" }, { "ggml.flash_attn.vec_mask", vec_mask ? "1" : "0" },
                              { "ggml.flash_attn.bias_mm", bias.mm_on ? "1" : "0" }, { "ggml.flash_attn.prefetch", pf ? "1" : "0" },
-                             { "ggml.flash_attn.toep", toep ? "1" : "0" }, { "ggml.flash_attn.head_first", head_first ? "1" : "0" } };
-            return ggml_hrx_dispatch(ctx, ggml_hrx_get_kernel(ctx->device, tdesc), { (n_q + 16 * tqt - 1) / (16 * tqt), n_head / thg, n_seq },
-                {
-                    n_q, n_head, n_kv, ratio, n_seq / k->ne[3],
-                    qs[1], qs[2], qs[3], (int64_t) (ggml_nbytes(q) / 4),
-                    ks[1], ks[2], ks[3], vs[1], vs[2], vs[3],
-                    m_ne2, m_ne3, ms[1], ms[2], ms[3], m_span,
-                    ggml_nelements(node), (int64_t) scale_bits,
-                    sinks != nullptr ? 1 : 0, sinks != nullptr ? sinks->ne[0] : 1,
-                    bias.n_bins, bias.i_s1, bias.t_span, bias.i_span,
-                    bias.s_s1, bias.s_s2, bias.s_span, use_range ? 1 : 0, 0, r_span, n_qb, n_rowsb, n_words,
-                    bias.w_s1, bias.r_s1, bias.r_s2, bias.r_span,
-                },
-                { q, k, v, mask != nullptr ? mask : q, sinks != nullptr ? sinks : q, node, cls, bias.table, bias.indices, bias.s, bias.r });
+                             { "ggml.flash_attn.toep", toep ? "1" : "0" }, { "ggml.flash_attn.head_first", head_first ? "1" : "0" },
+                             { "ggml.flash_attn.far", far ? "1" : "0" } };
+            if (swa) {
+                tdesc.libs = { tdesc.file };
+                tdesc.file = "flash_attn/flash_attn_ext_swa_f16.loom";
+                tdesc.symbol = "ggml_flash_attn_ext_swa_f16";
+                tdesc.config = { { "ggml.flash_attn.swa_regular", "1" } };
+            }
+            const int64_t query_tiles = swa ? 4 : tqt;
+            std::vector<const ggml_tensor *> t_writes = writes;
+            const std::vector<const ggml_tensor *> * old_writes = ctx->dispatch_writes;
+            if (far) {
+                t_writes.push_back(fcls);
+                ctx->dispatch_writes = &t_writes;
+            }
+            auto dispatch_tile = [&]() {
+                return ggml_hrx_dispatch(ctx, ggml_hrx_get_kernel(ctx->device, tdesc), { (n_q + 16 * query_tiles - 1) / (16 * query_tiles), n_head / thg, n_seq },
+                    {
+                        n_q, n_head, n_kv, ratio, n_seq / k->ne[3],
+                        qs[1], qs[2], qs[3], (int64_t) (ggml_nbytes(q) / 4),
+                        ks[1], ks[2], ks[3], vs[1], vs[2], vs[3],
+                        m_ne2, m_ne3, ms[1], ms[2], ms[3], m_span,
+                        ggml_nelements(node), (int64_t) scale_bits,
+                        sinks != nullptr ? 1 : 0, sinks != nullptr ? sinks->ne[0] : 1,
+                        bias.n_bins, bias.i_s1, bias.t_span, bias.i_span,
+                        bias.s_s1, bias.s_s2, bias.s_span, use_range ? 1 : 0, far ? f_off : 0, r_span, n_qb, n_rowsb, n_words,
+                        bias.w_s1, bias.r_s1, bias.r_s2, bias.r_span,
+                    },
+                    { q, k, v, mask != nullptr ? mask : q, sinks != nullptr ? sinks : q, node, fcls, bias.table, bias.indices, bias.s, bias.r });
+            };
+            bool t_ok = dispatch_tile();
+            if (t_ok && swa) {
+                tdesc.config = { { "ggml.flash_attn.swa_regular", "0" } };
+                t_ok = dispatch_tile();
+            }
+            if (!t_ok || !far) {
+                ctx->dispatch_writes = old_writes;
+                return t_ok;
+            }
+            // The O of the far keys in the scratch, in the layout of dst.
+            ggml_tensor fo = *node;
+            fo.op       = GGML_OP_NONE;
+            fo.view_src = nullptr;
+            fo.view_offs = 0;
+            fo.buffer   = part->buffer;
+            fo.data     = (char *) part->data + fo_offset;
+            for (int s = 0; s < GGML_MAX_SRC; ++s) {
+                fo.src[s] = nullptr;
+            }
+            std::vector<const ggml_tensor *> f_writes = { &fo, fcls };
+            ctx->dispatch_writes = &f_writes;
+            ggml_hrx_kernel_desc fdesc;
+            fdesc.file   = "flash_attn/flash_attn_ext_far_f16.loom";
+            fdesc.symbol = "ggml_flash_attn_ext_far_f16";
+            fdesc.config = { { "ggml.flash_attn.n_head", std::to_string(n_head) } };
+            bool f_ok = ggml_hrx_dispatch(ctx, ggml_hrx_get_kernel(ctx->device, fdesc), { n_fgroups, k->ne[2] },
+                { n_fgroups, n_head, qs[1], qs[2], (int64_t) (ggml_nbytes(q) / 4), ks[1], ks[2], vs[1], vs[2], f_ml, (int64_t) scale_bits, f_span },
+                { q, k, v, &fo, fcls });
+            if (f_ok) {
+                std::vector<const ggml_tensor *> c_writes = { node };
+                ctx->dispatch_writes = &c_writes;
+                ggml_hrx_kernel_desc cdesc;
+                cdesc.file   = "flash_attn/flash_attn_ext_far_f16.loom";
+                cdesc.symbol = "ggml_flash_attn_ext_far_combine";
+                cdesc.config = { { "ggml.flash_attn.n_head", std::to_string(n_head) } };
+                f_ok = ggml_hrx_dispatch(ctx, ggml_hrx_get_kernel(ctx->device, cdesc), { (n_q * n_head + 7) / 8 },
+                    { n_q * n_head, n_head, ggml_nelements(node), ggml_nelements(&fo), f_ml, f_span }, { node, &fo, fcls });
+            }
+            ctx->dispatch_writes = old_writes;
+            return f_ok;
         }
         if (bias.mm_on) {
             return false;
@@ -501,9 +655,149 @@ static bool ggml_hrx_flash_attn_ext_run(ggml_backend_hrx_context * ctx, const gg
         // the KV cache layout (8 KV heads next to each other), 2048 queries, 34816 keys: 1080 ms with the tiles fastest, 105 ms.
         const bool group_major = n_x <= (int64_t) ctx->device->arch->max_workgroups_yz;
         const bool wide = ggml_hrx_fa_wide_rows(node);
+        const int64_t sparse_words = (n_sub + 31) / 32;
+        const int64_t sparse_span = n_x * sparse_words;
+        const int64_t row_words = n_kv / 32;
+        const int64_t row_span = n_q * row_words;
+        ggml_tensor tiles = {}, rows = {}, packed_v = {};
+        const bool pack_v = base_mask && v->ne[2] == k->ne[2] && v->ne[2] <= 16 && v->ne[3] == 1 &&
+                            vs[1] > 0 && vs[1] <= 16777216 && vs[2] >= 0 && vs[2] <= 16777216 &&
+                            (n_kv - 1) * vs[1] + (v->ne[2] - 1) * vs[2] + 255 <= INT_MAX;
+        const size_t v_bytes = pack_v ? (size_t) n_kv * 256 * v->ne[2] * sizeof(ggml_fp16_t) : 0;
+        if (base_mask) {
+            const size_t tile_bytes = (size_t) sparse_span * sizeof(int32_t);
+            const size_t rows_offset = (tile_bytes + 255) / 256 * 256;
+            const bool bitmap_input = ggml_get_op_params_i32(node, GGML_FLASH_ATTN_EXT_HRX_QSA_PARAM) ==
+                                      GGML_FLASH_ATTN_EXT_HRX_QSA_BITMAP_MARKER;
+            const size_t row_bytes = bitmap_input ? 0 : (size_t) row_span * sizeof(int32_t);
+            const size_t v_offset = (rows_offset + row_bytes + 255) / 256 * 256;
+            // Groups of 4 queries share the K/V loads of the union of their selected 4-key blocks (flash_attn_ext_qsa_quad.loom).
+            // gfx1151, 4096 queries at 32768 keys with recorded Qwen4 selections: 60.6 ms against 22.9 ms; llama-bench pp28672
+            // ub4096: 1724 against 2018 tok/s. The rank bitmap has no bits of masked keys, so these kernels do not read the mask.
+            const int64_t n_quads = (n_q + 3) / 4;
+            const bool quad = !bias.on && !sinks &&
+                              v->ne[2] == k->ne[2] && v->ne[3] == 1 && vs[1] > 0 && vs[1] <= 16777216 && vs[1] % 8 == 0 &&
+                              vs[2] >= 0 && vs[2] <= 16777216 && vs[2] % 8 == 0 && (n_kv - 1) * vs[1] + (v->ne[2] - 1) * vs[2] + 255 <= INT_MAX &&
+                              ratio == 8 && n_head <= 128 && k->ne[2] <= 16 && n_seq == 1 && n_q <= 32768 && n_kv % 256 == 0 &&
+                              ks[1] % 16 == 0 && ks[2] % 16 == 0 && ks[1] >= 256 && ks[1] <= 16777216;
+            // Entries of a quad: one block per selected key at most (the rank bitmap keeps 2051 keys a query) and the pads.
+            const int64_t q_keys = bitmap_input ? 2051 : node->src[6]->ne[0];
+            const int64_t u_cap = (4 * q_keys + 3 + 3) / 4 * 4;
+            const size_t v4_bytes = (size_t) n_kv * 256 * v->ne[2] * sizeof(ggml_fp16_t);
+            const size_t u_offset = (v_offset + v4_bytes + 255) / 256 * 256;
+            const size_t u_bytes = quad ? (size_t) n_quads * (u_cap + 4) * sizeof(int32_t) : 0;
+            // The work area follows the partial results in the scratch.
+            const size_t work_offset = use_part ? (part_size + 255) / 256 * 256 : 0;
+            const ggml_tensor * scratch = ggml_hrx_scratch(ctx, work_offset + (quad ? u_offset + u_bytes : pack_v ? v_offset + v_bytes : rows_offset + row_bytes));
+            if (scratch == nullptr) {
+                return false;
+            }
+            ggml_tensor work = *scratch;
+            work.data = (char *) scratch->data + work_offset;
+            tiles = work;
+            tiles.ne[0] = tiles.nb[1] = tiles.nb[2] = tiles.nb[3] = tile_bytes;
+            rows = work;
+            rows.data = (char *) work.data + rows_offset;
+            rows.ne[0] = rows.nb[1] = rows.nb[2] = rows.nb[3] = row_bytes;
+            if (bitmap_input) {
+                rows = *node->src[6];
+            }
+            ggml_hrx_kernel_desc bdesc;
+            bdesc.file = "flash_attn/flash_attn_ext_qsa_selected_bitmaps.loom";
+            bdesc.symbol = "ggml_qsa_selected_bitmaps";
+            std::vector<const ggml_tensor *> writes_maps = { &tiles };
+            if (!bitmap_input) {
+                writes_maps.push_back(&rows);
+            }
+            const auto * old_writes = ctx->dispatch_writes;
+            ctx->dispatch_writes = &writes_maps;
+            const ggml_tensor * ids = node->src[6];
+            bool ok;
+            if (bitmap_input && quad) {
+                ok = true;
+            } else if (bitmap_input) {
+                bdesc.file = "flash_attn/flash_attn_ext_qsa_bitmap_tiles.loom";
+                bdesc.symbol = "ggml_qsa_bitmap_tiles";
+                ok = ggml_hrx_dispatch(ctx, ggml_hrx_get_kernel(ctx->device, bdesc), { n_x },
+                    { n_q, n_kv, row_words, sparse_words, row_span, sparse_span }, { ids, &tiles });
+            } else {
+                ok = ggml_hrx_dispatch(ctx, ggml_hrx_get_kernel(ctx->device, bdesc), { n_x },
+                    { n_q, n_kv, ids->ne[0], row_words, sparse_words, row_span, sparse_span },
+                    { mask, ids, &rows, &tiles });
+            }
+            ctx->dispatch_writes = old_writes;
+            if (!ok) {
+                return false;
+            }
+            if (pack_v && !quad) {
+                packed_v = work;
+                packed_v.data = (char *) work.data + v_offset;
+                packed_v.ne[0] = packed_v.nb[1] = packed_v.nb[2] = packed_v.nb[3] = v_bytes;
+                ggml_hrx_kernel_desc pdesc;
+                pdesc.file = "flash_attn/flash_attn_qsa_pack_v.loom";
+                pdesc.symbol = "ggml_flash_attn_qsa_pack_v";
+                const std::vector<const ggml_tensor *> writes_v = { &packed_v };
+                ctx->dispatch_writes = &writes_v;
+                const bool packed = ggml_hrx_dispatch(ctx, ggml_hrx_get_kernel(ctx->device, pdesc),
+                        { n_kv / 16, 4, v->ne[2] }, { n_kv, v->ne[2], vs[1], vs[2] }, { v, &packed_v });
+                ctx->dispatch_writes = old_writes;
+                if (!packed) {
+                    return false;
+                }
+            }
+            if (quad) {
+                ggml_tensor u = work;
+                u.data = (char *) work.data + u_offset;
+                u.ne[0] = u.nb[1] = u.nb[2] = u.nb[3] = u_bytes;
+                const int64_t u_span = n_quads * (u_cap + 4);
+                ggml_tensor v4 = work;
+                v4.data = (char *) work.data + v_offset;
+                v4.ne[0] = v4.nb[1] = v4.nb[2] = v4.nb[3] = v4_bytes;
+                ggml_hrx_kernel_desc pdesc;
+                pdesc.file = "flash_attn/flash_attn_ext_qsa_quad.loom";
+                pdesc.symbol = "ggml_qsa_quad_pack_v";
+                const std::vector<const ggml_tensor *> writes_v4 = { &v4 };
+                ctx->dispatch_writes = &writes_v4;
+                bool q_ok = ggml_hrx_dispatch(ctx, ggml_hrx_get_kernel(ctx->device, pdesc),
+                        { n_kv / 16, 4, v->ne[2] }, { n_kv, v->ne[2], vs[1], vs[2] }, { v, &v4 });
+                ggml_hrx_kernel_desc udesc;
+                udesc.file = "flash_attn/flash_attn_ext_qsa_quad.loom";
+                udesc.symbol = "ggml_qsa_quad_union";
+                const std::vector<const ggml_tensor *> writes_u = { &u };
+                ctx->dispatch_writes = &writes_u;
+                q_ok = q_ok && ggml_hrx_dispatch(ctx, ggml_hrx_get_kernel(ctx->device, udesc), { n_quads },
+                        { n_q, row_words, row_span, n_quads, u_cap, u_span }, { &rows, &u });
+                ctx->dispatch_writes = old_writes;
+                if (q_ok) {
+                    const ggml_tensor * vsrc = &v4;
+                    const int64_t v_head = n_kv * 256;
+                    ggml_hrx_kernel_desc qdesc;
+                    qdesc.file = "flash_attn/flash_attn_ext_qsa_quad.loom";
+                    qdesc.symbol = "ggml_flash_attn_ext_qsa_quad";
+                    q_ok = ggml_hrx_dispatch(ctx, ggml_hrx_get_kernel(ctx->device, qdesc), { k->ne[2], n_quads },
+                        { n_q, n_head, n_kv, qs[1], qs[2], (int64_t) (ggml_nbytes(q) / 4), ks[1], ks[2], v_head,
+                          ggml_nelements(node), n_quads, u_cap, u_span, (int64_t) scale_bits },
+                        { q, k, vsrc, &u, node });
+                }
+                return q_ok;
+            }
+            desc.file = "flash_attn/flash_attn_ext_qsa_selected_wmma.loom";
+            desc.symbol = "ggml_flash_attn_ext_qsa_selected_wmma";
+        }
+        const ggml_tensor * value_source = pack_v ? &packed_v : v;
+
         auto get_kernel = [&](int64_t count) {
             desc.config = { { "ggml.flash_attn.waves", std::to_string(count) }, { "ggml.flash_attn.bias", bias.on ? "1" : "0" },
                             { "ggml.flash_attn.wide_rows", wide ? "1" : "0" }, { "ggml.flash_attn.group_major", group_major ? "1" : "0" }, { "ggml.flash_attn.bias_sub", bias.sub_on ? "1" : "0" } };
+            if (base_mask) {
+                const bool pair_pv = hg == 8 && v->ne[0] == 256;
+                desc.config.push_back({ "ggml.flash_attn.qsa_pair_pv_enable", pair_pv ? "1" : "0" });
+                desc.config.push_back({ "ggml.flash_attn.qsa_pack_v", pack_v ? "1" : "0" });
+                desc.config.push_back({ "ggml.flash_attn.qsa_k256", "0" });
+            } else {
+                desc.config.push_back({ "ggml.flash_attn.qsa_narrow_fixed", "0" });
+                desc.config.push_back({ "ggml.flash_attn.qsa_narrow_packed_v", "0" });
+            }
             return ggml_hrx_get_kernel(ctx->device, desc);
         };
         ggml_hrx_kernel * kernel = get_kernel(waves);
@@ -512,29 +806,46 @@ static bool ggml_hrx_flash_attn_ext_run(ggml_backend_hrx_context * ctx, const gg
         if (kernel == nullptr && waves == 16) {
             kernel = get_kernel(8);
         }
-        if (!ggml_hrx_dispatch(ctx, kernel, { n_x, n_head / hg, n_seq * n_split },
-                {
+        std::vector<int64_t> scalars = {
                     n_q, n_head, k->ne[0], v->ne[0], n_kv, hg, ratio, n_seq / k->ne[3],
                     qs[1], qs[2], qs[3], (int64_t) (ggml_nbytes(q) / 4),
-                    ks[1], ks[2], ks[3], vs[1], vs[2], vs[3],
+                    ks[1], ks[2], ks[3], pack_v ? 256 : vs[1], pack_v ? n_kv * 256 : vs[2], pack_v ? 0 : vs[3],
                     mask != nullptr ? 1 : 0, m_ne2, m_ne3, wide ? 0 : ms[1], wide ? 0 : ms[2], wide ? 0 : ms[3], wide ? n_kv : m_span,
                     ggml_nelements(node), (int64_t) scale_bits, n_split, chunk, part_span,
                     sinks != nullptr ? 1 : 0, sinks != nullptr ? sinks->ne[0] : 1,
                     bias.n_bins, bias.i_s1, bias.t_span, wide && bias.on ? n_kv : bias.i_span,
                     bias.s_s1, bias.s_s2, bias.s_span,
-                },
-                { q, k, v, mask != nullptr ? mask : q, sinks != nullptr ? sinks : q, node, part, bias.table, bias.indices, bias.s })) {
+        };
+        std::vector<const ggml_tensor *> buffers = { q, k, value_source, mask != nullptr ? mask : q, sinks != nullptr ? sinks : q,
+                                                    node, part, bias.table, bias.indices, bias.s };
+        if (base_mask) {
+            scalars.push_back(sparse_span);
+            buffers.push_back(&tiles);
+            scalars.push_back(row_span);
+            buffers.push_back(&rows);
+        }
+        if (!ggml_hrx_dispatch(ctx, kernel, { n_x, n_head / hg, n_seq * n_split }, scalars, buffers)) {
             return false;
         }
         if (n_split == 1) {
             return true;
         }
 
+        const int64_t n_rows = ggml_nelements(node) / v->ne[0];
+        if (gate != nullptr && gate_out != nullptr) {
+            ggml_hrx_kernel_desc gdesc;
+            gdesc.file   = "flash_attn/flash_attn_ext_reduce_f32.loom";
+            gdesc.symbol = "ggml_flash_attn_ext_reduce_gate_f32";
+            ggml_hrx_kernel * gated = ggml_hrx_get_kernel(ctx->device, gdesc);
+            const int64_t gate_s1 = (int64_t) (gate->nb[1] / sizeof(float));
+            return ggml_hrx_dispatch(ctx, gated, { n_rows },
+                { n_split, v->ne[0], ggml_nelements(node), part_span, gate_s1 }, { part, gate_out, gate });
+        }
         ggml_hrx_kernel_desc rdesc;
         rdesc.file   = "flash_attn/flash_attn_ext_reduce_f32.loom";
         rdesc.symbol = "ggml_flash_attn_ext_reduce_f32";
         ggml_hrx_kernel * reduce = ggml_hrx_get_kernel(ctx->device, rdesc);
-        return ggml_hrx_dispatch(ctx, reduce, { ggml_nelements(node) / v->ne[0] },
+        return ggml_hrx_dispatch(ctx, reduce, { n_rows },
             { n_split, v->ne[0], ggml_nelements(node), part_span }, { part, node });
     }
 
@@ -566,8 +877,25 @@ static bool ggml_hrx_flash_attn_ext_run(ggml_backend_hrx_context * ctx, const gg
         { q, k, v, mask != nullptr ? mask : q, sinks != nullptr ? sinks : q, node, bias.table, bias.indices });
 }
 
+bool ggml_hrx_flash_attn_ext_run_gated(ggml_backend_hrx_context * ctx, const ggml_tensor * node,
+                                       const ggml_tensor * gate, const ggml_tensor * out) {
+    const ggml_tensor * old_node = ctx->cur_node;
+    const std::vector<const ggml_tensor *> * old_writes = ctx->dispatch_writes;
+    const std::vector<const ggml_tensor *> writes = { out };
+    ctx->cur_node = node;
+    ctx->dispatch_writes = &writes;
+    const bool ok = ggml_hrx_flash_attn_ext_run(ctx, node, nullptr, false, nullptr, nullptr, gate, out);
+    ctx->cur_node = old_node;
+    ctx->dispatch_writes = old_writes;
+    return ok;
+}
+
 bool ggml_hrx_op_flash_attn_ext(ggml_backend_hrx_context * ctx, const ggml_tensor * node) {
-    return ggml_hrx_flash_attn_ext_run(ctx, node, nullptr, false);
+    const ggml_tensor * base = ggml_hrx_fa_selected(node) ? node->src[3] : nullptr;
+    if (base && (!ggml_hrx_supports_flash_attn_ext(ctx->device, node) || ggml_hrx_offset(base) % 8 != 0)) {
+        return false;
+    }
+    return ggml_hrx_flash_attn_ext_run(ctx, node, nullptr, false, nullptr, base);
 }
 
 // SUB(table, s) right before the FLASH_ATTN_EXT that takes it as the bias table, with s of shape [1, n_head, n_q]:

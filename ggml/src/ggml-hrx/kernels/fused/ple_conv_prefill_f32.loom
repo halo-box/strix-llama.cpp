@@ -1,0 +1,163 @@
+// Prefill PLE dilated depthwise conv for T >= P tokens, S = 1. It reads the two sources of the absorbed CONCAT
+// directly: past is [P, C] and cur is the [T, C] transposed view of the [C, T] input. One lane per (c, t):
+//   acc = x[t, c] * w[0, c]; for k = 1..kern-1: acc = acc + x[t + k * dil, c] * w[k, c]
+//   out[c, t] = hidden[c, t] + (gated[c, t] + siluf(acc))
+// with x[j, c] = past[j, c] for j < P, else cur[j - P, c]. Same scalar F32 ops in the same order as the
+// ple_conv_dilated_f32 decode kernel (no FMA). gated, hidden and out are contiguous [C, T]. Strides are in elements.
+// ggml_ple_conv_prefill_store writes the rolling state store[c * P + col] = cur[T - P + col, c] in a later dispatch.
+
+target.decl @ggml_wave64
+
+config.decl @ggml.elementwise.wg_size : %value: index where [range(%value, 64, 1024), multiple_of(%value, 64)]
+
+kernel.def target(@ggml_wave64) export("ggml_ple_conv_prefill_f32") @ggml_ple_conv_prefill_f32(%channels: index, %tokens: index) {
+  %one = index.constant 1 : index
+  %wg_size = config.get @ggml.elementwise.wg_size : index
+  %round = index.sub %wg_size, %one : index
+  %n_round = index.add %channels, %round : index
+  %groups = index.div %n_round, %wg_size : index
+  kernel.launch.config workgroups(%groups, %tokens, %one) workgroup_size(%wg_size, %one, %one) : index
+} launch(%channels_in: index, %tokens_in: index, %p_in: index, %dil_in: index, %kern_in: index,
+         %ps0_in: index, %ps1_in: index, %p_span_in: index,
+         %cs0_in: index, %cs1_in: index, %c_span_in: index,
+         %ws0_in: index, %ws1_in: index, %w_span_in: index,
+         %g_span_in: index, %h_span_in: index, %o_span_in: index,
+         %past: buffer, %cur: buffer, %w: buffer, %gated: buffer, %hidden: buffer, %out: buffer) {
+  %channels = index.assume %channels_in [range(%channels_in, 4, 2147483647)] : index
+  %tokens = index.assume %tokens_in [range(%tokens_in, 1, 65535)] : index
+  %p = index.assume %p_in [range(%p_in, 1, 2147483647)] : index
+  %dil = index.assume %dil_in [range(%dil_in, 1, 8)] : index
+  %kern = index.assume %kern_in [range(%kern_in, 2, 8)] : index
+  %ps0 = index.assume %ps0_in [range(%ps0_in, 0, 2147483647)] : index
+  %ps1 = index.assume %ps1_in [range(%ps1_in, 0, 2147483647)] : index
+  %p_span = index.assume %p_span_in [range(%p_span_in, 4, 2147483647)] : index
+  %cs0 = index.assume %cs0_in [range(%cs0_in, 0, 2147483647)] : index
+  %cs1 = index.assume %cs1_in [range(%cs1_in, 0, 2147483647)] : index
+  %c_span = index.assume %c_span_in [range(%c_span_in, 4, 2147483647)] : index
+  %ws0 = index.assume %ws0_in [range(%ws0_in, 0, 2147483647)] : index
+  %ws1 = index.assume %ws1_in [range(%ws1_in, 0, 2147483647)] : index
+  %w_span = index.assume %w_span_in [range(%w_span_in, 4, 2147483647)] : index
+  %g_span = index.assume %g_span_in [range(%g_span_in, 4, 2147483647)] : index
+  %h_span = index.assume %h_span_in [range(%h_span_in, 4, 2147483647)] : index
+  %o_span = index.assume %o_span_in [range(%o_span_in, 4, 2147483647)] : index
+  %wg_size = config.get @ggml.elementwise.wg_size : index
+  %c1 = index.constant 1 : index
+  %zero = index.constant 0 : offset
+  %past_view = buffer.view %past[%zero] : buffer -> view<[%p_span]xf32>
+  %cur_view = buffer.view %cur[%zero] : buffer -> view<[%c_span]xf32>
+  %w_view = buffer.view %w[%zero] : buffer -> view<[%w_span]xf32>
+  %g_view = buffer.view %gated[%zero] : buffer -> view<[%g_span]xf32>
+  %h_view = buffer.view %hidden[%zero] : buffer -> view<[%h_span]xf32>
+  %o_view = buffer.view %out[%zero] : buffer -> view<[%o_span]xf32>
+  %group = kernel.workgroup.id<x> : index
+  %t_raw = kernel.workgroup.id<y> : index
+  %t = index.assume %t_raw [range(%t_raw, 0, 65534)] : index
+  %item = kernel.workitem.id<x> : index
+  %base = index.mul %group, %wg_size : index
+  %ch_raw = index.add %base, %item : index
+  %ch = index.assume %ch_raw [range(%ch_raw, 0, 2147483646)] : index
+  %in_bounds = index.cmp ult, %ch, %channels : index
+  %t_in_past = index.cmp ult, %t, %p : index
+  scf.if %in_bounds {
+    // the first term is the sum itself
+    %x0 = scf.if %t_in_past -> (f32) {
+      %po0 = index.mul %t, %ps0 : index
+      %po = index.madd %ch, %ps1, %po0 : index
+      %poi = index.assume %po [range(%po, 0, 2147483640), lt(%po, %p_span)] : index
+      %pv = view.load %past_view[%poi] : view<[%p_span]xf32> -> f32
+      scf.yield %pv : f32
+    } else {
+      %tc = index.sub %t, %p : index
+      %co0 = index.mul %tc, %cs0 : index
+      %co = index.madd %ch, %cs1, %co0 : index
+      %coi = index.assume %co [range(%co, 0, 2147483640), lt(%co, %c_span)] : index
+      %cv = view.load %cur_view[%coi] : view<[%c_span]xf32> -> f32
+      scf.yield %cv : f32
+    }
+    %w0i = index.mul %ch, %ws0 : index
+    %w0ii = index.assume %w0i [range(%w0i, 0, 2147483640), lt(%w0i, %w_span)] : index
+    %wv0 = view.load %w_view[%w0ii] : view<[%w_span]xf32> -> f32
+    %pr0 = scalar.mulf %x0, %wv0 : f32
+    %acc = scf.for %k = [%c1 to %kern step %c1](%a = %pr0 : f32) -> (f32) {
+      %kd = index.mul %k, %dil : index
+      %j = index.add %t, %kd : index
+      %j_past = index.cmp ult, %j, %p : index
+      %xv = scf.if %j_past -> (f32) {
+        %po0 = index.mul %j, %ps0 : index
+        %po = index.madd %ch, %ps1, %po0 : index
+        %poi = index.assume %po [range(%po, 0, 2147483640), lt(%po, %p_span)] : index
+        %pv = view.load %past_view[%poi] : view<[%p_span]xf32> -> f32
+        scf.yield %pv : f32
+      } else {
+        %jc = index.sub %j, %p : index
+        %co0 = index.mul %jc, %cs0 : index
+        %co = index.madd %ch, %cs1, %co0 : index
+        %coi = index.assume %co [range(%co, 0, 2147483640), lt(%co, %c_span)] : index
+        %cv = view.load %cur_view[%coi] : view<[%c_span]xf32> -> f32
+        scf.yield %cv : f32
+      }
+      %wi0 = index.mul %k, %ws1 : index
+      %wi = index.madd %ch, %ws0, %wi0 : index
+      %wii = index.assume %wi [range(%wi, 0, 2147483640), lt(%wi, %w_span)] : index
+      %wv = view.load %w_view[%wii] : view<[%w_span]xf32> -> f32
+      %pr = scalar.mulf %xv, %wv : f32
+      %a_next = scalar.addf %a, %pr : f32
+      scf.yield %a_next : f32
+    }
+    %silu = scalar.siluf %acc : f32
+    %e = index.madd %t, %channels, %ch : index
+    %gi = index.assume %e [range(%e, 0, 2147483640), lt(%e, %g_span)] : index
+    %gv = view.load %g_view[%gi] : view<[%g_span]xf32> -> f32
+    %sum = scalar.addf %gv, %silu : f32
+    %hi = index.assume %e [range(%e, 0, 2147483640), lt(%e, %h_span)] : index
+    %hv = view.load %h_view[%hi] : view<[%h_span]xf32> -> f32
+    %y = scalar.addf %hv, %sum : f32
+    %oi = index.assume %e [range(%e, 0, 2147483640), lt(%e, %o_span)] : index
+    view.store %y, %o_view[%oi] : f32, view<[%o_span]xf32>
+  }
+  kernel.return
+}
+
+// store[c * P + col] = cur[T - P + col, c] for T >= P: the CPY of columns T..T+P-1 of the absorbed CONCAT.
+// It runs after ggml_ple_conv_prefill_f32, which can read past, so it can write over past.
+kernel.def target(@ggml_wave64) export("ggml_ple_conv_prefill_store") @ggml_ple_conv_prefill_store(%lanes: index) {
+  %one = index.constant 1 : index
+  %wg_size = config.get @ggml.elementwise.wg_size : index
+  %round = index.sub %wg_size, %one : index
+  %n_round = index.add %lanes, %round : index
+  %groups = index.div %n_round, %wg_size : index
+  kernel.launch.config workgroups(%groups, %one, %one) workgroup_size(%wg_size, %one, %one) : index
+} launch(%lanes_in: index, %tokens_in: index, %p_in: index, %cs0_in: index, %cs1_in: index, %c_span_in: index, %st_span_in: index,
+         %cur: buffer, %store: buffer) {
+  %lanes = index.assume %lanes_in [range(%lanes_in, 4, 2147483647)] : index
+  %tokens = index.assume %tokens_in [range(%tokens_in, 1, 65535)] : index
+  %p = index.assume %p_in [range(%p_in, 1, 65535)] : index
+  %cs0 = index.assume %cs0_in [range(%cs0_in, 0, 2147483647)] : index
+  %cs1 = index.assume %cs1_in [range(%cs1_in, 0, 2147483647)] : index
+  %c_span = index.assume %c_span_in [range(%c_span_in, 4, 2147483647)] : index
+  %st_span = index.assume %st_span_in [range(%st_span_in, 4, 2147483647)] : index
+  %wg_size = config.get @ggml.elementwise.wg_size : index
+  %zero = index.constant 0 : offset
+  %cur_view = buffer.view %cur[%zero] : buffer -> view<[%c_span]xf32>
+  %store_view = buffer.view %store[%zero] : buffer -> view<[%st_span]xf32>
+  %group = kernel.workgroup.id<x> : index
+  %item = kernel.workitem.id<x> : index
+  %base = index.mul %group, %wg_size : index
+  %j_raw = index.add %base, %item : index
+  %j = index.assume %j_raw [range(%j_raw, 0, 2147483646)] : index
+  %in_bounds = index.cmp ult, %j, %lanes : index
+  scf.if %in_bounds {
+    // lane j is store element j = c * P + col
+    %ch = index.div %j, %p : index
+    %col = index.rem %j, %p : index
+    %t0 = index.sub %tokens, %p : index
+    %tc = index.add %t0, %col : index
+    %co0 = index.mul %tc, %cs0 : index
+    %co = index.madd %ch, %cs1, %co0 : index
+    %coi = index.assume %co [range(%co, 0, 2147483640), lt(%co, %c_span)] : index
+    %cv = view.load %cur_view[%coi] : view<[%c_span]xf32> -> f32
+    %ji = index.assume %j [range(%j, 0, 2147483640), lt(%j, %st_span)] : index
+    view.store %cv, %store_view[%ji] : f32, view<[%st_span]xf32>
+  }
+  kernel.return
+}

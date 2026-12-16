@@ -1,0 +1,296 @@
+target.decl @ggml_wave32
+func.decl @ggml_hrx_mmbf_x8(%input: buffer, %x_span: index, %col_base: index, %k: index) -> (vector<8xf32>)
+template.decl @ggml.mma.k64_4x2(%x_stage: buffer, %w_stage: buffer, %col0: index, %row0: index, %acc00: vector<8xf32>, %acc01: vector<8xf32>, %acc10: vector<8xf32>, %acc11: vector<8xf32>, %acc20: vector<8xf32>, %acc21: vector<8xf32>, %acc30: vector<8xf32>, %acc31: vector<8xf32>) -> (vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>)
+template.decl @ggml.mma.zero_acc() -> (vector<8xf32>)
+func.decl @ggml_hrx_hc_param(%bits: index) -> (f32)
+func.decl @ggml_hrx_hc_load4(%buf: buffer, %span_in: index, %off_in: index, %f16: index) -> (vector<4xf32>)
+func.decl @ggml_hrx_hc_store4(%buf: buffer, %span_in: index, %off_in: index, %v: vector<4xf32>, %f16: index)
+func.decl @ggml_hrx_hc_sigmoid4(%v: vector<4xf32>) -> (vector<4xf32>)
+func.decl @ggml_hrx_mmq8_block_at(%weight: buffer, %w_span: index, %block_base: index) -> (i16, vector<8xi16>, vector<8xi16>)
+template.decl @ggml.q8_0.decode32_f16(%d_bits: i16, %q0: vector<8xi16>, %q1: vector<8xi16>) -> (vector<8xf16>, vector<8xf16>, vector<8xf16>, vector<8xf16>)
+
+config.decl @ggml.dsv4_hc.q8_input_f16 : %v: index where [range(%v, 0, 1)]
+config.decl @ggml.dsv4_hc.q8_tail : %v: index where [range(%v, 0, 1)]
+
+func.def inline @ggml_hrx_hc_q8_input8(%input: buffer, %span: index, %base: index, %k: index) -> (vector<8xf16>) {
+  %c0 = index.constant 0 : index
+  %cfg = config.get @ggml.dsv4_hc.q8_input_f16 : index
+  %is_f16 = index.cmp ne, %cfg, %c0 : index
+  %out = scf.if %is_f16 -> (vector<8xf16>) {
+    %zero = index.constant 0 : offset
+    %c7 = index.constant 7 : index
+    %c8 = index.constant 8 : index
+    %extent = index.assume %span [range(%span, 65536, 8388608)] : index
+    %limit = index.sub %extent, %c7 : index
+    %last = index.sub %extent, %c8 : index
+    %off = index.add %base, %k : index
+    %clamp_raw = index.min %off, %last : index
+    %clamp = index.assume %clamp_raw [range(%clamp_raw, 0, 8388600)] : index
+    %off_valid, %lim = index.assume %clamp, %limit [lt(%clamp, %limit)] : index, index
+    %elems = index.add %lim, %c7 : index
+    %view = buffer.view %input[%zero] : buffer -> view<[%elems]xf16>
+    %v = vector.load %view[%off_valid] : view<[%elems]xf16> -> vector<8xf16>
+    scf.yield %v : vector<8xf16>
+  } else {
+    %v = func.call @ggml_hrx_mmbf_x8(%input, %span, %base, %k) : (buffer, index, index, index) -> (vector<8xf32>)
+    %h = vector.fptrunc %v : vector<8xf32> to vector<8xf16>
+    scf.yield %h : vector<8xf16>
+  }
+  func.return %out : vector<8xf16>
+}
+
+// Each output keeps the stock K16 WMMA chain in increasing K order.
+func.def inline @ggml_hrx_hc_prefill_tile(%weight_noalias: buffer, %input_noalias: buffer, %w_stage: buffer, %x_stage: buffer, %k_size: index, %w_span: index, %x_span: index, %w_s1: index, %x_s1: index, %n_rows: index, %n_cols: index, %tile_row0: index, %tile_col0: index, %row_group_stride: index) -> (vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>) {
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c2 = index.constant 2 : index
+  %c8 = index.constant 8 : index
+  %c16 = index.constant 16 : index
+  %c24 = index.constant 24 : index
+  %c32 = index.constant 32 : index
+  %c64 = index.constant 64 : index
+  %c128 = index.constant 128 : index
+  %c0_offset = index.constant 0 : offset
+  %c17 = index.constant 17 : index
+  %c34 = index.constant 34 : index
+  %t0 = kernel.workitem.id<x> : index
+  %t = index.assume %t0 [range(%t0, 0, 255)] : index
+  %s0 = kernel.subgroup.id : index
+  %s = index.assume %s0 [range(%s0, 0, 7)] : index
+  %w_view = buffer.view %w_stage[%c0_offset] : buffer -> view<128x72xf16>
+  %x_view = buffer.view %x_stage[%c0_offset] : buffer -> view<128x72xf16>
+
+  // Two lanes for each weight row: one block each for each K step.
+  %w_local = index.div %t, %c2 : index
+  %w_part = index.rem %t, %c2 : index
+  %w_group = index.div %w_local, %c32 : index
+  %w_in_group = index.rem %w_local, %c32 : index
+  %w_group0 = index.madd %w_group, %row_group_stride, %tile_row0 : index
+  %w_row0 = index.add %w_group0, %w_in_group : index
+  %last_row = index.sub %n_rows, %c1 : index
+  %w_row = index.min %w_row0, %last_row : index
+  %w_base = index.mul %w_row, %w_s1 : index
+  %w_k0 = index.mul %w_part, %c32 : index
+  %w_k1 = index.add %w_k0, %c8 : index
+  %w_k2 = index.add %w_k0, %c16 : index
+  %w_k3 = index.add %w_k0, %c24 : index
+
+  // Two lanes for each input column: 32 values each for each K step. A column past the last one reads the last one.
+  %x_local = index.div %t, %c2 : index
+  %x_part = index.rem %t, %c2 : index
+  %x_col0 = index.add %tile_col0, %x_local : index
+  %last_col = index.sub %n_cols, %c1 : index
+  %x_col = index.min %x_col0, %last_col : index
+  %x_base = index.mul %x_col, %x_s1 : index
+  %x_k0 = index.mul %x_part, %c32 : index
+  %x_k1 = index.add %x_k0, %c8 : index
+  %x_k2 = index.add %x_k0, %c16 : index
+  %x_k3 = index.add %x_k0, %c24 : index
+
+  %sub_col_group = index.rem %s, %c2 : index
+  %sub_row_group = index.div %s, %c2 : index
+  %sub_col0 = index.mul %sub_col_group, %c64 : index
+  %sub_row0 = index.mul %sub_row_group, %c32 : index
+
+  %init = template.apply<@ggml.mma.zero_acc>() : () -> (vector<8xf32>)
+  %w_block = index.madd %w_part, %c17, %w_base : index
+  %dq, %q0, %q1 = func.call @ggml_hrx_mmq8_block_at(%weight_noalias, %w_span, %w_block) : (buffer, index, index) -> (i16, vector<8xi16>, vector<8xi16>)
+  %xh0_first = func.call @ggml_hrx_hc_q8_input8(%input_noalias, %x_span, %x_base, %x_k0) : (buffer, index, index, index) -> (vector<8xf16>)
+  %xh1_first = func.call @ggml_hrx_hc_q8_input8(%input_noalias, %x_span, %x_base, %x_k1) : (buffer, index, index, index) -> (vector<8xf16>)
+  %xh2_first = func.call @ggml_hrx_hc_q8_input8(%input_noalias, %x_span, %x_base, %x_k2) : (buffer, index, index, index) -> (vector<8xf16>)
+  %xh3_first = func.call @ggml_hrx_hc_q8_input8(%input_noalias, %x_span, %x_base, %x_k3) : (buffer, index, index, index) -> (vector<8xf16>)
+  %wh0_first, %wh1_first, %wh2_first, %wh3_first = template.apply<@ggml.q8_0.decode32_f16>(%dq, %q0, %q1) : (i16, vector<8xi16>, vector<8xi16>) -> (vector<8xf16>, vector<8xf16>, vector<8xf16>, vector<8xf16>)
+  %acc00, %acc01, %acc10, %acc11, %acc20, %acc21, %acc30, %acc31, %wh0_last, %wh1_last, %wh2_last, %wh3_last, %xh0_last, %xh1_last, %xh2_last, %xh3_last = scf.for %k0 = [%c0 to %k_size step %c64](%a00 = %init : vector<8xf32>, %a01 = %init : vector<8xf32>, %a10 = %init : vector<8xf32>, %a11 = %init : vector<8xf32>, %a20 = %init : vector<8xf32>, %a21 = %init : vector<8xf32>, %a30 = %init : vector<8xf32>, %a31 = %init : vector<8xf32>, %wh0 = %wh0_first : vector<8xf16>, %wh1 = %wh1_first : vector<8xf16>, %wh2 = %wh2_first : vector<8xf16>, %wh3 = %wh3_first : vector<8xf16>, %xh0 = %xh0_first : vector<8xf16>, %xh1 = %xh1_first : vector<8xf16>, %xh2 = %xh2_first : vector<8xf16>, %xh3 = %xh3_first : vector<8xf16>) -> (vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf16>, vector<8xf16>, vector<8xf16>, vector<8xf16>, vector<8xf16>, vector<8xf16>, vector<8xf16>, vector<8xf16>) {
+    vector.store %wh0, %w_view[%w_local, %w_k0] : vector<8xf16>, view<128x72xf16>
+    vector.store %wh1, %w_view[%w_local, %w_k1] : vector<8xf16>, view<128x72xf16>
+    vector.store %wh2, %w_view[%w_local, %w_k2] : vector<8xf16>, view<128x72xf16>
+    vector.store %wh3, %w_view[%w_local, %w_k3] : vector<8xf16>, view<128x72xf16>
+    vector.store %xh0, %x_view[%x_local, %x_k0] : vector<8xf16>, view<128x72xf16>
+    vector.store %xh1, %x_view[%x_local, %x_k1] : vector<8xf16>, view<128x72xf16>
+    vector.store %xh2, %x_view[%x_local, %x_k2] : vector<8xf16>, view<128x72xf16>
+    vector.store %xh3, %x_view[%x_local, %x_k3] : vector<8xf16>, view<128x72xf16>
+    kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+    %k_end = index.sub %k_size, %c64 : index
+    %k_next_raw = index.add %k0, %c64 : index
+    %k_next_safe = index.min %k_next_raw, %k_end : index
+    %k_next = index.assume %k_next_safe [range(%k_next_safe, 64, 192)] : index
+    %block_next = index.div %k_next, %c64 : index
+    %word_next = index.madd %block_next, %c34, %w_block : index
+    %x_k_next0 = index.add %k_next, %x_k0 : index
+    %x_k_next1 = index.add %k_next, %x_k1 : index
+    %x_k_next2 = index.add %k_next, %x_k2 : index
+    %x_k_next3 = index.add %k_next, %x_k3 : index
+    %ndq, %nq0, %nq1 = func.call @ggml_hrx_mmq8_block_at(%weight_noalias, %w_span, %word_next) : (buffer, index, index) -> (i16, vector<8xi16>, vector<8xi16>)
+    %xh0n = func.call @ggml_hrx_hc_q8_input8(%input_noalias, %x_span, %x_base, %x_k_next0) : (buffer, index, index, index) -> (vector<8xf16>)
+    %xh1n = func.call @ggml_hrx_hc_q8_input8(%input_noalias, %x_span, %x_base, %x_k_next1) : (buffer, index, index, index) -> (vector<8xf16>)
+    %xh2n = func.call @ggml_hrx_hc_q8_input8(%input_noalias, %x_span, %x_base, %x_k_next2) : (buffer, index, index, index) -> (vector<8xf16>)
+    %xh3n = func.call @ggml_hrx_hc_q8_input8(%input_noalias, %x_span, %x_base, %x_k_next3) : (buffer, index, index, index) -> (vector<8xf16>)
+    scf.schedule.fence
+    %n00, %n01, %n10, %n11, %n20, %n21, %n30, %n31 = template.apply<@ggml.mma.k64_4x2>(%x_stage, %w_stage, %sub_col0, %sub_row0, %a00, %a01, %a10, %a11, %a20, %a21, %a30, %a31) : (buffer, buffer, index, index, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>) -> (vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>)
+    scf.schedule.fence
+    %wh0n, %wh1n, %wh2n, %wh3n = template.apply<@ggml.q8_0.decode32_f16>(%ndq, %nq0, %nq1) : (i16, vector<8xi16>, vector<8xi16>) -> (vector<8xf16>, vector<8xf16>, vector<8xf16>, vector<8xf16>)
+    // The next K step overwrites the stages.
+    kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+    scf.yield %n00, %n01, %n10, %n11, %n20, %n21, %n30, %n31, %wh0n, %wh1n, %wh2n, %wh3n, %xh0n, %xh1n, %xh2n, %xh3n : vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf16>, vector<8xf16>, vector<8xf16>, vector<8xf16>, vector<8xf16>, vector<8xf16>, vector<8xf16>, vector<8xf16>
+  }
+
+  func.return %acc00, %acc01, %acc10, %acc11, %acc20, %acc21, %acc30, %acc31 : vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>
+}
+
+// Scatter one WMMA fragment into its 64-token panel, in token/stream/row order.
+func.def inline @ggml_hrx_hc_gate_stage(%stage: buffer, %col0: index, %row0: index, %acc: vector<8xf32>) {
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c2 = index.constant 2 : index
+  %c8 = index.constant 8 : index
+  %c16 = index.constant 16 : index
+  %zero = index.constant 0 : offset
+  %v = buffer.view %stage[%zero] : buffer -> view<64x64xf32>
+  %l = kernel.subgroup.lane.id : index
+  %lane = index.assume %l [range(%l, 0, 31)] : index
+  %lane_row = index.rem %lane, %c16 : index
+  %lane_col = index.div %lane, %c16 : index
+  %row = index.add %row0, %lane_row : index
+  %col = index.add %col0, %lane_col : index
+  scf.for %e = [%c0 to %c8 step %c1] unroll {
+    %t = index.madd %e, %c2, %col : index
+    %a = vector.extract %acc[%e] : vector<8xf32> -> f32
+    view.store %a, %v[%t, %row] : f32, view<64x64xf32>
+  }
+  func.return
+}
+
+func.def inline @ggml_hrx_hc_gate_panel(%stage: buffer, %sr0: index, %sr1: index, %acc00: vector<8xf32>, %acc01: vector<8xf32>, %acc10: vector<8xf32>, %acc11: vector<8xf32>, %acc20: vector<8xf32>, %acc21: vector<8xf32>, %acc30: vector<8xf32>, %acc31: vector<8xf32>) {
+  %c0 = index.constant 0 : index
+  %c16 = index.constant 16 : index
+  %c32 = index.constant 32 : index
+  %c48 = index.constant 48 : index
+  func.call @ggml_hrx_hc_gate_stage(%stage, %c0, %sr0, %acc00) : (buffer, index, index, vector<8xf32>) -> ()
+  func.call @ggml_hrx_hc_gate_stage(%stage, %c0, %sr1, %acc01) : (buffer, index, index, vector<8xf32>) -> ()
+  func.call @ggml_hrx_hc_gate_stage(%stage, %c16, %sr0, %acc10) : (buffer, index, index, vector<8xf32>) -> ()
+  func.call @ggml_hrx_hc_gate_stage(%stage, %c16, %sr1, %acc11) : (buffer, index, index, vector<8xf32>) -> ()
+  func.call @ggml_hrx_hc_gate_stage(%stage, %c32, %sr0, %acc20) : (buffer, index, index, vector<8xf32>) -> ()
+  func.call @ggml_hrx_hc_gate_stage(%stage, %c32, %sr1, %acc21) : (buffer, index, index, vector<8xf32>) -> ()
+  func.call @ggml_hrx_hc_gate_stage(%stage, %c48, %sr0, %acc30) : (buffer, index, index, vector<8xf32>) -> ()
+  func.call @ggml_hrx_hc_gate_stage(%stage, %c48, %sr1, %acc31) : (buffer, index, index, vector<8xf32>) -> ()
+  func.return
+}
+
+func.def inline @ggml_hrx_hc_mix_panel(%w_stage: buffer, %x_stage: buffer, %xp: buffer, %dst: buffer, %xs1: index, %xs2: index, %x_span: index, %ds1: index, %d_span: index, %embd0: index, %token0: index, %n_cols: index, %scale: f32) {
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c2 = index.constant 2 : index
+  %c3 = index.constant 3 : index
+  %c4 = index.constant 4 : index
+  %c8 = index.constant 8 : index
+  %c32 = index.constant 32 : index
+  %c256 = index.constant 256 : index
+  %tail = config.get @ggml.dsv4_hc.q8_tail : index
+  %full = index.cmp eq, %tail, %c0 : index
+  %zero = index.constant 0 : offset
+  %zero4 = vector.splatf 0.0 : vector<4xf32>
+  %scale4 = vector.splat %scale : vector<4xf32>
+  %w = buffer.view %w_stage[%zero] : buffer -> view<64x64xf32>
+  %x = buffer.view %x_stage[%zero] : buffer -> view<64x64xf32>
+  %t0 = kernel.workitem.id<x> : index
+  %tid = index.assume %t0 [range(%t0, 0, 255)] : index
+  scf.for %part = [%c0 to %c2 step %c1] unroll {
+    %i0 = index.madd %part, %c256, %tid : index
+    %i = index.assume %i0 [range(%i0, 0, 511)] : index
+    %col = index.div %i, %c8 : index
+    %row4 = index.rem %i, %c8 : index
+    %row = index.mul %row4, %c4 : index
+    %r1 = index.add %row, %c32 : index
+    %g0 = vector.load %w[%col, %row] : view<64x64xf32> -> vector<4xf32>
+    %g1 = vector.load %w[%col, %r1] : view<64x64xf32> -> vector<4xf32>
+    %g2 = vector.load %x[%col, %row] : view<64x64xf32> -> vector<4xf32>
+    %g3 = vector.load %x[%col, %r1] : view<64x64xf32> -> vector<4xf32>
+    %s0 = func.call @ggml_hrx_hc_sigmoid4(%g0) : (vector<4xf32>) -> (vector<4xf32>)
+    %s1 = func.call @ggml_hrx_hc_sigmoid4(%g1) : (vector<4xf32>) -> (vector<4xf32>)
+    %s2 = func.call @ggml_hrx_hc_sigmoid4(%g2) : (vector<4xf32>) -> (vector<4xf32>)
+    %s3 = func.call @ggml_hrx_hc_sigmoid4(%g3) : (vector<4xf32>) -> (vector<4xf32>)
+    %token = index.add %token0, %col : index
+    %in_range = index.cmp ult, %token, %n_cols : index
+    %live = scalar.ori %full, %in_range : i1
+    scf.if %live {
+      %embd = index.add %embd0, %row : index
+      %o0 = index.madd %token, %xs2, %embd : index
+      %o1 = index.madd %c1, %xs1, %o0 : index
+      %o2 = index.madd %c2, %xs1, %o0 : index
+      %o3 = index.madd %c3, %xs1, %o0 : index
+      %x0 = func.call @ggml_hrx_hc_load4(%xp, %x_span, %o0, %c0) : (buffer, index, index, index) -> (vector<4xf32>)
+      %x1 = func.call @ggml_hrx_hc_load4(%xp, %x_span, %o1, %c0) : (buffer, index, index, index) -> (vector<4xf32>)
+      %x2 = func.call @ggml_hrx_hc_load4(%xp, %x_span, %o2, %c0) : (buffer, index, index, index) -> (vector<4xf32>)
+      %x3 = func.call @ggml_hrx_hc_load4(%xp, %x_span, %o3, %c0) : (buffer, index, index, index) -> (vector<4xf32>)
+      %a0 = vector.fmaf %x0, %s0, %zero4 : vector<4xf32>
+      %a1 = vector.fmaf %x1, %s1, %a0 : vector<4xf32>
+      %a2 = vector.fmaf %x2, %s2, %a1 : vector<4xf32>
+      %a3 = vector.fmaf %x3, %s3, %a2 : vector<4xf32>
+      %y = vector.mulf %a3, %scale4 : vector<4xf32>
+      %off = index.madd %token, %ds1, %embd : index
+      func.call @ggml_hrx_hc_store4(%dst, %d_span, %off, %y, %c0) : (buffer, index, index, vector<4xf32>, index) -> ()
+    }
+  }
+  func.return
+}
+
+kernel.def target(@ggml_wave32) export("ggml_dsv4_hc_q8_prefill_up_mix") @ggml_dsv4_hc_q8_prefill_up_mix(%rows: index, %tokens: index) {
+  %one = index.constant 1 : index
+  %wg_size = index.constant 256 : index
+  %c32 = index.constant 32 : index
+  %c128 = index.constant 128 : index
+  %tiles_x = index.div %rows, %c32 : index
+  %c127 = index.constant 127 : index
+  %tail = config.get @ggml.dsv4_hc.q8_tail : index
+  %padding = index.mul %tail, %c127 : index
+  %tokens_up = index.add %tokens, %padding : index
+  %tiles_y = index.div %tokens_up, %c128 : index
+  kernel.launch.config workgroups(%tiles_x, %tiles_y, %one) workgroup_size(%wg_size, %one, %one) : index
+} launch(%k_size: index, %n_rows: index, %n_cols: index, %w_span: index, %x_span: index, %w_s1: index, %x_s1: index, %scale_bits: index, %xs1: index, %xs2: index, %xp_span: index, %pre_s1: index, %pre_span: index, %weight: buffer, %input: buffer, %xp: buffer, %dst: buffer) {
+  %c0 = index.constant 0 : index
+  %c2 = index.constant 2 : index
+  %c16 = index.constant 16 : index
+  %c32 = index.constant 32 : index
+  %c64 = index.constant 64 : index
+  %c128 = index.constant 128 : index
+  %s0 = kernel.subgroup.id : index
+  %s = index.assume %s0 [range(%s0, 0, 7)] : index
+  %tile_x = kernel.workgroup.id<x> : index
+  %tile_y = kernel.workgroup.id<y> : index
+  %row0 = index.mul %tile_x, %c32 : index
+  %col0 = index.mul %tile_y, %c128 : index
+  %lds_bytes = index.constant 18432 : offset
+  %w_stage = buffer.alloca<workgroup> align(16) %lds_bytes : buffer
+  %x_stage = buffer.alloca<workgroup> align(16) %lds_bytes : buffer
+  %wc, %xc, %px, %dc = buffer.assume.noalias %weight, %input, %xp, %dst : buffer, buffer, buffer, buffer
+  %rows = index.assume %n_rows [range(%n_rows, 8192, 8192)] : index
+  %c4 = index.constant 4 : index
+  %embd = index.div %rows, %c4 : index
+  %k_fixed = index.assume %k_size [range(%k_size, 256, 256)] : index
+  %acc00, %acc01, %acc10, %acc11, %acc20, %acc21, %acc30, %acc31 = func.call @ggml_hrx_hc_prefill_tile(%wc, %xc, %w_stage, %x_stage, %k_fixed, %w_span, %x_span, %w_s1, %x_s1, %n_rows, %n_cols, %row0, %col0, %embd) : (buffer, buffer, buffer, buffer, index, index, index, index, index, index, index, index, index, index) -> (vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>)
+  %scale = func.call @ggml_hrx_hc_param(%scale_bits) : (index) -> (f32)
+  %sub_col = index.rem %s, %c2 : index
+  // Reuse the two operand stages for the gates, two streams per stage.
+  %sub_row = index.div %s, %c2 : index
+  %stage_half = index.div %sub_row, %c2 : index
+  %stage_stream = index.rem %sub_row, %c2 : index
+  %sr0 = index.mul %stage_stream, %c32 : index
+  %sr1 = index.add %sr0, %c16 : index
+  %use_w = index.cmp eq, %stage_half, %c0 : index
+  %c1 = index.constant 1 : index
+  scf.for %panel = [%c0 to %c2 step %c1] unroll {
+    %owner = index.cmp eq, %sub_col, %panel : index
+    scf.if %owner {
+      scf.if %use_w {
+        func.call @ggml_hrx_hc_gate_panel(%w_stage, %sr0, %sr1, %acc00, %acc01, %acc10, %acc11, %acc20, %acc21, %acc30, %acc31) : (buffer, index, index, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>) -> ()
+      } else {
+        func.call @ggml_hrx_hc_gate_panel(%x_stage, %sr0, %sr1, %acc00, %acc01, %acc10, %acc11, %acc20, %acc21, %acc30, %acc31) : (buffer, index, index, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>) -> ()
+      }
+    }
+    kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+    %token0 = index.madd %panel, %c64, %col0 : index
+    func.call @ggml_hrx_hc_mix_panel(%w_stage, %x_stage, %px, %dc, %xs1, %xs2, %xp_span, %pre_s1, %pre_span, %row0, %token0, %n_cols, %scale) : (buffer, buffer, buffer, buffer, index, index, index, index, index, index, index, index, f32) -> ()
+    kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+  }
+  kernel.return
+}

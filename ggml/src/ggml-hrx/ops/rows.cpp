@@ -1,6 +1,7 @@
 #include "ggml-hrx-ops.h"
 
 #include <climits>
+#include <cstring>
 #include <string>
 
 // Counts and spans are 32-bit launch scalars.
@@ -12,9 +13,13 @@ static int64_t ggml_hrx_rows_span(const ggml_tensor * t) {
     return (int64_t) (ggml_nbytes(t) / ggml_type_size(t->type));
 }
 
-// Strides and span of a get_rows src in the units of rows/get_rows_cvt.loom: elements, or 2-byte units for q8_0.
+static bool ggml_hrx_get_rows_blocks(ggml_type type) {
+    return type == GGML_TYPE_Q8_0 || type == GGML_TYPE_Q4_K || type == GGML_TYPE_IQ4_NL;
+}
+
+// Strides and spans use elements for plain types and halfwords for quantized blocks.
 static bool ggml_hrx_get_rows_src_strides(const ggml_tensor * src, int64_t s[GGML_MAX_DIMS], int64_t * span) {
-    if (src->type != GGML_TYPE_Q8_0) {
+    if (!ggml_hrx_get_rows_blocks(src->type)) {
         *span = ggml_hrx_rows_span(src);
         return ggml_hrx_elem_strides(src, s);
     }
@@ -31,13 +36,131 @@ static bool ggml_hrx_get_rows_src_strides(const ggml_tensor * src, int64_t s[GGM
     return true;
 }
 
+static bool ggml_hrx_qsa_swap(const ggml_tensor * t) {
+    return t && t->op == GGML_OP_PERMUTE && ggml_get_op_params_i32(t, 0) == 1 && ggml_get_op_params_i32(t, 1) == 0 &&
+           ggml_get_op_params_i32(t, 2) == 2 && ggml_get_op_params_i32(t, 3) == 3;
+}
+
+struct ggml_hrx_qsa_expand_inputs {
+    ggml_tensor * score;
+    ggml_tensor * map;
+    ggml_tensor * mask;
+};
+
+static int ggml_hrx_qsa_expand_match(const ggml_hrx_device_context * dev, const ggml_cgraph * g, int i,
+                                    ggml_hrx_qsa_expand_inputs & inputs) {
+    const ggml_tensor * trans = g->nodes[i];
+    if (trans->op != GGML_OP_CONT || !ggml_hrx_qsa_swap(trans->src[0])) {
+        return -1;
+    }
+    if (std::strcmp(dev->arch->name, "gfx1151") != 0) {
+        return -1;
+    }
+    ggml_tensor * score = trans->src[0]->src[0];
+    if (score->type != GGML_TYPE_F32 || !ggml_is_matrix(score) || !ggml_is_contiguous(score) ||
+        score->ne[0] < 1 || score->ne[0] > 16384 || score->ne[1] < 128 || score->ne[1] > 512 ||
+        !ggml_hrx_only_used_by(g, trans->src[0], 1) || !ggml_hrx_only_used_by(g, trans, 1)) {
+        return -1;
+    }
+    const auto next = [&](int k) -> int { return k < 0 ? -1 : ggml_hrx_next_node(g, k); };
+    const int row = next(i);
+    const int perm = next(row);
+    const int cast = next(perm);
+    const int last = next(cast);
+    if (last < 0) {
+        return -1;
+    }
+    const ggml_tensor * gather = g->nodes[row];
+    const ggml_tensor * expand = g->nodes[perm];
+    const ggml_tensor * mask32 = g->nodes[cast];
+    const ggml_tensor * result = g->nodes[last];
+    // The mask cast counts itself as a use through src[1].
+    if (gather->op != GGML_OP_GET_ROWS || gather->src[0] != trans ||
+        expand->op != GGML_OP_CONT || !ggml_hrx_qsa_swap(expand->src[0]) || expand->src[0]->src[0] != gather ||
+        mask32->op != GGML_OP_CPY || mask32->type != GGML_TYPE_F32 || mask32->src[1] != mask32 ||
+        result->op != GGML_OP_ADD || result->src[0] != expand ||
+        !ggml_hrx_only_used_by(g, gather, 1) || !ggml_hrx_only_used_by(g, expand->src[0], 1) ||
+        !ggml_hrx_only_used_by(g, expand, 1) || !ggml_hrx_only_used_by(g, mask32, 2)) {
+        return -1;
+    }
+    ggml_tensor * map = gather->src[1];
+    ggml_tensor * mask = mask32->src[0];
+    const ggml_tensor * add_mask = result->src[1];
+    if (add_mask != mask32 && (!add_mask || add_mask->op != GGML_OP_RESHAPE || add_mask->src[0] != mask32 ||
+        !ggml_hrx_only_used_by(g, add_mask, 1))) {
+        return -1;
+    }
+    // gfx1151, Qwen4 at 4352 cells: expansion and masking before top-k took 5 ms vs 43 ms across 80 strips.
+    if (map->type != GGML_TYPE_I32 || !ggml_is_vector(map) || !ggml_is_contiguous(map) ||
+        mask->type != GGML_TYPE_F16 || !ggml_is_matrix(mask) || !ggml_is_contiguous(mask) ||
+        result->type != GGML_TYPE_F32 || !ggml_is_matrix(result) || !ggml_is_contiguous(result) ||
+        mask->ne[0] != map->ne[0] || mask->ne[1] != score->ne[1] || !ggml_are_same_shape(mask, result) ||
+        map->ne[0] < 4096 || map->ne[0] > 65536 || map->ne[0] % 256 != 0) {
+        return -1;
+    }
+    inputs = { score, map, mask };
+    return last;
+}
+
+void ggml_hrx_qsa_expand_alloc_deps(const ggml_hrx_device_context * dev, ggml_cgraph * g, ggml_backend_graph_optimize_params * params) {
+    if (params == nullptr || params->add_alloc_dep == nullptr) {
+        return;
+    }
+    for (int i = 0; i < g->n_nodes; ++i) {
+        ggml_hrx_qsa_expand_inputs inputs;
+        const int last = ggml_hrx_qsa_expand_match(dev, g, i, inputs);
+        if (last < 0 || (g->nodes[i]->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) {
+            continue;
+        }
+        // The fused gather reads these inputs when the final ADD writes the expanded scores.
+        for (ggml_tensor * input : { inputs.score, inputs.map, inputs.mask }) {
+            params->add_alloc_dep(params->user_data, input->view_src ? input->view_src : input, g->nodes[last]);
+        }
+    }
+}
+
+int ggml_hrx_fuse_qsa_expand_scores(ggml_backend_hrx_context * ctx, const ggml_cgraph * g, int i, std::vector<int> * absorbed) {
+    ggml_hrx_qsa_expand_inputs inputs;
+    const int last = ggml_hrx_qsa_expand_match(ctx->device, g, i, inputs);
+    if (last < 0) {
+        return -1;
+    }
+    const auto [score, map, mask] = inputs;
+    const ggml_tensor * result = g->nodes[last];
+    if (!ggml_hrx_tensor_on_device(score) || !ggml_hrx_tensor_on_device(map) ||
+        !ggml_hrx_tensor_on_device(mask) || !ggml_hrx_tensor_on_device(result)) {
+        return -1;
+    }
+    if (ggml_hrx_overlap(result, score) || ggml_hrx_overlap(result, map) || ggml_hrx_overlap(result, mask)) {
+        return -1;
+    }
+    if (absorbed) {
+        return last;
+    }
+    ggml_hrx_kernel_desc desc;
+    desc.file   = "rows/qsa_expand_scores.loom";
+    desc.symbol = "ggml_qsa_expand_scores_f32";
+    const std::vector<const ggml_tensor *> writes = { result };
+    const auto * saved = ctx->dispatch_writes;
+    ctx->dispatch_writes = &writes;
+    const auto cells = map->ne[0];
+    const auto queries = score->ne[1];
+    const bool ok = ggml_hrx_dispatch(ctx, ggml_hrx_get_kernel(ctx->device, desc), { cells, queries },
+        { cells, score->ne[0], ggml_nelements(score), ggml_nelements(result) }, { score, map, mask, result });
+    ctx->dispatch_writes = saved;
+    return ok ? last : -1;
+}
+
 bool ggml_hrx_supports_get_rows(const ggml_hrx_device_context * dev, const ggml_tensor * op) {
-    GGML_UNUSED(dev);
     const ggml_tensor * src = op->src[0];
     const ggml_tensor * ids = op->src[1];
+    if (src->type == GGML_TYPE_IQ4_NL && (src->ne[0] != 2048 || std::strcmp(dev->arch->name, "gfx1151") != 0)) {
+        return false;
+    }
     // i32 rows are copied as f32 bits.
     const bool i32 = src->type == GGML_TYPE_I32 && op->type == GGML_TYPE_I32;
-    if ((src->type != GGML_TYPE_F32 && src->type != GGML_TYPE_F16 && src->type != GGML_TYPE_BF16 && src->type != GGML_TYPE_Q8_0 && !i32) ||
+    if ((src->type != GGML_TYPE_F32 && src->type != GGML_TYPE_F16 && src->type != GGML_TYPE_BF16 && src->type != GGML_TYPE_Q8_0 &&
+         src->type != GGML_TYPE_Q4_K && src->type != GGML_TYPE_IQ4_NL && !i32) ||
         ids->type != GGML_TYPE_I32 || (op->type != GGML_TYPE_F32 && !i32)) {
         return false;
     }
@@ -50,8 +173,9 @@ bool ggml_hrx_supports_get_rows(const ggml_hrx_device_context * dev, const ggml_
     if (!ggml_hrx_elem_strides(ids, is) || !ggml_hrx_rows_fits(ids) || !ggml_hrx_get_rows_src_strides(src, ss, &span)) {
         return false;
     }
-    // q8_0 has only the 4-wide kernel. It needs the blocks of a row next to each other.
-    if (src->type == GGML_TYPE_Q8_0 && (op->ne[0] % 4 != 0 || ss[0] != 17)) {
+    // Quantized rows use the 4-wide kernel and require adjacent blocks.
+    const bool blocks = ggml_hrx_get_rows_blocks(src->type);
+    if (blocks && (op->ne[0] % 4 != 0 || ss[0] != (int64_t) (ggml_type_size(src->type) / 2))) {
         return false;
     }
     // All indices must be below 2^31 - 8.
@@ -74,7 +198,7 @@ bool ggml_hrx_op_get_rows(ggml_backend_hrx_context * ctx, const ggml_tensor * no
     ggml_hrx_elem_strides(ids, is);
 
     const ggml_type src_type = src->type == GGML_TYPE_I32 ? GGML_TYPE_F32 : src->type;
-    const bool      vec4     = node->ne[0] % 4 == 0 && (src_type == GGML_TYPE_Q8_0 || ss[0] == 1);
+    const bool      vec4     = node->ne[0] % 4 == 0 && (ggml_hrx_get_rows_blocks(src_type) || ss[0] == 1);
     if (src_type != GGML_TYPE_F32 || !vec4) {
         ggml_hrx_kernel_desc desc;
         desc.file   = "rows/get_rows_cvt.loom";
@@ -82,7 +206,7 @@ bool ggml_hrx_op_get_rows(ggml_backend_hrx_context * ctx, const ggml_tensor * no
         desc.config.push_back(ggml_hrx_elementwise_wg_config(ctx->device));
         if (vec4) {
             desc.symbol = "ggml_get_rows_x4";
-            desc.libs   = { "motifs/common.loom", "motifs/float.loom", "motifs/q8_0.loom" };
+            desc.libs   = { "motifs/common.loom", "motifs/float.loom", "motifs/q8_0.loom", "motifs/q4_k.loom" };
             ggml_hrx_kernel * kernel = ggml_hrx_get_kernel(ctx->device, desc);
             return ggml_hrx_dispatch(ctx, kernel, { n },
                 {

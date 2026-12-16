@@ -22,6 +22,10 @@ bool ggml_hrx_supports_scale(const ggml_hrx_device_context * dev, const ggml_ten
 bool ggml_hrx_op_scale(ggml_backend_hrx_context * ctx, const ggml_tensor * node);
 bool ggml_hrx_supports_glu(const ggml_hrx_device_context * dev, const ggml_tensor * op);
 bool ggml_hrx_op_glu(ggml_backend_hrx_context * ctx, const ggml_tensor * node);
+// SIGMOID of the strided QKV gate view and the following MUL with the attention output, as one dispatch.
+int  ggml_hrx_fuse_attn_gate_sigmoid_mul(ggml_backend_hrx_context * ctx, const ggml_cgraph * cgraph, int i, std::vector<int> * absorbed);
+// The same gate with the preceding FLASH_ATTN_EXT split reduce: the reduce epilogue writes the MUL output.
+int  ggml_hrx_fuse_attn_gate_fa_reduce(ggml_backend_hrx_context * ctx, const ggml_cgraph * cgraph, int i, std::vector<int> * absorbed);
 
 bool ggml_hrx_supports_cpy(const ggml_hrx_device_context * dev, const ggml_tensor * op); // CPY DUP CONT
 bool ggml_hrx_op_cpy(ggml_backend_hrx_context * ctx, const ggml_tensor * node);
@@ -37,7 +41,7 @@ bool ggml_hrx_op_get_rows(ggml_backend_hrx_context * ctx, const ggml_tensor * no
 bool ggml_hrx_supports_set_rows(const ggml_hrx_device_context * dev, const ggml_tensor * op);
 bool ggml_hrx_op_set_rows(ggml_backend_hrx_context * ctx, const ggml_tensor * node);
 
-bool ggml_hrx_supports_rms_norm(const ggml_hrx_device_context * dev, const ggml_tensor * op);
+bool ggml_hrx_supports_rms_norm(const ggml_hrx_device_context * dev, const ggml_tensor * op); // RMS_NORM L2_NORM
 bool ggml_hrx_op_rms_norm(ggml_backend_hrx_context * ctx, const ggml_tensor * node);
 // CONCAT rows + RMS_NORM + SOFT_MAX(MUL_MAT) weights + MUL_MAT: a softmax-weighted mix of RMS-normalized rows
 int  ggml_hrx_fuse_rms_norm_mix(ggml_backend_hrx_context * ctx, const ggml_cgraph * cgraph, int i, std::vector<int> * absorbed);
@@ -53,6 +57,13 @@ bool ggml_hrx_op_sum_rows(ggml_backend_hrx_context * ctx, const ggml_tensor * no
 
 bool ggml_hrx_supports_argsort(const ggml_hrx_device_context * dev, const ggml_tensor * op);
 bool ggml_hrx_op_argsort(ggml_backend_hrx_context * ctx, const ggml_tensor * node);
+bool ggml_hrx_supports_qsa_visibility(const ggml_hrx_device_context * dev, const ggml_tensor * op);
+bool ggml_hrx_op_qsa_visibility(ggml_backend_hrx_context * ctx, const ggml_tensor * node);
+ggml_tensor * ggml_hrx_qsa_visibility(ggml_context * ctx, int32_t begin, int64_t cells, int64_t queries, bool bias);
+bool ggml_hrx_supports_qsa_rank_bitmap(const ggml_hrx_device_context * dev, const ggml_tensor * op);
+bool ggml_hrx_op_qsa_rank_bitmap(ggml_backend_hrx_context * ctx, const ggml_tensor * node);
+ggml_tensor * ggml_hrx_qsa_rank_bitmap(ggml_context * ctx, ggml_tensor * score, ggml_tensor * map, ggml_tensor * mask, bool visible);
+
 bool ggml_hrx_supports_top_k(const ggml_hrx_device_context * dev, const ggml_tensor * op);
 bool ggml_hrx_op_top_k(ggml_backend_hrx_context * ctx, const ggml_tensor * node);
 
@@ -63,21 +74,69 @@ bool ggml_hrx_op_cumsum(ggml_backend_hrx_context * ctx, const ggml_tensor * node
 bool ggml_hrx_supports_sum(const ggml_hrx_device_context * dev, const ggml_tensor * op);
 bool ggml_hrx_op_sum(ggml_backend_hrx_context * ctx, const ggml_tensor * node);
 
+// ops/dsv4-hc.cpp: DSV4_HC_PRE, DSV4_HC_POST and DSV4_HC_COMB with 4 streams.
+bool ggml_hrx_supports_dsv4_hc(const ggml_hrx_device_context * dev, const ggml_tensor * op);
+bool ggml_hrx_op_dsv4_hc(ggml_backend_hrx_context * ctx, const ggml_tensor * node);
+// SCALE + SIGMOID + SCALE of the post weights, absorbed into DSV4_HC_POST.
+int  ggml_hrx_fuse_dsv4_hc_post_gate(ggml_backend_hrx_context * ctx, const ggml_cgraph * cgraph, int i, std::vector<int> * absorbed);
+// DSV4_HC_POST + RMS_NORM + MUL with gamma as one dispatch (the weight chain too if there is one).
+int  ggml_hrx_fuse_dsv4_hc_expert8(ggml_backend_hrx_context * ctx, const ggml_cgraph * cgraph, int i, std::vector<int> * absorbed);
+int  ggml_hrx_fuse_dsv4_hc_deferred(ggml_backend_hrx_context * ctx, const ggml_cgraph * g, int i, std::vector<int> * absorbed);
+int  ggml_hrx_fuse_dsv4_hc_post_norm(ggml_backend_hrx_context * ctx, const ggml_cgraph * cgraph, int i, std::vector<int> * absorbed);
+// Quantized HC down matvec with SCALE and SILU in the split reduce. Up and PRE stay normal nodes.
+int  ggml_hrx_fuse_dsv4_hc_q4_down_silu(ggml_backend_hrx_context * ctx, const ggml_cgraph * cgraph, int i, std::vector<int> * absorbed);
+// The decode hc mix (at most 8 tokens): MUL_MAT inject + MUL_MAT down + SCALE + SILU + MUL_MAT up + DSV4_HC_PRE as two dispatches.
+int  ggml_hrx_fuse_dsv4_hc_mix(ggml_backend_hrx_context * ctx, const ggml_cgraph * cgraph, int i, std::vector<int> * absorbed);
+int  ggml_hrx_fuse_dsv4_hc_q8_up(ggml_backend_hrx_context * ctx, const ggml_cgraph * cgraph, int i, std::vector<int> * absorbed);
+bool ggml_hrx_hc_q8_up_mat_ok(const ggml_hrx_device_context * dev, const ggml_tensor * node);
+// Lanes of ggml_mul_mat_vec_f for each row, from K (the sums of a row depend on it).
+int64_t ggml_hrx_mul_mat_vec_f_lanes(int64_t k);
+
 bool ggml_hrx_supports_ssm_conv(const ggml_hrx_device_context * dev, const ggml_tensor * op);
 bool ggml_hrx_op_ssm_conv(ggml_backend_hrx_context * ctx, const ggml_tensor * node);
+bool ggml_hrx_supports_gated_delta_net(const ggml_hrx_device_context * dev, const ggml_tensor * op);
+bool ggml_hrx_op_gated_delta_net(ggml_backend_hrx_context * ctx, const ggml_tensor * node);
+// GATED_DELTA_NET and the CPY of its state slots into the recurrent cache: the kernel writes the cache.
+int  ggml_hrx_fuse_gated_delta_net_cache(ggml_backend_hrx_context * ctx, const ggml_cgraph * cgraph, int i, std::vector<int> * absorbed);
+// Qwen4 decode PLE dilated conv: CONCAT, transposed tap copies, F32 twin weights, ADD/SILU and the two residual ADDs.
+int  ggml_hrx_fuse_ple_conv_dilated(ggml_backend_hrx_context * ctx, const ggml_cgraph * cgraph, int i, std::vector<int> * absorbed);
 // SSM_CONV of CONCAT(past, transposed cur), optionally with SCALE(ADD(cur, .)): the CONCAT writes only the columns of
 // x that are read later, the SSM_CONV reads cur instead of x.
 int  ggml_hrx_fuse_ssm_conv_tail(ggml_backend_hrx_context * ctx, const ggml_cgraph * cgraph, int i, std::vector<int> * absorbed);
 int  ggml_hrx_fuse_ssm_conv_concat(ggml_backend_hrx_context * ctx, const ggml_cgraph * cgraph, int i, std::vector<int> * absorbed);
+// SSM_CONV and SILU of a gated delta net layer with up to 16 tokens, with the CONCAT of the past, the store of the conv state and
+// the GET_ROWS of the past: one kernel.
+int  ggml_hrx_fuse_gdn_conv(ggml_backend_hrx_context * ctx, const ggml_cgraph * cgraph, int i, std::vector<int> * absorbed);
+int  ggml_hrx_fuse_gdn_conv_panel(ggml_backend_hrx_context * ctx, const ggml_cgraph * cgraph, int i, std::vector<int> * absorbed);
+bool ggml_hrx_gdn_panel_mul_mat_ok(const ggml_hrx_device_context * dev, const ggml_tensor * node);
+ggml_hrx_kernel * ggml_hrx_gdn_panel_mul_mat_kernel(ggml_backend_hrx_context * ctx, ggml_type type, int64_t n, bool x16, bool scan);
+bool ggml_hrx_gdn_panel_mul_mat(ggml_backend_hrx_context * ctx, ggml_hrx_kernel * kernel, const ggml_tensor * node,
+                              const ggml_tensor * taps, const ggml_tensor * edges, const ggml_tensor * dst);
 
 bool ggml_hrx_supports_mul_mat(const ggml_hrx_device_context * dev, const ggml_tensor * op);
 bool ggml_hrx_op_mul_mat(ggml_backend_hrx_context * ctx, const ggml_tensor * node);
+// K split of a quantized matvec with few columns. False when the node does not take ggml_mul_mat_vec_xs.
+bool ggml_hrx_mul_mat_vec_split_plan(const ggml_hrx_device_context * dev, const ggml_tensor * node,
+                                     int64_t * chunk, int64_t * n_split);
+// Same split dispatches, with F32 scale and SILU in the reduce writing dst.
+bool ggml_hrx_mul_mat_vec_split_silu(ggml_backend_hrx_context * ctx, const ggml_tensor * node, const ggml_tensor * dst,
+                                     int64_t chunk, int64_t n_split, const int64_t ds[GGML_MAX_DIMS], int64_t scale_bits);
+int  ggml_hrx_fuse_mul_mat_hc_q8_pair(ggml_backend_hrx_context * ctx, const ggml_cgraph * cgraph, int i, std::vector<int> * absorbed);
+int  ggml_hrx_fuse_qsa_norm_rotate(ggml_backend_hrx_context * ctx, const ggml_cgraph * cgraph, int i, std::vector<int> * absorbed);
+int  ggml_hrx_fuse_qsa_v_append(ggml_backend_hrx_context * ctx, const ggml_cgraph * cgraph, int i, std::vector<int> * absorbed);
+void ggml_hrx_qsa_expand_alloc_deps(const ggml_hrx_device_context * dev, ggml_cgraph * g, ggml_backend_graph_optimize_params * params);
+int  ggml_hrx_fuse_qsa_expand_scores(ggml_backend_hrx_context * ctx, const ggml_cgraph * cgraph, int i, std::vector<int> * absorbed);
+int  ggml_hrx_fuse_qsa_index_score(ggml_backend_hrx_context * ctx, const ggml_cgraph * cgraph, int i, std::vector<int> * absorbed);
+int  ggml_hrx_fuse_mul_mat_q8_pair32(ggml_backend_hrx_context * ctx, const ggml_cgraph * cgraph, int i, std::vector<int> * absorbed);
+int  ggml_hrx_fuse_shexp_glu(ggml_backend_hrx_context * ctx, const ggml_cgraph * cgraph, int i, std::vector<int> * absorbed);
 int  ggml_hrx_fuse_mul_mat_vec_group(ggml_backend_hrx_context * ctx, const ggml_cgraph * cgraph, int i, std::vector<int> * absorbed);
 // graph_optimize: moves the MUL_MATs that ggml_hrx_fuse_mul_mat_vec_group can run together next to each other.
 void ggml_hrx_mul_mat_group_order(const ggml_hrx_device_context * dev, ggml_cgraph * cgraph);
 void ggml_hrx_flash_attn_alloc_deps(ggml_cgraph * cgraph, ggml_backend_graph_optimize_params * params);
 bool ggml_hrx_supports_mul_mat_id(const ggml_hrx_device_context * dev, const ggml_tensor * op);
 bool ggml_hrx_op_mul_mat_id(ggml_backend_hrx_context * ctx, const ggml_tensor * node);
+// ops/moe-router.cpp: SOFT_MAX, descending ARGSORT with its top-k view, GET_ROWS, SUM_ROWS, CLAMP and DIV of the MoE router as one dispatch.
+int  ggml_hrx_fuse_moe_router(ggml_backend_hrx_context * ctx, const ggml_cgraph * cgraph, int i, std::vector<int> * absorbed);
 // ops/mul-mat-id.cpp: merged gate/up MUL_MAT_ID, expert scale, SITU activation and down MUL_MAT_ID.
 int  ggml_hrx_fuse_moe_glu(ggml_backend_hrx_context * ctx, const ggml_cgraph * cgraph, int i, std::vector<int> * absorbed);
 
@@ -107,6 +166,11 @@ void                         ggml_hrx_npu_replay_free(struct ggml_hrx_npu_replay
 
 bool ggml_hrx_supports_flash_attn_ext(const ggml_hrx_device_context * dev, const ggml_tensor * op);
 bool ggml_hrx_op_flash_attn_ext(ggml_backend_hrx_context * ctx, const ggml_tensor * node);
+// True when the WMMA split path with more than one split will run for this node.
+bool ggml_hrx_flash_attn_ext_gate_ok(const ggml_hrx_device_context * dev, const ggml_tensor * node);
+// Runs the node with its reduce epilogue applying the gate and writing out instead of node.
+bool ggml_hrx_flash_attn_ext_run_gated(ggml_backend_hrx_context * ctx, const ggml_tensor * node,
+                                       const ggml_tensor * gate, const ggml_tensor * out);
 int  ggml_hrx_fuse_flash_attn_bias_sub(ggml_backend_hrx_context * ctx, const ggml_cgraph * cgraph, int i, std::vector<int> * absorbed);
 int  ggml_hrx_fuse_flash_attn_bias_mm(ggml_backend_hrx_context * ctx, const ggml_cgraph * cgraph, int i, std::vector<int> * absorbed);
 // ops/gated-update.cpp: x - tanh(Wf z) * x + tanh(Wg z) * m with z = Wd [rms_norm(x); rms_norm(m)].
@@ -125,6 +189,8 @@ void ggml_hrx_fuse_plan(ggml_backend_hrx_context * ctx, const ggml_cgraph * cgra
 int  ggml_hrx_fuse(ggml_backend_hrx_context * ctx, const ggml_cgraph * cgraph, int i, const char ** name);
 // True if a later fusion computes node i. Then node i does not run.
 bool ggml_hrx_fuse_absorbed(const ggml_backend_hrx_context * ctx, int i);
+// True while the plan is built if no fusion has claimed node i yet.
+bool ggml_hrx_fuse_node_free(const ggml_backend_hrx_context * ctx, int i);
 // The first node from i on that a fusion runs or absorbs.
 int  ggml_hrx_fuse_next(const ggml_backend_hrx_context * ctx, int i);
 void ggml_hrx_fuse_free(struct ggml_hrx_fusion_plan * plan);

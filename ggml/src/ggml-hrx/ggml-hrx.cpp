@@ -10,6 +10,11 @@
 #include <cstring>
 #include <limits>
 #include <optional>
+#include <thread>
+
+#ifdef __linux__
+#include <sys/mman.h>
+#endif
 
 static constexpr size_t GGML_HRX_ALIGNMENT = 256;
 
@@ -32,11 +37,15 @@ bool ggml_hrx_check(hrx_status_t status, const char * expr, const char * file, i
     return false;
 }
 
+static std::atomic<uint64_t> ggml_hrx_next_buffer_id{1};
+
 struct ggml_hrx_buffer_context {
+    const uint64_t id = ggml_hrx_next_buffer_id.fetch_add(1, std::memory_order_relaxed);
     std::atomic<uint64_t> weight_version{0};
     bool shared_pool = false;
     ggml_hrx_device_context * dev    = nullptr;
     hrx_buffer_t              buffer = nullptr;
+    uint8_t *                 host   = nullptr; // Host address of the memory if tune->host_copy, else nullptr.
 };
 
 static void ggml_hrx_weight_changed(ggml_backend_buffer_t buffer) {
@@ -62,6 +71,13 @@ static ggml_backend_buffer_t ggml_hrx_tensor_buffer(const ggml_tensor * t) {
 bool ggml_hrx_tensor_on_device(const ggml_tensor * t) {
     ggml_backend_buffer_t buffer = ggml_hrx_tensor_buffer(t);
     return buffer != nullptr && buffer->iface.get_base == ggml_backend_hrx_buffer_get_base;
+}
+
+static uint64_t ggml_hrx_buffer_id(ggml_backend_buffer_t buffer) {
+    if (buffer == nullptr || buffer->iface.get_base != ggml_backend_hrx_buffer_get_base) {
+        return 0;
+    }
+    return static_cast<const ggml_hrx_buffer_context *>(buffer->context)->id;
 }
 
 // buffer_stream records uploads up to this size. They run before the next graph or read.
@@ -172,12 +188,98 @@ static void ggml_backend_hrx_buffer_get_tensor(ggml_backend_buffer_t buffer, con
     }
 }
 
+struct ggml_hrx_host_copy {
+    uint8_t *       dst;
+    const uint8_t * src;
+    size_t          size;
+};
+
+// Llama state save/restore on gfx1151 (Ryzen AI Max+ 395), 128 ranges, 172 MB, into new untouched host memory as the server
+// allocates it: hrx_stream_copy_d2h 4.7 GB/s (1 MiB staging steps and one page fault per 4 KiB); host memcpy 5.7 GB/s,
+// with MADV_HUGEPAGE 15 GB/s, with 8 threads 37 GB/s. Writes to device memory: 19 GB/s, 45 GB/s with 8 threads.
+static void ggml_hrx_host_copy_run(const std::vector<ggml_hrx_host_copy> & copies, bool to_host) {
+    size_t total = 0;
+    for (const auto & c : copies) {
+        total += c.size;
+    }
+#ifdef __linux__
+    // One fault for each 2 MiB page instead of each 4 KiB page of new caller memory. The hint does not change the data.
+    // A state blob has small headers between the ranges, so join ranges with gaps up to 1 MiB.
+    auto advise = [](uintptr_t lo, uintptr_t hi) {
+        const uintptr_t huge = 2u << 20, a = (lo + huge - 1) & ~(huge - 1), b = hi & ~(huge - 1);
+        if (b > a) {
+            madvise((void *) a, b - a, MADV_HUGEPAGE);
+        }
+    };
+    if (to_host) {
+        uintptr_t lo = 0, hi = 0;
+        for (const auto & c : copies) {
+            const uintptr_t p = (uintptr_t) c.dst;
+            if (hi == 0 || p < hi || p - hi > (1u << 20)) {
+                advise(lo, hi);
+                lo = p;
+            }
+            hi = std::max(hi, p + c.size);
+        }
+        advise(lo, hi);
+    }
+#else
+    GGML_UNUSED(to_host);
+#endif
+    const size_t n_threads = std::clamp<size_t>(total / (16u << 20), 1, 8);
+    const size_t part      = (total + n_threads - 1) / n_threads;
+    auto worker = [&](size_t t) {
+        const size_t begin = t * part, end = std::min(total, begin + part);
+        size_t pos = 0;
+        for (const auto & c : copies) {
+            const size_t x = std::max(begin, pos), y = std::min(end, pos + c.size);
+            if (x < y) {
+                std::memcpy(c.dst + (x - pos), c.src + (x - pos), y - x);
+            }
+            pos += c.size;
+        }
+    };
+    std::vector<std::thread> threads;
+    for (size_t t = 1; t < n_threads; ++t) {
+        threads.emplace_back(worker, t);
+    }
+    worker(0);
+    for (auto & t : threads) {
+        t.join();
+    }
+}
+
 // A state save or restore moves many small ranges. The stream queues all copies, then the host waits one time.
 // The tensors can be in other buffers of the same type, on the same device.
 static void ggml_backend_hrx_buffer_set_tensor_n(ggml_backend_buffer_t buffer, ggml_tensor * const * tensors, const void * const * data,
                                                  const size_t * offsets, const size_t * sizes, size_t n_tensors) {
     ggml_hrx_device_context * dev = ((ggml_hrx_buffer_context *) buffer->context)->dev;
     std::lock_guard<std::mutex> lock(dev->buffer_mutex);
+    std::vector<ggml_hrx_host_copy> copies;
+    for (size_t i = 0; i < n_tensors && dev->tune->host_copy; ++i) {
+        auto * bctx = (ggml_hrx_buffer_context *) ggml_hrx_tensor_buffer(tensors[i])->context;
+        if (bctx->host == nullptr) {
+            copies.clear();
+            break;
+        }
+        if (sizes[i] != 0) {
+            copies.push_back({ bctx->host + ggml_hrx_tensor_offset(tensors[i]) + offsets[i], (const uint8_t *) data[i], sizes[i] });
+        }
+    }
+    if (!copies.empty()) {
+        // Earlier fills and uploads in buffer_stream must not overwrite the new data.
+        if (dev->upload_pending && !ggml_hrx_sync_buffer_stream(dev)) {
+            GGML_ABORT("%s: HRX upload failed", __func__);
+        }
+        for (size_t i = 0; i < n_tensors; ++i) {
+            ggml_backend_buffer_t buf = ggml_hrx_tensor_buffer(tensors[i]);
+            ggml_hrx_weight_changed(buf);
+            const size_t dst = ggml_hrx_tensor_offset(tensors[i]) + offsets[i];
+            GGML_ASSERT(dst <= buf->size && sizes[i] <= buf->size - dst);
+        }
+        ggml_hrx_host_copy_run(copies, false);
+        return;
+    }
     for (size_t i = 0; i < n_tensors; ++i) {
         if (sizes[i] == 0) {
             continue;
@@ -200,6 +302,27 @@ static void ggml_backend_hrx_buffer_get_tensor_n(ggml_backend_buffer_t buffer, c
                                                  const size_t * offsets, const size_t * sizes, size_t n_tensors) {
     ggml_hrx_device_context * dev = ((ggml_hrx_buffer_context *) buffer->context)->dev;
     std::lock_guard<std::mutex> lock(dev->buffer_mutex);
+    std::vector<ggml_hrx_host_copy> copies;
+    for (size_t i = 0; i < n_tensors && dev->tune->host_copy; ++i) {
+        ggml_backend_buffer_t buf  = ggml_hrx_tensor_buffer(tensors[i]);
+        auto *                bctx = (ggml_hrx_buffer_context *) buf->context;
+        const size_t          src  = ggml_hrx_tensor_offset(tensors[i]) + offsets[i];
+        if (bctx->host == nullptr) {
+            copies.clear();
+            break;
+        }
+        GGML_ASSERT(src <= buf->size && sizes[i] <= buf->size - src);
+        if (sizes[i] != 0) {
+            copies.push_back({ (uint8_t *) data[i], bctx->host + src, sizes[i] });
+        }
+    }
+    if (!copies.empty()) {
+        if (dev->upload_pending && !ggml_hrx_sync_buffer_stream(dev)) {
+            GGML_ABORT("%s: HRX download failed", __func__);
+        }
+        ggml_hrx_host_copy_run(copies, true);
+        return;
+    }
     for (size_t i = 0; i < n_tensors; ++i) {
         if (sizes[i] == 0) {
             continue;
@@ -272,6 +395,23 @@ static const char * ggml_backend_hrx_buffer_type_get_name(ggml_backend_buffer_ty
     return ((ggml_hrx_device_context *) buft->context)->name.c_str();
 }
 
+static uint8_t * ggml_hrx_host_address(ggml_hrx_device_context * dev, hrx_buffer_t buffer) {
+    if (buffer == nullptr || !dev->tune->host_copy) {
+        return nullptr;
+    }
+    hrx_memory_scope_t scope   = {};
+    uint64_t           address = 0;
+    hrx_status_t       status  = hrx_device_query_host_memory_scope(dev->device, &scope);
+    if (hrx_status_is_ok(status)) {
+        status = hrx_buffer_query_address(buffer, scope, HRX_BUFFER_INTERFACE_HOST, &address);
+    }
+    if (!hrx_status_is_ok(status)) {
+        hrx_status_ignore(status);
+        return nullptr;
+    }
+    return (uint8_t *) (uintptr_t) address;
+}
+
 static ggml_backend_buffer_t ggml_backend_hrx_buffer_type_alloc_buffer(ggml_backend_buffer_type_t buft, size_t size) {
     auto * dev = (ggml_hrx_device_context *) buft->context;
 
@@ -291,6 +431,7 @@ static ggml_backend_buffer_t ggml_backend_hrx_buffer_type_alloc_buffer(ggml_back
     auto * ctx   = new ggml_hrx_buffer_context;
     ctx->dev     = dev;
     ctx->buffer  = allocation;
+    ctx->host    = ggml_hrx_host_address(dev, allocation);
     return ggml_backend_buffer_init(buft, ggml_backend_hrx_buffer_interface, ctx, size);
 }
 
@@ -298,6 +439,7 @@ ggml_backend_buffer_t ggml_hrx_wrap_buffer(ggml_hrx_device_context * dev, hrx_bu
     auto * ctx   = new ggml_hrx_buffer_context;
     ctx->dev     = dev;
     ctx->buffer  = buffer;
+    ctx->host    = ggml_hrx_host_address(dev, buffer);
     ctx->shared_pool = true;
     return ggml_backend_buffer_init(&dev->buft, ggml_backend_hrx_buffer_interface, ctx, size);
 }
@@ -746,16 +888,22 @@ static bool ggml_hrx_compute_node(ggml_backend_hrx_context * ctx, const ggml_ten
         case GGML_OP_CONT:           return ggml_hrx_op_cpy(ctx, node);
         case GGML_OP_GET_ROWS:       return ggml_hrx_op_get_rows(ctx, node);
         case GGML_OP_SET_ROWS:       return ggml_hrx_op_set_rows(ctx, node);
-        case GGML_OP_RMS_NORM:       return ggml_hrx_op_rms_norm(ctx, node);
+        case GGML_OP_RMS_NORM:
+        case GGML_OP_L2_NORM:        return ggml_hrx_op_rms_norm(ctx, node);
         case GGML_OP_ROPE:           return ggml_hrx_op_rope(ctx, node);
         case GGML_OP_SOFT_MAX:       return ggml_hrx_op_soft_max(ctx, node);
         case GGML_OP_SUM_ROWS:       return ggml_hrx_op_sum_rows(ctx, node);
         case GGML_OP_ARGSORT:        return ggml_hrx_op_argsort(ctx, node);
         case GGML_OP_TOP_K:          return ggml_hrx_op_top_k(ctx, node);
+        case GGML_OP_CUSTOM:         return ggml_hrx_supports_qsa_visibility(ctx->device, node) ? ggml_hrx_op_qsa_visibility(ctx, node) : ggml_hrx_op_qsa_rank_bitmap(ctx, node);
         case GGML_OP_ARGMAX:         return ggml_hrx_op_argmax(ctx, node);
         case GGML_OP_CUMSUM:         return ggml_hrx_op_cumsum(ctx, node);
         case GGML_OP_SUM:            return ggml_hrx_op_sum(ctx, node);
         case GGML_OP_SSM_CONV:       return ggml_hrx_op_ssm_conv(ctx, node);
+        case GGML_OP_GATED_DELTA_NET: return ggml_hrx_op_gated_delta_net(ctx, node);
+        case GGML_OP_DSV4_HC_PRE:
+        case GGML_OP_DSV4_HC_POST:
+        case GGML_OP_DSV4_HC_COMB:   return ggml_hrx_op_dsv4_hc(ctx, node);
         case GGML_OP_MUL_MAT:        return ggml_hrx_op_mul_mat(ctx, node);
         case GGML_OP_MUL_MAT_ID:     return ggml_hrx_op_mul_mat_id(ctx, node);
         case GGML_OP_FLASH_ATTN_EXT: return ggml_hrx_op_flash_attn_ext(ctx, node);
@@ -910,8 +1058,9 @@ static ggml_backend_hrx_context::node_props ggml_hrx_node_props(const ggml_tenso
     ggml_backend_hrx_context::node_props p;
     std::memset(&p, 0, sizeof(p));
     std::memcpy(&p.node, node, sizeof(ggml_tensor));
-    // All HRX buffers have the same fake base address. Thus keep the buffer of each tensor too.
+    // HRX buffers share a fake base address, and freed wrappers can reuse the same address.
     p.node.buffer = ggml_hrx_tensor_buffer(node);
+    p.buffer_id   = ggml_hrx_buffer_id(p.node.buffer);
     for (int j = 0; j < GGML_MAX_SRC; ++j) {
         const ggml_tensor * s = node->src[j];
         if (s == nullptr) {
@@ -919,6 +1068,7 @@ static ggml_backend_hrx_context::node_props ggml_hrx_node_props(const ggml_tenso
         }
         p.src_data[j] = s->data;
         p.src_buf[j]  = ggml_hrx_tensor_buffer(s);
+        p.src_buf_id[j] = ggml_hrx_buffer_id(p.src_buf[j]);
         std::memcpy(p.src_ne[j], s->ne, sizeof(s->ne));
         std::memcpy(p.src_nb[j], s->nb, sizeof(s->nb));
         p.src_type[j] = s->type;
@@ -1028,6 +1178,10 @@ static void ggml_backend_hrx_graph_optimize(ggml_backend_t backend, ggml_cgraph 
     ggml_hrx_mul_mat_group_order(((ggml_backend_hrx_context *) backend->context)->device, cgraph);
     ggml_hrx_npu_graph_order(((ggml_backend_hrx_context *) backend->context)->device, cgraph);
     ggml_hrx_flash_attn_alloc_deps(cgraph, params);
+    const auto * ctx = (const ggml_backend_hrx_context *) backend->context;
+    if (ctx->npu == nullptr) {
+        ggml_hrx_qsa_expand_alloc_deps(ctx->device, cgraph, params);
+    }
 }
 
 static const ggml_backend_i ggml_backend_hrx_interface = {
@@ -1138,16 +1292,22 @@ static bool ggml_backend_hrx_device_supports_op(ggml_backend_dev_t dev, const gg
         case GGML_OP_CONT:           return ggml_hrx_supports_cpy(ctx, op);
         case GGML_OP_GET_ROWS:       return ggml_hrx_supports_get_rows(ctx, op);
         case GGML_OP_SET_ROWS:       return ggml_hrx_supports_set_rows(ctx, op);
-        case GGML_OP_RMS_NORM:       return ggml_hrx_supports_rms_norm(ctx, op);
+        case GGML_OP_RMS_NORM:
+        case GGML_OP_L2_NORM:        return ggml_hrx_supports_rms_norm(ctx, op);
         case GGML_OP_ROPE:           return ggml_hrx_supports_rope(ctx, op);
         case GGML_OP_SOFT_MAX:       return ggml_hrx_supports_soft_max(ctx, op);
         case GGML_OP_SUM_ROWS:       return ggml_hrx_supports_sum_rows(ctx, op);
         case GGML_OP_ARGSORT:        return ggml_hrx_supports_argsort(ctx, op);
         case GGML_OP_TOP_K:          return ggml_hrx_supports_top_k(ctx, op);
+        case GGML_OP_CUSTOM:         return ggml_hrx_supports_qsa_rank_bitmap(ctx, op) || ggml_hrx_supports_qsa_visibility(ctx, op);
         case GGML_OP_ARGMAX:         return ggml_hrx_supports_argmax(ctx, op);
         case GGML_OP_CUMSUM:         return ggml_hrx_supports_cumsum(ctx, op);
         case GGML_OP_SUM:            return ggml_hrx_supports_sum(ctx, op);
         case GGML_OP_SSM_CONV:       return ggml_hrx_supports_ssm_conv(ctx, op);
+        case GGML_OP_GATED_DELTA_NET: return ggml_hrx_supports_gated_delta_net(ctx, op);
+        case GGML_OP_DSV4_HC_PRE:
+        case GGML_OP_DSV4_HC_POST:
+        case GGML_OP_DSV4_HC_COMB:   return ggml_hrx_supports_dsv4_hc(ctx, op);
         case GGML_OP_MUL_MAT:        return ggml_hrx_supports_mul_mat(ctx, op);
         case GGML_OP_MUL_MAT_ID:     return ggml_hrx_supports_mul_mat_id(ctx, op);
         case GGML_OP_FLASH_ATTN_EXT: return ggml_hrx_supports_flash_attn_ext(ctx, op);
@@ -1456,6 +1616,8 @@ static ggml_backend_dev_t ggml_backend_hrx_npu_device();
 static ggml_backend_feature * ggml_backend_hrx_get_features(ggml_backend_reg_t) {
     static ggml_backend_feature features[] = {
         {"STACKED_DEPTH_MIX", "1"},
+        {"PADDED_ROW_PITCH", "1"},
+        {"F16_ACTIVATIONS", "1"},
         {"DEVICE_TOKEN_EMBEDDINGS", "1"},
         {nullptr, nullptr},
     };
@@ -1464,6 +1626,15 @@ static ggml_backend_feature * ggml_backend_hrx_get_features(ggml_backend_reg_t) 
 
 static void * ggml_backend_hrx_get_proc_address(ggml_backend_reg_t reg, const char * name) {
     GGML_UNUSED(reg);
+    if (strcmp(name, "ggml_backend_hrx_qsa_visibility") == 0) {
+        return reinterpret_cast<void *>(ggml_hrx_qsa_visibility);
+    }
+    if (strcmp(name, "ggml_backend_hrx_qsa_rank_bitmap") == 0) {
+        return reinterpret_cast<void *>(ggml_hrx_qsa_rank_bitmap);
+    }
+    if (strcmp(name, "ggml_backend_hrx_qsa_selected_prefill") == 0) {
+        return reinterpret_cast<void *>(ggml_backend_hrx_device_supports_op);
+    }
     if (strcmp(name, "ggml_backend_hrx_npu_device") == 0) {
         return reinterpret_cast<void *>(ggml_backend_hrx_npu_device);
     }

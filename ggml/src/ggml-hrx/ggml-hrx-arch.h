@@ -24,6 +24,8 @@ struct ggml_hrx_tune {
     int nodes_first_submit; // The interval starts here and doubles up to nodes_per_submit.
     // get_tensor_async copies through mapped host memory instead of hrx_stream_copy_d2h.
     bool mapped_readback;
+    // get_tensor_n / set_tensor_n copy with host threads through the host address of device buffers (unified memory).
+    bool host_copy;
 
     // Index: the weight tensor type (src0).
     ggml_hrx_mul_mat_vec_tune mul_mat_vec[GGML_TYPE_COUNT];
@@ -39,6 +41,8 @@ struct ggml_hrx_tune {
     int64_t mul_mat_id_rec_load;
     int64_t mul_mat_id_wmma_load;
     int64_t mul_mat_id_wmma128_load;
+    // The K-quants (Q4_K, Q6_K) have no 64-route kernel: from mul_mat_id_kq_wmma_load the 128-route kernel runs, below it the 8-bit GEMVs.
+    int64_t mul_mat_id_kq_wmma_load;
 
     int64_t rms_norm_rows_max;  // At most 2048. Longer rows use one workgroup for each row.
     int64_t rms_norm_lanes_max; // 16, 32 or 64. Lanes for each row.

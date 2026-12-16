@@ -23,6 +23,7 @@ enum ggml_hrx_unary_code {
     GGML_HRX_UNARY_SGN     = 14,
     GGML_HRX_UNARY_STEP    = 15,
     GGML_HRX_UNARY_SCALE   = 16,
+    GGML_HRX_UNARY_SOFTPLUS = 17,
 };
 
 static int ggml_hrx_unary_code(const ggml_tensor * op) {
@@ -46,6 +47,7 @@ static int ggml_hrx_unary_code(const ggml_tensor * op) {
                 case GGML_UNARY_OP_GELU:    return GGML_HRX_UNARY_GELU;
                 case GGML_UNARY_OP_SGN:     return GGML_HRX_UNARY_SGN;
                 case GGML_UNARY_OP_STEP:    return GGML_HRX_UNARY_STEP;
+                case GGML_UNARY_OP_SOFTPLUS: return GGML_HRX_UNARY_SOFTPLUS;
                 default:                    return -1;
             }
         default: return -1;

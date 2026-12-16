@@ -1,0 +1,46 @@
+target.decl @ggml_wave32
+
+kernel.def target(@ggml_wave32) export("ggml_qsa_visibility") @ggml_qsa_visibility(%groups: index, %rows: index) {
+  %one = index.constant 1 : index
+  %threads = index.constant 64 : index
+  kernel.launch.config workgroups(%groups, %rows, %one) workgroup_size(%threads, %one, %one) : index
+} launch(%width: index, %queries: index, %begin: index, %bias: index, %out: buffer) {
+  %zero = index.constant 0 : offset
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c4 = index.constant 4 : index
+  %c64 = index.constant 64 : index
+  %group = kernel.workgroup.id<x> : index
+  %lane = kernel.workitem.id<x> : index
+  %x0 = index.madd %group, %c64, %lane : index
+  %x = index.assume %x0 [lt(%x0, %width)] : index
+  %q0 = kernel.workgroup.id<y> : index
+  %q = index.assume %q0 [lt(%q0, %queries)] : index
+  %pos = index.add %begin, %q : index
+  %limit = index.add %pos, %c1 : index
+  %mask = index.cmp eq, %bias, %c0 : index
+  scf.if %mask {
+    %dst = buffer.view %out[%zero] : buffer -> view<[%queries]x[%width]xi16>
+    %live = index.cmp ult, %x, %limit : index
+    %keep = scalar.constant 0 : i32
+    %drop = scalar.constant 64512 : i32
+    %bits = scf.select %live, %keep, %drop : i32
+    %v = scalar.trunci %bits : i32 to i16
+    view.store %v, %dst[%q, %x] : i16, view<[%queries]x[%width]xi16>
+  } else {
+    %table = buffer.view %out[%zero] : buffer -> view<[%queries]x[%width]xf32>
+    %end = index.add %begin, %queries : index
+    %complete = index.div %end, %c4 : index
+    %tail = index.div %limit, %c4 : index
+    %past = index.cmp ult, %x, %tail : index
+    %unused = index.cmp ult, %complete, %x : index
+    %z = scalar.constant 0.0 : f32
+    %high = scalar.constant 1000000000.0 : f32
+    %neg = scalar.constant -8388608 : i32
+    %inf = scalar.bitcast %neg : i32 to f32
+    %active = scf.select %past, %z, %high : f32
+    %value = scf.select %unused, %inf, %active : f32
+    view.store %value, %table[%q, %x] : f32, view<[%queries]x[%width]xf32>
+  }
+  kernel.return
+}

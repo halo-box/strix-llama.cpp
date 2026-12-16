@@ -1,0 +1,165 @@
+func.decl @ggml_q5_exact_dot4(%a: i32, %b: i32) -> (i32)
+
+func.def inline @ggml_q6_exact_scale(%w: view<105xi16>, %g: index) -> (i32) {
+  %c2 = index.constant 2 : index
+  %c8 = index.constant 8 : index
+  %c96 = index.constant 96 : index
+  %byte = index.rem %g, %c2 : index
+  %shift0 = index.mul %byte, %c8 : index
+  %shift = index.cast %shift0 : index to i32
+  %group = index.div %g, %c2 : index
+  %at = index.add %group, %c96 : index
+  %raw = view.load %w[%at] : view<105xi16> -> i16
+  %bits = scalar.extui %raw : i16 to i32
+  %field = scalar.shrui %bits, %shift : i32
+  %mask = scalar.constant 255 : i32
+  %bias = scalar.constant 128 : i32
+  %unsigned = scalar.andi %field, %mask : i32
+  %flip = scalar.xori %unsigned, %bias : i32
+  %signed = scalar.subi %flip, %bias : i32
+  func.return %signed : i32
+}
+
+func.def inline @ggml_q6_exact_codes16(%w: view<105xi16>, %g: index) -> (vector<4xi32>) {
+  %c2 = index.constant 2 : index
+  %c4 = index.constant 4 : index
+  %c8 = index.constant 8 : index
+  %c16 = index.constant 16 : index
+  %c32 = index.constant 32 : index
+  %c64 = index.constant 64 : index
+  %group = index.assume %g [range(%g, 0, 15)] : index
+  %half = index.div %group, %c8 : index
+  %a = index.div %group, %c2 : index
+  %part = index.rem %a, %c4 : index
+  %lane = index.rem %group, %c2 : index
+  %within = index.mul %lane, %c8 : index
+  %parity = index.rem %part, %c2 : index
+  %plane = index.div %part, %c2 : index
+  %l_base = index.mul %half, %c32 : index
+  %l_part = index.madd %parity, %c16, %l_base : index
+  %l_at = index.add %l_part, %within : index
+  %h_base = index.madd %half, %c16, %c64 : index
+  %h_at = index.add %h_base, %within : index
+  %l0 = vector.load %w[%l_at] : view<105xi16> -> vector<8xi16>
+  %h0 = vector.load %w[%h_at] : view<105xi16> -> vector<8xi16>
+  %l = vector.bitcast %l0 : vector<8xi16> to vector<4xi32>
+  %h = vector.bitcast %h0 : vector<8xi16> to vector<4xi32>
+  %l_shift0 = index.mul %plane, %c4 : index
+  %h_shift0 = index.mul %part, %c2 : index
+  %ls = index.cast %l_shift0 : index to i32
+  %hs = index.cast %h_shift0 : index to i32
+  %lsv = vector.splat %ls : vector<4xi32>
+  %hsv = vector.splat %hs : vector<4xi32>
+  %shift4 = vector.splati 4 : vector<4xi32>
+  %lmask = vector.splati 252645135 : vector<4xi32>
+  %hmask = vector.splati 50529027 : vector<4xi32>
+  %lo0 = vector.shrui %l, %lsv : vector<4xi32>
+  %hi0 = vector.shrui %h, %hsv : vector<4xi32>
+  %lo = vector.andi %lo0, %lmask : vector<4xi32>
+  %hi1 = vector.andi %hi0, %hmask : vector<4xi32>
+  %hi = vector.shli %hi1, %shift4 : vector<4xi32>
+  %word = vector.ori %lo, %hi : vector<4xi32>
+  func.return %word : vector<4xi32>
+}
+
+func.def inline @ggml_q6_exact_slab(%weight: buffer, %wo: offset, %scratch: buffer, %qo: offset, %lane: index) -> (f32, f32, f32, i32, i32) {
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c2 = index.constant 2 : index
+  %c4 = index.constant 4 : index
+  %c8 = index.constant 8 : index
+  %zero = scalar.constant 0 : i32
+  %fz = scalar.constant 0.0 : f32
+  %ones = scalar.constant 16843009 : i32
+  %bias = scalar.constant 32 : i32
+  %w = buffer.view %weight[%wo] : buffer -> view<105xi16>
+  %q = buffer.view %scratch[%qo] : buffer -> view<73xi32>
+  %d_bits = view.load %w[104] : view<105xi16> -> i16
+  %half = scalar.bitcast %d_bits : i16 to f16
+  %d = scalar.extf %half : f16 to f32
+  %q_bits = view.load %q[0] : view<73xi32> -> i32
+  %qd = scalar.bitcast %q_bits : i32 to f32
+  %half_group = index.div %lane, %c4 : index
+  %word = index.rem %lane, %c4 : index
+  %raw = scf.for %part = [%c0 to %c8 step %c1](%a = %zero : i32) -> (i32) unroll {
+    %g = index.madd %part, %c2, %half_group : index
+    %v = func.call @ggml_q6_exact_codes16(%w, %g) : (view<105xi16>, index) -> (vector<4xi32>)
+    %wi = vector.extract %v[%word] : vector<4xi32> -> i32
+    %qa0 = index.madd %part, %c8, %lane : index
+    %qa = index.add %qa0, %c1 : index
+    %qi = view.load %q[%qa] : view<73xi32> -> i32
+    %dp = func.call @ggml_q5_exact_dot4(%wi, %qi) : (i32, i32) -> (i32)
+    %scale = func.call @ggml_q6_exact_scale(%w, %g) : (view<105xi16>, index) -> (i32)
+    %td = scalar.muli %dp, %scale : i32
+    %v_next = scalar.addi %a, %td : i32
+    scf.yield %v_next : i32
+  }
+  %correction = scf.for %sub = [%c0 to %c2 step %c1](%a = %zero : i32) -> (i32) unroll {
+    %g = index.madd %lane, %c2, %sub : index
+    %a0 = index.madd %g, %c4, %c1 : index
+    %src = vector.load %q[%a0] : view<73xi32> -> vector<4xi32>
+    %group_sum = scf.for %j = [%c0 to %c4 step %c1](%sum = %zero : i32) -> (i32) unroll {
+      %a1 = vector.extract %src[%j] : vector<4xi32> -> i32
+      %x = func.call @ggml_q5_exact_dot4(%a1, %ones) : (i32, i32) -> (i32)
+      %sn = scalar.addi %sum, %x : i32
+      scf.yield %sn : i32
+    }
+    %sc = func.call @ggml_q6_exact_scale(%w, %g) : (view<105xi16>, index) -> (i32)
+    %sg = scalar.muli %sc, %group_sum : i32
+    %cn = scalar.addi %a, %sg : i32
+    scf.yield %cn : i32
+  }
+  %scaled = scalar.muli %bias, %correction : i32
+  %value = scalar.subi %raw, %scaled : i32
+  func.return %d, %fz, %qd, %value, %zero : f32, f32, f32, i32, i32
+}
+
+func.def inline @ggml_q6_exact_tiled_slab(%weight: buffer, %scratch: buffer, %wo: offset, %qo: offset, %acc: vector<8xf32>, %parity: index) -> (vector<8xf32>) {
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c2 = index.constant 2 : index
+  %c4 = index.constant 4 : index
+  %c8 = index.constant 8 : index
+  %c16 = index.constant 16 : index
+  %w = buffer.view %weight[%wo] : buffer -> view<105xi16>
+  %q = buffer.view %scratch[%qo] : buffer -> view<73xi32>
+  %d_bits = view.load %w[104] : view<105xi16> -> i16
+  %d_h = scalar.bitcast %d_bits : i16 to f16
+  %d = scalar.extf %d_h : f16 to f32
+  %zf = vector.splatf 0.0 : vector<8xf32>
+  %zi = vector.splati 0 : vector<8xi32>
+  %bias = vector.splati 32 : vector<16xi8>
+  %i_init = vector.fragment<init> %zi shape [%c16, %c16] : vector<8xi32>
+  %schema = encoding.define #encoding.operand<element_format=i8, payload_elements=16, payload_registers=4> : encoding<schema>
+  %dot = scf.for %g = [%c0 to %c16 step %c1](%a = %zi : vector<8xi32>) -> (vector<8xi32>) unroll {
+    %q_at = index.madd %g, %c4, %c1 : index
+    %x = vector.load %q[%q_at] : view<73xi32> -> vector<4xi32>
+    %raw = func.call @ggml_q6_exact_codes16(%w, %g) : (view<105xi16>, index) -> (vector<4xi32>)
+    %wc = vector.bitcast %raw : vector<4xi32> to vector<16xi8>
+    %signed_w = vector.subi %wc, %bias : vector<16xi8>
+    %w_frag = vector.bitcast %signed_w : vector<16xi8> to vector<4xi32>
+    %lhs = vector.fragment<lhs> %x shape [%c16, %c16] using {schema = %schema : encoding<schema>} : vector<4xi32>
+    %rhs = vector.fragment<rhs> %w_frag shape [%c16, %c16] using {schema = %schema : encoding<schema>} : vector<4xi32>
+    %p = vector.mma %lhs, %rhs, %i_init : vector<4xi32>, vector<4xi32>, vector<8xi32>
+    %scale = func.call @ggml_q6_exact_scale(%w, %g) : (view<105xi16>, index) -> (i32)
+    %sv = vector.splat %scale : vector<8xi32>
+    %scaled = vector.muli %p, %sv : vector<8xi32>
+    %next = vector.addi %a, %scaled : vector<8xi32>
+    scf.yield %next : vector<8xi32>
+  }
+  %bits = view.load %q[0] : view<73xi32> -> i32
+  %qd = scalar.bitcast %bits : i32 to f32
+  %width = scalar.constant 32 : i32
+  %scales = scf.for %j = [%c0 to %c8 step %c1](%v = %zf : vector<8xf32>) -> (vector<8xf32>) unroll {
+    %col = index.madd %j, %c2, %parity : index
+    %src = index.cast %col : index to i32
+    %x, %ok = kernel.subgroup.shuffle<index> %qd, %src, %width : f32, i32, i32
+    %ins = vector.insert %x into %v[%j] : f32, vector<8xf32>
+    scf.yield %ins : vector<8xf32>
+  }
+  %fd = vector.sitofp %dot : vector<8xi32> to vector<8xf32>
+  %ds = vector.splat %d : vector<8xf32>
+  %term = vector.mulf %ds, %fd : vector<8xf32>
+  %out = vector.fmaf %term, %scales, %acc : vector<8xf32>
+  func.return %out : vector<8xf32>
+}

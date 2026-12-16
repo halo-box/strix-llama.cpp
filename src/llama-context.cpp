@@ -426,6 +426,15 @@ llama_context::llama_context(
     if (const char * env = getenv("LLAMA_GDN_NORM_F16")) {
         cparams.fused_gdn_norm_f16 = atoi(env) != 0;
     }
+    // the f16 GDN output norm only from this many tokens per sequence. HRX takes a Q8_0 x f16 GEMM from 256 columns, so
+    // with 32 its probe falls to the CPU and the norm stays f32 for every ubatch.
+    cparams.gdn_norm_f16_min = 32;
+    if (model.n_devices() > 0) {
+        auto * reg = ggml_backend_dev_backend_reg(model.devices[0].dev);
+        if (reg && std::strcmp(ggml_backend_reg_name(reg), "HRX") == 0) {
+            cparams.gdn_norm_f16_min = 256;
+        }
+    }
 
     // only the indexer models build this mask, skip the probe for the others
     cparams.fused_top_k_mask = true;
@@ -720,6 +729,14 @@ llama_context::llama_context(
 
         cparams.pipeline_parallel = pipeline_parallel;
 
+        const bool is_draft = cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP;
+        if (!graph_reuse_disable && model.arch == LLM_ARCH_QWEN4EXP && model.n_devices() == 1 &&
+            cparams.n_seq_max == 1 && (cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT || is_draft) &&
+            cparams.offload_kqv && !pipeline_parallel && cparams.moe_cache_size == 0 && !model.no_alloc()) {
+            auto * reg = ggml_backend_dev_backend_reg(model.devices[0].dev);
+            verifier_graphs_enabled = reg && std::strcmp(ggml_backend_reg_name(reg), "HRX") == 0;
+        }
+
         if (cparams.pipeline_parallel) {
             LLAMA_LOG_INFO("%s: pipeline parallelism enabled\n", __func__);
         }
@@ -730,8 +747,9 @@ llama_context::llama_context(
 
         // the draft vocabulary subset belongs to this context; contexts that ask for the same N share one copy
         if (cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP && params.mtp_draft_vocab > 0) {
-            mtp_draft = model.mtp_draft_vocab_get(params.mtp_draft_vocab,
-                    cparams.ctx_other ? &cparams.ctx_other->get_model() : nullptr);
+            // the target model, not only cparams.ctx_other: the HRX compact head reads the target's LM head
+            const auto * head_ctx = params.ctx_other;
+            mtp_draft = model.mtp_draft_vocab_get(params.mtp_draft_vocab, head_ctx ? &head_ctx->get_model() : nullptr);
             if (mtp_draft) {
                 cparams.mtp_draft_vocab = mtp_draft->n_keep;
             }
@@ -760,6 +778,7 @@ llama_context::llama_context(
 llama_context::~llama_context() {
     // wait for any pending asynchronous copies into the output buffers before they are freed
     synchronize();
+    sched_clear_verifier();
 
     // when training, ggml_opt allocates extra buffers through the scheduler, so the sizes no longer match the expectation
     if (!model.no_alloc() && !opt_ctx) {
@@ -909,12 +928,14 @@ void llama_context::resolve_fused_ops(const llama_memory_context_i * mctx, uint3
                 break;
             }
         }
+        llm_fused_op_probe gdn_norm_probe = llm_fused_op_gdn_norm_f16_probe;
+        gdn_norm_probe.n_tokens_per_seq   = cparams.gdn_norm_f16_min;
         cparams.fused_gdn_norm_f16 = cparams.fused_gdn_norm_f16 && gdn_f16_devs &&
-            llm_fused_op_gdn_norm_f16_probe.n_tokens_per_seq*n_seqs <= cparams.n_ubatch;
+            gdn_norm_probe.n_tokens_per_seq*n_seqs <= cparams.n_ubatch;
         if (cparams.fused_gdn_norm_f16) {
             LLAMA_LOG_INFO("%s: resolving f16 GDN output norm support:\n", func);
         }
-        resolve(llm_fused_op_gdn_norm_f16_probe, cparams.fused_gdn_norm_f16);
+        resolve(gdn_norm_probe, cparams.fused_gdn_norm_f16);
         cparams.auto_fgdnn16 = false;
     }
 
@@ -977,6 +998,49 @@ void llama_context::sched_new(const sched_params & params) {
     sched_params_cur = params;
 }
 
+void llama_context::sched_select_verifier(uint32_t width) {
+    if (!verifier_graphs) {
+        if (width == 0) {
+            return;
+        }
+        verifier_graphs = std::make_unique<verifier_graph_cache>();
+    }
+    auto & cache = *verifier_graphs;
+    if (cache.active_width == width) {
+        return;
+    }
+    // A parked scheduler owns its graph allocations. Complete all output copies before changing slots.
+    ggml_backend_sched_synchronize(sched.get());
+
+    auto & prev = cache.parked[cache.active_width];
+    GGML_ASSERT(!prev.sched);
+    prev.results       = std::move(gf_res_prev);
+    prev.sched         = std::move(sched);
+    prev.active_result = gf_res_prev_active;
+
+    auto & next = cache.parked[width];
+    gf_res_prev        = std::move(next.results);
+    sched              = std::move(next.sched);
+    gf_res_prev_active = next.active_result;
+    next.active_result = nullptr;
+    cache.active_width = width;
+
+    if (!sched) {
+        sched_new(sched_params_cur);
+        for (auto & res : gf_res_prev) {
+            res = std::make_unique<llm_graph_result>(sched_params_cur.max_nodes);
+        }
+    }
+    ggml_backend_sched_set_eval_callback(sched.get(), cparams.cb_eval, cparams.cb_eval_user_data);
+}
+
+void llama_context::sched_clear_verifier() {
+    if (verifier_graphs) {
+        sched_select_verifier(0);
+        verifier_graphs.reset();
+    }
+}
+
 void llama_context::sched_reserve() {
     if (!sched_need_reserve) {
         return;
@@ -987,6 +1051,7 @@ void llama_context::sched_reserve() {
     LLAMA_LOG_INFO("%s: reserving ...\n", __func__);
 
     synchronize();
+    sched_clear_verifier();
 
     const int64_t t_start_us = ggml_time_us();
 
@@ -1255,6 +1320,8 @@ bool llama_context::memory_update(bool optimize) {
                     return false;
                 }
         }
+
+        sched_clear_verifier();
 
         // reset the previous graph results to make sure that they won't be reused
         // TODO: make mctx->apply() report if a graph reserve is needed, then reset graph results only if the memory module reset the scheduler
@@ -2158,6 +2225,16 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         LLAMA_LOG_ERROR("%s: failed to apply memory context\n", __func__);
         ret = GGML_STATUS_FAILED;
         return nullptr;
+    }
+
+    if (verifier_graphs_enabled) {
+        const bool cacheable = gtype == LLM_GRAPH_TYPE_DEFAULT && mctx && !opt_ctx &&
+            cparams.embeddings_nextn && !cparams.embeddings && ubatch.n_seqs == 1 && ubatch.n_seqs_unq == 1 &&
+            n_outputs == ubatch.n_tokens && ubatch.n_tokens <= verifier_graph_cache::max_width;
+        // Keep the one-token proposal allocated while the draft catches up without outputs.
+        const bool proposal = gtype == LLM_GRAPH_TYPE_DECODER_MTP && mctx && !opt_ctx &&
+            ubatch.n_tokens == 1 && n_outputs == 1 && ubatch.n_seqs == 1 && ubatch.n_seqs_unq == 1;
+        sched_select_verifier(cacheable || proposal ? ubatch.n_tokens : 0);
     }
 
     auto * res = get_gf_res_prev();
@@ -3503,6 +3580,7 @@ ggml_cgraph * llama_context::graph_reserve(
         LLAMA_LOG_DEBUG("%s: making n_tokens a multiple of n_seqs - n_tokens = %u, n_seqs = %u, n_outputs = %u\n", __func__, n_tokens, n_seqs, n_outputs);
     }
 
+    sched_clear_verifier();
     ggml_backend_sched_reset(sched.get());
 
     // when the scheduler is reset, we cannot reuse old graphs, so we reset the previous graph results
@@ -4913,6 +4991,13 @@ llama_memory_breakdown llama_context::memory_breakdown() const {
             ggml_backend_t             backend = backend_ptr.get();
             ggml_backend_buffer_type_t buft    = ggml_backend_sched_get_buffer_type(sched.get(), backend);
             ret[buft].compute += ggml_backend_sched_get_buffer_size(sched.get(), backend);
+            if (verifier_graphs) {
+                for (const auto & slot : verifier_graphs->parked) {
+                    if (slot.sched) {
+                        ret[buft].compute += ggml_backend_sched_get_buffer_size(slot.sched.get(), backend);
+                    }
+                }
+            }
         }
     }
     return ret;

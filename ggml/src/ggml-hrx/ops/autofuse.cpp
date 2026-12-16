@@ -22,7 +22,7 @@
 enum af_op : uint8_t {
     AF_ADD, AF_SUB, AF_MUL, AF_DIV,
     AF_SCALE, AF_CLAMP, AF_FILL,
-    AF_SQR, AF_SQRT, AF_LOG, AF_SIGMOID, AF_TANH, AF_EXP, AF_NEG, AF_ABS, AF_SILU, AF_RELU, AF_GELU, AF_SGN, AF_STEP,
+    AF_SQR, AF_SQRT, AF_LOG, AF_SIGMOID, AF_TANH, AF_EXP, AF_NEG, AF_ABS, AF_SILU, AF_RELU, AF_GELU, AF_SGN, AF_STEP, AF_SOFTPLUS,
     AF_COPY, // CPY, CONT, DUP and REPEAT of a binding, GET_ROWS
     AF_CONCAT,
     AF_SUM_ROWS, AF_RMS_NORM, AF_SOFT_MAX,
@@ -92,6 +92,8 @@ struct af_sout {
     int16_t node = 0;
     uint8_t vec  = 0; // rows kernel with vec4: the output row is contiguous, a chunk is one vector store
     uint8_t mask = 0; // stores only the domain box [lo, lo + n), at index i - lo. 2: the box in dim 0 is aligned to 4
+    uint8_t half = 0; // F16 output (a CPY to F16): RNE cast of the value
+    uint8_t pad  = 0; // no padding bytes in key()
 };
 
 // Everything that the generated source depends on. key() is the kernel cache key.
@@ -138,7 +140,7 @@ struct af_spec {
         }
         s += " |";
         for (const af_sout & o : outs) {
-            s += " " + std::to_string(o.node) + "." + std::to_string(o.vec) + "." + std::to_string(o.mask);
+            s += " " + std::to_string(o.node) + "." + std::to_string(o.vec) + "." + std::to_string(o.mask) + (o.half ? "h" : "");
         }
         s += " |";
         for (int16_t c : csrc) {
@@ -370,6 +372,7 @@ static int af_op_of(const ggml_tensor * t) {
                 case GGML_UNARY_OP_GELU:    return AF_GELU;
                 case GGML_UNARY_OP_SGN:     return AF_SGN;
                 case GGML_UNARY_OP_STEP:    return AF_STEP;
+                case GGML_UNARY_OP_SOFTPLUS: return AF_SOFTPLUS;
                 default:                    return -1;
             }
         default: return -1;
@@ -1091,7 +1094,9 @@ static bool af_add_node_impl(af_builder & b, const ggml_tensor * t) {
         b.stop = "node limit";
         return false;
     }
-    if (!af_tensor_ok(t)) {
+    // A CPY to F16 joins only as a store of a region value (af_add_store).
+    const bool half = t->op == GGML_OP_CPY && t->type == GGML_TYPE_F16;
+    if (!af_tensor_ok(t, half ? GGML_TYPE_F16 : GGML_TYPE_F32)) {
         b.stop = "type or layout";
         return false;
     }
@@ -1110,6 +1115,10 @@ static bool af_add_node_impl(af_builder & b, const ggml_tensor * t) {
         if (st != 0) {
             return st > 0;
         }
+    }
+    if (half) {
+        b.stop = "copy to F16 of an outside value";
+        return false;
     }
 
     // Domain. A reduction gives the row length of its input.
@@ -1563,7 +1572,7 @@ static bool af_finish(const ggml_cgraph * g, int first, af_builder & b, std::vec
     std::vector<int> nop_of(od.size(), -1);
     for (const af_builder::dest & e : b.extra) {
         const bool al4 = e.o.lo[0] % 4 == 0 && e.o.n[0] % 4 == 0;
-        b.spec.outs.push_back({ (int16_t) e.node, 0, (uint8_t) (!e.o.mask ? 0 : al4 ? 2 : 1) });
+        b.spec.outs.push_back({ (int16_t) e.node, 0, (uint8_t) (!e.o.mask ? 0 : al4 ? 2 : 1), (uint8_t) (e.o.t->type == GGML_TYPE_F16) });
         od.push_back(e.o);
         nop_of.push_back(e.nop);
     }
@@ -1818,6 +1827,37 @@ func.def inline @af_store4(%buf: buffer, %span: index, %idx: index, %value: vect
   %ok = index.cmp ult, %last, %span : index
   scf.if %ok {
     vector.store %value, %view[%off] : vector<4xf32>, view<[%span]xf32>
+  }
+  func.return
+}
+)";
+
+// F16 stores: RNE cast, the same as the F16 conversion in the matrix-op kernels.
+static const char * af_half = R"(
+func.def inline @af_storeh(%buf: buffer, %span: index, %idx: index, %value: f32) {
+  %zero = index.constant 0 : offset
+  %view = buffer.view %buf[%zero] : buffer -> view<[%span]xf16>
+  %off = index.assume %idx [range(%idx, 0, 2147483646)] : index
+  %ok = index.cmp ult, %off, %span : index
+  scf.if %ok {
+    %h = scalar.fptrunc %value : f32 to f16
+    view.store %h, %view[%off] : f16, view<[%span]xf16>
+  }
+  func.return
+}
+)";
+
+static const char * af_half4 = R"(
+func.def inline @af_store4h(%buf: buffer, %span: index, %idx: index, %value: vector<4xf32>) {
+  %zero = index.constant 0 : offset
+  %c3 = index.constant 3 : index
+  %view = buffer.view %buf[%zero] : buffer -> view<[%span]xf16>
+  %off = index.assume %idx [range(%idx, 0, 2147483640)] : index
+  %last = index.add %off, %c3 : index
+  %ok = index.cmp ult, %last, %span : index
+  scf.if %ok {
+    %h = vector.fptrunc %value : vector<4xf32> to vector<4xf16>
+    vector.store %h, %view[%off] : vector<4xf16>, view<[%span]xf16>
   }
   func.return
 }
@@ -2221,6 +2261,7 @@ struct af_codegen {
             case AF_NEG:  return un("scalar.negf");
             case AF_ABS:  return un("scalar.absf");
             case AF_SILU: return un("scalar.siluf");
+            case AF_SOFTPLUS: return un("scalar.softplusf");
             case AF_GELU: return un("scalar.geluf<tanh, afn>");
             case AF_SGN:  return un("scalar.signf");
             case AF_RELU:
@@ -2286,7 +2327,8 @@ struct af_codegen {
         } else {
             g.line(off + " = index.add " + ovar(o, "base") + ", " + e0 + " : index");
         }
-        g.line("func.call @af_store4(%O" + std::to_string(o) + ", " + ovar(o, "sp") + ", " + off + ", " + v + ") : (buffer, index, index, vector<4xf32>)");
+        g.line(std::string("func.call @af_store4") + (sp.outs[o].half ? "h" : "") + "(%O" + std::to_string(o) + ", " + ovar(o, "sp") + ", " + off + ", " + v +
+               ") : (buffer, index, index, vector<4xf32>)");
         if (sp.outs[o].mask) {
             g.line("}");
         }
@@ -2301,7 +2343,8 @@ struct af_codegen {
             g.line(a + " = index.add " + off + ", " + p + " : index");
             g.line(ok + " = scalar.andi " + ovar(o, "ok") + ", " + bx.second + " : i1");
             g.line("scf.if " + ok + " {");
-            g.line("func.call @af_store(%O" + std::to_string(o) + ", " + ovar(o, "sp") + ", " + a + ", " + v + ") : (buffer, index, index, f32)");
+            g.line(std::string("func.call @af_store") + (sp.outs[o].half ? "h" : "") + "(%O" + std::to_string(o) + ", " + ovar(o, "sp") + ", " + a + ", " + v +
+                   ") : (buffer, index, index, f32)");
             g.line("}");
             return;
         }
@@ -2311,21 +2354,27 @@ struct af_codegen {
             g.line(a + " = index.add " + off + ", " + p + " : index");
             off = a;
         }
-        g.line("func.call @af_store(%O" + std::to_string(o) + ", " + ovar(o, "sp") + ", " + off + ", " + v + ") : (buffer, index, index, f32)");
+        g.line(std::string("func.call @af_store") + (sp.outs[o].half ? "h" : "") + "(%O" + std::to_string(o) + ", " + ovar(o, "sp") + ", " + off + ", " + v +
+               ") : (buffer, index, index, f32)");
     }
 
     std::string helpers() const {
-        bool tanh = false, gather = false;
+        bool tanh = false, gather = false, half = false;
         for (const af_snode & n : sp.nodes) {
             tanh = tanh || n.op == AF_TANH;
         }
         for (const af_sbinding & b : sp.bindings) {
             gather = gather || b.gather;
         }
+        for (const af_sout & o : sp.outs) {
+            half = half || o.half;
+        }
         std::string h = af_helpers;
         h += tanh ? af_tanh : "";
         h += gather ? af_gather : "";
         h += sp.vec4 ? af_vec4 : "";
+        h += half ? af_half : "";
+        h += half && sp.vec4 ? af_half4 : "";
         return h;
     }
 
@@ -3211,7 +3260,7 @@ struct af_codegen {
 static std::string af_generate_parts(const std::vector<const af_spec *> & parts, const std::string & sym) {
     std::string head = "// Generated by the HRX auto-fusion, " + std::to_string(parts.size()) + " parts.\n\ntarget.decl @ggml_wave64\n";
     std::string helpers, funcs, args, bargs, calls;
-    bool        tanh = false, gather = false, vec4 = false;
+    bool        tanh = false, gather = false, vec4 = false, half = false;
     for (size_t k = 0; k < parts.size(); ++k) {
         af_codegen gen(*parts[k]);
         const std::string fn  = sym + "_p" + std::to_string(k);
@@ -3222,6 +3271,9 @@ static std::string af_generate_parts(const std::vector<const af_spec *> & parts,
         }
         for (const af_sbinding & b : parts[k]->bindings) {
             gather = gather || b.gather;
+        }
+        for (const af_sout & o : parts[k]->outs) {
+            half = half || o.half;
         }
         vec4 = vec4 || parts[k]->vec4;
         if (k > 0) {
@@ -3239,6 +3291,8 @@ static std::string af_generate_parts(const std::vector<const af_spec *> & parts,
     helpers += tanh ? af_tanh : "";
     helpers += gather ? af_gather : "";
     helpers += vec4 ? af_vec4 : "";
+    helpers += half ? af_half : "";
+    helpers += half && vec4 ? af_half4 : "";
     std::string src = head + helpers + funcs;
     src += "\nkernel.def target(@ggml_wave64) export(\"" + sym + "\") @" + sym + "(%w: index) {\n";
     src += "  %one = index.constant 1 : index\n";
@@ -3407,7 +3461,7 @@ static bool af_scalars(const af_builder & b, const std::vector<af_odata> & od, c
         for (int j = 0; j < GGML_MAX_DIMS; ++j) {
             s.push_back(l.ts[4 * t + j]);
         }
-        s.push_back((int64_t) (ggml_nbytes(od[o].t) / 4));
+        s.push_back((int64_t) (ggml_nbytes(od[o].t) / ggml_type_size(od[o].t->type)));
         s.push_back(od[o].off);
         if (od[o].mask) {
             for (int j = 0; j < GGML_MAX_DIMS; ++j) {

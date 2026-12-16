@@ -39,6 +39,7 @@
 #include <regex>
 #include <sstream>
 #include <stdexcept>
+#include <tuple>
 #include <string>
 #include <vector>
 
@@ -1398,7 +1399,7 @@ struct llama_model::impl {
 
     // MTP draft vocabulary subsets by (n_keep, buffer type), alive while a context holds one
     std::mutex mtp_draft_mutex;
-    std::map<std::pair<int32_t, ggml_backend_buffer_type_t>, std::weak_ptr<const llama_mtp_draft_vocab>> mtp_draft_cache;
+    std::map<std::tuple<int32_t, ggml_backend_buffer_type_t, uintptr_t>, std::weak_ptr<const llama_mtp_draft_vocab>> mtp_draft_cache;
 };
 
 bool llama_prec_policy::apply(ggml_tensor * res) const {
@@ -2664,13 +2665,24 @@ void llama_model_base::load_tensors_exl3() {
 }
 
 ggml_tensor * llama_model_base::create_tensor(llama_model_loader & ml, const LLM_TN_IMPL & tn, const std::initializer_list<int64_t> & ne, int flags) {
+    const buft_list_t * buft_list_input = pimpl->dev_input.buft_list;
+    if (arch == LLM_ARCH_QWEN4EXP && tn.tensor == LLM_TENSOR_TOKEN_EMBD && !(flags & TENSOR_DUPLICATED) &&
+            !pimpl->dev_layer.empty()) {
+        const auto & first = pimpl->dev_layer.front();
+        const auto * w = ml.get_tensor_meta(tn.str().c_str());
+        // Keep ordinary token rows off the file mapping. The loader probes GET_ROWS and falls back to CPU.
+        if (w && w->ne[0] == 2048 && (w->type == GGML_TYPE_IQ4_NL || w->type == GGML_TYPE_Q8_0) &&
+                llama_backend_has_feature(first.dev, "DEVICE_TOKEN_EMBEDDINGS")) {
+            buft_list_input = first.buft_list;
+        }
+    }
     const buft_list_t * buft_list_layer = nullptr;
     if (tn.bid != -1) {
         // blocks that are not model layers (e.g. the blocks of a head) go with the output
         buft_list_layer = (size_t) tn.bid < pimpl->dev_layer.size() ? pimpl->dev_layer.at(tn.bid).buft_list : pimpl->dev_output.buft_list;
     }
     return ml.create_tensor(
-        hparams, &pimpl->cpu_buft_list, pimpl->dev_input.buft_list, pimpl->dev_output.buft_list, buft_list_layer,
+        hparams, &pimpl->cpu_buft_list, buft_list_input, pimpl->dev_output.buft_list, buft_list_layer,
         tn, ne, flags);
 }
 
@@ -3087,13 +3099,59 @@ static bool mtp_draft_vocab_ids_follow_merge_order(const llama_vocab & vocab, st
     return true;
 }
 
+// The pinned Qwen4 Loom card chooses the positive extreme on a tie and rounds the code with one FMA.
+static void llama_mtp_draft_q4_0_row(const float * src, uint8_t * dst, int64_t n) {
+    constexpr int block = 32;
+    for (int64_t i = 0; i < n; i += block, dst += 18) {
+        const auto minmax = std::minmax_element(src + i, src + i + block);
+        const float hi = *minmax.second;
+        const float lo = *minmax.first;
+        const float d = (hi >= -lo ? hi : lo) / -8.0f;
+        const float inv = d != 0.0f ? 1.0f / d : 0.0f;
+        const ggml_fp16_t d16 = ggml_fp32_to_fp16(d);
+        std::memcpy(dst, &d16, sizeof(d16));
+        for (int j = 0; j < block / 2; ++j) {
+            const int a = (int) std::clamp(std::fma(src[i + j], inv, 8.5f), 0.0f, 15.0f);
+            const int b = (int) std::clamp(std::fma(src[i + j + block / 2], inv, 8.5f), 0.0f, 15.0f);
+            dst[sizeof(d16) + j] = uint8_t(a | (b << 4));
+        }
+    }
+}
+
 std::shared_ptr<const llama_mtp_draft_vocab> llama_model::mtp_draft_vocab_get(int32_t n_keep, const llama_model * head_src) const {
     if (n_keep <= 0) {
         return nullptr;
     }
     // a shared MTP sidecar (qwen4exp nextn_shared_target_tensors) has no LM head of its own and scores
     // with the target's: take the subset rows from there. The graph borrows the same tensor.
-    const ggml_tensor * out = output;
+    constexpr int32_t compact_n_keep = 65536;
+    constexpr int32_t compact_tail_first = 248044;
+    constexpr int32_t compact_vocab = 248320;
+    // HRX: the draft scores with a Q4_0 copy of the target's Q6_K head
+    const ggml_tensor * target_out = head_src ? head_src->output : nullptr;
+    auto * target_dev = target_out && target_out->buffer ? ggml_backend_buft_get_device(ggml_backend_buffer_get_type(target_out->buffer)) : nullptr;
+    auto * target_reg = target_dev ? ggml_backend_dev_backend_reg(target_dev) : nullptr;
+    bool compact = false;
+    if (target_reg != nullptr && std::strcmp(ggml_backend_reg_name(target_reg), "HRX") == 0) {
+        compact = arch == LLM_ARCH_QWEN4EXP && head_src != nullptr && head_src->arch == arch &&
+            target_out != nullptr && target_out->buffer != nullptr && target_out->data != nullptr &&
+            target_out->type == GGML_TYPE_Q6_K && target_out->ne[0] == 2048 && target_out->ne[1] == compact_vocab &&
+            hparams.n_embd == target_out->ne[0] && output_s == nullptr && head_src->output_s == nullptr &&
+            n_keep == compact_n_keep && vocab.n_tokens() == compact_vocab && head_src->vocab.n_tokens() == compact_vocab &&
+            vocab.token_eos() >= compact_tail_first && vocab.token_eos() < compact_vocab &&
+            head_src->vocab.token_eos() == vocab.token_eos();
+        if (!compact) {
+            auto * buft = ggml_backend_buffer_get_type(target_out->buffer);
+            LLAMA_LOG_WARN("%s: Q4_0 compact MTP not available, using normal shortlist (arch %d/%d, head %s, buffer %s, shape %lld x %lld, embd %d, scale %d/%d, vocab %u/%u, cutoff %d, EOS %d/%d)\n",
+                           __func__, (int) arch, head_src ? (int) head_src->arch : -1,
+                           target_out ? ggml_type_name(target_out->type) : "none", buft ? ggml_backend_buft_name(buft) : "none",
+                           (long long) (target_out ? target_out->ne[0] : 0), (long long) (target_out ? target_out->ne[1] : 0),
+                           (int) hparams.n_embd, (int) (output_s != nullptr), (int) (head_src && head_src->output_s != nullptr),
+                           vocab.n_tokens(), head_src ? head_src->vocab.n_tokens() : 0u, n_keep,
+                           vocab.token_eos(), head_src ? head_src->vocab.token_eos() : -1);
+        }
+    }
+    const ggml_tensor * out = compact ? target_out : output;
     if (out == nullptr && head_src != nullptr && head_src != this) {
         if (head_src->hparams.n_embd != hparams.n_embd || head_src->vocab.n_tokens() != vocab.n_tokens()) {
             LLAMA_LOG_WARN("%s: mtp_draft_vocab = %d ignored: draft and target LM heads disagree in shape\n", __func__, n_keep);
@@ -3129,7 +3187,7 @@ std::shared_ptr<const llama_mtp_draft_vocab> llama_model::mtp_draft_vocab_get(in
     for (auto it = cache.begin(); it != cache.end(); ) {
         it = it->second.expired() ? cache.erase(it) : std::next(it);
     }
-    const auto key = std::make_pair(n_keep, buft);
+    const auto key = std::make_tuple(n_keep, buft, compact ? reinterpret_cast<uintptr_t>(out) : uintptr_t(0));
     if (auto it = cache.find(key); it != cache.end()) {
         return it->second.lock();
     }
@@ -3143,7 +3201,9 @@ std::shared_ptr<const llama_mtp_draft_vocab> llama_model::mtp_draft_vocab_get(in
     ids.reserve(n_vocab);
     for (int t = 0; t < n_vocab; ++t) {
         const int attr = (int) vocab.token_get_attr(t);
-        if (t < n_keep || (attr & (LLAMA_TOKEN_ATTR_CONTROL | LLAMA_TOKEN_ATTR_USER_DEFINED))) {
+        const bool include = compact ? (t < n_keep || t >= compact_tail_first) :
+            (t < n_keep || (attr & (LLAMA_TOKEN_ATTR_CONTROL | LLAMA_TOKEN_ATTR_USER_DEFINED)));
+        if (include) {
             ids.push_back(t);
         }
     }
@@ -3151,26 +3211,54 @@ std::shared_ptr<const llama_mtp_draft_vocab> llama_model::mtp_draft_vocab_get(in
     if (n_sel >= out->ne[1]) {
         return nullptr;
     }
-    const size_t row_bytes = out->nb[1];
+    const ggml_type head_type = compact ? GGML_TYPE_Q4_0 : out->type;
+    const size_t src_row_bytes = out->nb[1];
+    const size_t row_bytes = compact ? ggml_row_size(head_type, out->ne[0]) : src_row_bytes;
     std::vector<uint8_t> host((size_t) n_sel * row_bytes);
+    std::vector<uint8_t> staging;
+    std::vector<float> decoded;
+    constexpr size_t stripe = 512;
+    if (compact) {
+        staging.resize(stripe * src_row_bytes);
+        decoded.resize(out->ne[0]);
+    }
     for (size_t j = 0; j < ids.size(); ) {
         size_t k = j;
         while (k + 1 < ids.size() && ids[k + 1] == ids[k] + 1) {
             k++;
         }
-        ggml_backend_tensor_get(out, host.data() + j * row_bytes, (size_t) ids[j] * row_bytes, (k - j + 1) * row_bytes);
-        j = k + 1;
+        if (!compact) {
+            ggml_backend_tensor_get(out, host.data() + j * row_bytes, (size_t) ids[j] * src_row_bytes, (k - j + 1) * row_bytes);
+            j = k + 1;
+            continue;
+        }
+        const auto dequantize = ggml_get_type_traits(out->type)->to_float;
+        while (j <= k) {
+            const size_t rows = std::min(stripe, k - j + 1);
+            ggml_backend_tensor_get(out, staging.data(), (size_t) ids[j] * src_row_bytes, rows * src_row_bytes);
+            for (size_t i = 0; i < rows; ++i) {
+                dequantize(staging.data() + i * src_row_bytes, decoded.data(), out->ne[0]);
+                llama_mtp_draft_q4_0_row(decoded.data(), host.data() + (j + i) * row_bytes, out->ne[0]);
+            }
+            j += rows;
+        }
     }
 
     auto res = std::make_shared<llama_mtp_draft_vocab>();
     res->n_keep = n_keep;
+    res->target_compact = compact;
 
-    ggml_init_params ip = { 2 * ggml_tensor_overhead(), nullptr, true };
+    const bool top_k = compact;
+    ggml_init_params ip = { (top_k ? 3 : 2) * ggml_tensor_overhead(), nullptr, true };
     res->ctx.reset(ggml_init(ip));
-    res->head = ggml_new_tensor_2d(res->ctx.get(), out->type, out->ne[0], n_sel);
+    res->head = ggml_new_tensor_2d(res->ctx.get(), head_type, out->ne[0], n_sel);
     res->ids  = ggml_new_tensor_1d(res->ctx.get(), GGML_TYPE_I64, n_sel);
     ggml_format_name(res->head, "mtp_draft_head_%d", n_keep);
     ggml_format_name(res->ids,  "mtp_draft_ids_%d",  n_keep);
+    if (top_k) {
+        res->ids_i32 = ggml_new_tensor_1d(res->ctx.get(), GGML_TYPE_I32, n_sel);
+        ggml_set_name(res->ids_i32, "mtp_compact_candidates");
+    }
     res->buf.reset(ggml_backend_alloc_ctx_tensors_from_buft(res->ctx.get(), buft));
     if (!res->buf) {
         LLAMA_LOG_ERROR("%s: mtp_draft_vocab = %d: buffer allocation failed, drafting over the full vocabulary\n", __func__, n_keep);
@@ -3179,10 +3267,14 @@ std::shared_ptr<const llama_mtp_draft_vocab> llama_model::mtp_draft_vocab_get(in
     ggml_backend_buffer_set_usage(res->buf.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
     ggml_backend_tensor_set(res->head, host.data(), 0, host.size());
     ggml_backend_tensor_set(res->ids, ids.data(), 0, ids.size() * sizeof(int64_t));
+    if (res->ids_i32 != nullptr) {
+        const std::vector<int32_t> ids_i32(ids.begin(), ids.end());
+        ggml_backend_tensor_set(res->ids_i32, ids_i32.data(), 0, ids_i32.size() * sizeof(int32_t));
+    }
 
-    LLAMA_LOG_INFO("%s: mtp_draft_vocab = %d: MTP draft head uses %lld of %lld rows (%.2f MiB of %s, %s)\n", __func__, n_keep,
-                   (long long) n_sel, (long long) out->ne[1], (double) (n_sel * row_bytes) / 1048576.0, ggml_type_name(out->type),
-                   ggml_backend_buft_name(buft));
+    LLAMA_LOG_INFO("%s: mtp_draft_vocab = %d: MTP draft head uses %lld of %lld rows (%.2f MiB of %s, %s)%s\n", __func__, n_keep,
+                   (long long) n_sel, (long long) out->ne[1], (double) (n_sel * row_bytes) / 1048576.0, ggml_type_name(head_type),
+                   ggml_backend_buft_name(buft), compact ? " from target Q6_K head" : "");
 
     cache[key] = res;
 

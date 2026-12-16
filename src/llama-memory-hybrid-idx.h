@@ -147,6 +147,7 @@ private:
                       ggml_tensor * tails, const llama_ubatch & ubatch, uint32_t ratio) const;
 
     bool incremental_qsa = false;
+    bool qsa_hrx_cache = false;
     // the QSA layers run where a kernel reads the maskless block selection (HIP on RDNA3.5, Vulkan); otherwise the masked top-k
     bool selected_key_attn = false;
     bool qsa_recover_pending = false;
@@ -278,6 +279,7 @@ public:
     bool qsa_scalar_visibility(const llama_ubatch & ubatch, uint32_t ratio) const;
     // scalar visibility and the cached cells form a single-sequence prefix with unique positions
     bool qsa_position_prefix(const llama_ubatch & ubatch, uint32_t ratio) const;
+    bool qsa_score_clip_prefix(const llama_ubatch & ubatch, bool linear = false) const;
     // the cells the two rules above look at: none in a reservation context (the route of an empty cache)
     uint32_t qsa_n_cells_seen() const;
 

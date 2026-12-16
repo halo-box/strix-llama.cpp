@@ -1,8 +1,10 @@
-// Matches ggml-cpu rope_flt, normal and neox modes, forward only.
+// Matches ggml-cpu rope_flt, normal, neox, mrope and imrope modes, forward only.
 
 config.decl @ggml.rope.freq_factors : %value: index where [range(%value, 0, 1)]
 // 1: neox mode, a rotated pair is (i, i + n_dims/2) instead of (2i, 2i + 1).
 config.decl @ggml.rope.neox : %value: index where [range(%value, 0, 1)]
+// 1: mrope, 2: imrope (interleaved). Both use the neox pair order. Position stream s of token t is pos[t + s * ne2].
+config.decl @ggml.rope.mrope : %value: index where [range(%value, 0, 2)]
 
 config.decl @ggml.elementwise.wg_size : %value: index where [range(%value, 64, 1024), multiple_of(%value, 64)]
 
@@ -15,7 +17,7 @@ kernel.def target(@ggml_wave64) export("ggml_rope_f32") @ggml_rope_f32(%n: index
   %n_round = index.add %n, %round : index
   %groups = index.div %n_round, %wg_size : index
   kernel.launch.config workgroups(%groups, %one, %one) workgroup_size(%wg_size, %one, %one) : index
-} launch(%n_in: index, %half_ne0_in: index, %ne1_in: index, %ne2_in: index, %n_dims_in: index, %n_offs_in: index, %s1_in: index, %s2_in: index, %s3_in: index, %src_span_in: index, %d1_in: index, %d2_in: index, %d3_in: index, %dst_span_in: index, %pos_span_in: index, %ff_span_in: index, %log2_theta_scale_bits: index, %freq_scale_bits: index, %ext_factor_bits: index, %corr0_bits: index, %corr1_bits: index, %mscale_bits: index, %src: buffer, %pos: buffer, %ff: buffer, %dst: buffer) {
+} launch(%n_in: index, %half_ne0_in: index, %ne1_in: index, %ne2_in: index, %n_dims_in: index, %n_offs_in: index, %s1_in: index, %s2_in: index, %s3_in: index, %src_span_in: index, %d1_in: index, %d2_in: index, %d3_in: index, %dst_span_in: index, %pos_span_in: index, %ff_span_in: index, %log2_theta_scale_bits: index, %freq_scale_bits: index, %ext_factor_bits: index, %corr0_bits: index, %corr1_bits: index, %mscale_bits: index, %sec0_in: index, %sec1_in: index, %sec2_in: index, %sec3_in: index, %src: buffer, %pos: buffer, %ff: buffer, %dst: buffer) {
   // supports_rope checks these ranges.
   %n = index.assume %n_in [range(%n_in, 1, 2147483647)] : index
   %half_ne0 = index.assume %half_ne0_in [range(%half_ne0_in, 1, 2147483647)] : index
@@ -75,7 +77,59 @@ kernel.def target(@ggml_wave64) export("ggml_rope_f32") @ggml_rope_f32(%n: index
       %half_offs = index.div %n_offs, %c2 : index
       %k_raw = index.sub %j, %half_offs : index
       %k = index.assume %k_raw [range(%k_raw, 0, 1073741823)] : index
-      %pos_off = index.assume %i2 [range(%i2, 0, 2147483646)] : index
+      %mrope = config.get @ggml.rope.mrope : index
+      %c0 = index.constant 0 : index
+      %c3 = index.constant 3 : index
+      %is_mrope = index.cmp ne, %mrope, %c0 : index
+      %stream = scf.if %is_mrope -> (index) {
+        %sec0 = index.assume %sec0_in [range(%sec0_in, 0, 1024)] : index
+        %sec1 = index.assume %sec1_in [range(%sec1_in, 0, 1024)] : index
+        %sec2 = index.assume %sec2_in [range(%sec2_in, 0, 1024)] : index
+        %sec3 = index.assume %sec3_in [range(%sec3_in, 0, 1024)] : index
+        %sec01 = index.add %sec0, %sec1 : index
+        %sec012 = index.add %sec01, %sec2 : index
+        %sect_raw = index.add %sec012, %sec3 : index
+        %sect = index.assume %sect_raw [range(%sect_raw, 1, 4096)] : index
+        %sector = index.rem %k, %sect : index
+        %is_imrope = index.cmp eq, %mrope, %c2 : index
+        %st = scf.if %is_imrope -> (index) {
+          %m3 = index.rem %sector, %c3 : index
+          %u0 = index.mul %sec0, %c3 : index
+          %u1 = index.mul %sec1, %c3 : index
+          %u2 = index.mul %sec2, %c3 : index
+          %lt0 = index.cmp ult, %sector, %u0 : index
+          %lt1 = index.cmp ult, %sector, %u1 : index
+          %lt2 = index.cmp ult, %sector, %u2 : index
+          %m0 = index.cmp eq, %m3, %c0 : index
+          %m1 = index.cmp eq, %m3, %c1 : index
+          %m2 = index.cmp eq, %m3, %c2 : index
+          %is_t = scalar.andi %m0, %lt0 : i1
+          %is_h = scalar.andi %m1, %lt1 : i1
+          %is_w = scalar.andi %m2, %lt2 : i1
+          %s_w = scf.select %is_w, %c2, %c3 : index
+          %s_t = scf.select %is_t, %c0, %s_w : index
+          %s_h = scf.select %is_h, %c1, %s_t : index
+          scf.yield %s_h : index
+        } else {
+          %ge0 = index.cmp uge, %sector, %sec0 : index
+          %lt_w = index.cmp ult, %sector, %sec01 : index
+          %ge_w = index.cmp uge, %sector, %sec01 : index
+          %lt_e = index.cmp ult, %sector, %sec012 : index
+          %ge_e = index.cmp uge, %sector, %sec012 : index
+          %is_h = scalar.andi %ge0, %lt_w : i1
+          %is_w = scalar.andi %ge_w, %lt_e : i1
+          %s_e = scf.select %ge_e, %c3, %c0 : index
+          %s_w = scf.select %is_w, %c2, %s_e : index
+          %s_h = scf.select %is_h, %c1, %s_w : index
+          scf.yield %s_h : index
+        }
+        scf.yield %st : index
+      } else {
+        scf.yield %c0 : index
+      }
+      %pos_stream = index.mul %stream, %ne2 : index
+      %pos_idx = index.add %i2, %pos_stream : index
+      %pos_off = index.assume %pos_idx [range(%pos_idx, 0, 2147483646)] : index
       %pos_ok = index.cmp ult, %pos_off, %pos_span : index
       %c0_i32 = scalar.constant 0 : i32
       %p_i32 = scf.if %pos_ok -> (i32) {

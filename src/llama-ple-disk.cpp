@@ -21,6 +21,9 @@
 #include <unistd.h>
 #if !defined(__wasi__)
 #include <sys/mman.h>
+#if defined(__linux__)
+#include <sys/stat.h>
+#endif
 #endif
 
 static void * ple_map_anon(size_t len) {
@@ -99,6 +102,12 @@ struct llama_ple_disk::impl {
     std::atomic<bool>   full_ready{false};
     std::thread         full_loader;
 
+    bool                   file_map_pending = false;
+    const uint8_t *        file_rows = nullptr;
+    void *                 file_map = nullptr;
+    size_t                 file_len = 0;
+    uint64_t               st_mapped = 0;
+
     uint64_t st_calls = 0, st_rows = 0, st_uniq = 0, st_hits = 0, st_reads = 0, st_bytes = 0;
     double   st_ms = 0;
 
@@ -159,6 +168,12 @@ struct llama_ple_disk::impl {
 
         if (getenv("LLAMA_PLE_PRELOAD") && atoi(getenv("LLAMA_PLE_PRELOAD")) != 0) {
             start_preload();
+        } else {
+#if defined(__linux__)
+            // IQ4_NL's dequantizer reads aligned half scales.
+            file_map_pending = p.buffered_map && !p.direct_io && !direct && !coded && type == GGML_TYPE_IQ4_NL &&
+                    offs % alignof(uint16_t) == 0 && rs % alignof(uint16_t) == 0;
+#endif
         }
         if (p.cache_bytes >= rs) {
             size_t n = p.cache_bytes / rs;
@@ -189,6 +204,9 @@ struct llama_ple_disk::impl {
         for (auto & w : workers) {
             w.join();
         }
+        if (file_map) {
+            ple_unmap(file_map, file_len);
+        }
         free(bounce0);
         if (fd >= 0) {
             close(fd);
@@ -197,6 +215,30 @@ struct llama_ple_disk::impl {
     }
 
 #if !defined(_WIN32)
+    void try_file_map() {
+        file_map_pending = false;
+#if defined(__linux__)
+        const long page = sysconf(_SC_PAGESIZE);
+        struct stat st{};
+        if (page <= 0 || fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 0 ||
+                (uint64_t) st.st_size > SIZE_MAX || offs > (size_t) st.st_size || rs == 0 ||
+                nrows <= 0 || (uint64_t) nrows > ((size_t) st.st_size - offs) / rs) {
+            return;
+        }
+
+        const size_t head = offs % (size_t) page;
+        const size_t len = head + (size_t) nrows * rs;
+        void * m = mmap(nullptr, len, PROT_READ, MAP_PRIVATE, fd, (off_t) (offs - head));
+        if (m == MAP_FAILED) {
+            return;
+        }
+        madvise(m, len, MADV_RANDOM);
+        file_map = m;
+        file_len = len;
+        file_rows = (const uint8_t *) m + head;
+#endif
+    }
+
     void start_preload() {
         const size_t pg   = 4096;
         const off_t  a0   = (off_t) offs & ~(off_t) (pg - 1);
@@ -442,16 +484,26 @@ struct llama_ple_disk::impl {
         const size_t n_uniq = runs.size();
         runs.push_back((uint32_t) n);
 
-        if (full_ready.load(std::memory_order_acquire)) {
+        if (file_map_pending && n_uniq >= 4096) {
+            try_file_map();
+        }
+        const bool use_file_map = n_uniq >= 4096 && file_rows != nullptr;
+        if (use_file_map || full_ready.load(std::memory_order_acquire)) {
             const auto t_dq0 = std::chrono::steady_clock::now();
-            dst = out; src_full = full_rows;
+            dst = out; src_full = use_file_map ? file_rows : full_rows;
             run_job(job_kind::dequant, n_uniq, 64, 256);
             dst = nullptr; src_full = nullptr; decode = nullptr;
-            st_calls += 1; st_rows += n; st_uniq += n_uniq; st_hits += n_uniq;
+            st_calls += 1; st_rows += n; st_uniq += n_uniq;
+            if (use_file_map) {
+                st_mapped += n_uniq;
+            } else {
+                st_hits += n_uniq;
+            }
             const auto t_end = std::chrono::steady_clock::now();
             st_ms += std::chrono::duration<double, std::milli>(t_end - t0).count();
             if (getenv("LLAMA_PLE_STATS")) {
-                fprintf(stderr, "ple_gather: rows %zu uniq %zu preloaded | sort %.1f ms dequant %.1f ms\n", n, n_uniq,
+                fprintf(stderr, "ple_gather: rows %zu uniq %zu %s | sort %.1f ms dequant %.1f ms\n", n, n_uniq,
+                    use_file_map ? "file-mapped" : "preloaded",
                     std::chrono::duration<double, std::milli>(t_dq0 - t0).count(), std::chrono::duration<double, std::milli>(t_end - t_dq0).count());
             }
             return;
@@ -509,6 +561,10 @@ llama_ple_disk::llama_ple_disk(const std::string & fname, size_t offs, ggml_type
     : pimpl(std::make_unique<impl>(fname, offs, type, ne0, nrows, p)) {}
 
 llama_ple_disk::~llama_ple_disk() {
+    if (pimpl->st_mapped) {
+        LLAMA_LOG_INFO("%s: %llu distinct row visits used the file mapping\n",
+                       __func__, (unsigned long long) pimpl->st_mapped);
+    }
     if (pimpl->st_calls) {
         LLAMA_LOG_INFO("%s: %llu batches, %llu rows gathered (%llu unique): %llu cache hits, %llu disk reads (%.1f MiB), %.1f ms total\n",
                        __func__, (unsigned long long) pimpl->st_calls, (unsigned long long) pimpl->st_rows,

@@ -1,0 +1,416 @@
+target.decl @ggml_wave32
+
+func.decl @ggml_hrx_mmqk_r256(%k_size_in: index, %n_rows_in: index, %n_cols_in: index, %ne12_in: index, %r2_in: index, %r3_in: index, %w_s1_in: index, %w_s2_in: index, %w_s3_in: index, %w_span_in: index, %x_s1_in: index, %x_s2_in: index, %x_s3_in: index, %x_span_in: index, %weight: buffer, %input: buffer, %w_stage: buffer) -> (vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, index, index, index, index)
+
+func.decl @ggml_hrx_mmq8_r256(%k_size_in: index, %n_rows_in: index, %n_cols_in: index, %ne12_in: index, %r2_in: index, %r3_in: index, %w_s1_in: index, %w_s2_in: index, %w_s3_in: index, %w_span_in: index, %x_s1_in: index, %x_s2_in: index, %x_s3_in: index, %x_span_in: index, %weight_noalias: buffer, %input_noalias: buffer, %w_stage: buffer) -> (vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, index, index, index, index)
+
+func.decl @ggml_hrx_mmq8_wide(%k_size_in: index, %n_rows_in: index, %n_cols_in: index, %ne12_in: index, %r2_in: index, %r3_in: index, %w_s1_in: index, %w_s2_in: index, %w_s3_in: index, %w_span_in: index, %x_s1_in: index, %x_s2_in: index, %x_s3_in: index, %x_span_in: index, %weight_noalias: buffer, %input_noalias: buffer, %w_stage: buffer, %x_stage: buffer) -> (vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, index, index, index, index)
+
+func.def inline @ggml_hrx_gdn_panel_silu(%w0: f32, %w1: f32, %w2: f32, %w3: f32, %x0: f32, %x1: f32, %x2: f32, %x3: f32) -> (f32) {
+  %zero = scalar.constant 0.0 : f32
+  %m0 = scalar.mulf %x0, %w0 : f32
+  %s0 = scalar.addf %zero, %m0 : f32
+  %m1 = scalar.mulf %x1, %w1 : f32
+  %s1 = scalar.addf %s0, %m1 : f32
+  %m2 = scalar.mulf %x2, %w2 : f32
+  %s2 = scalar.addf %s1, %m2 : f32
+  %m3 = scalar.mulf %x3, %w3 : f32
+  %s3 = scalar.addf %s2, %m3 : f32
+  %y = scalar.siluf %s3 : f32
+  func.return %y : f32
+}
+
+config.decl @ggml.gdn.scan_rows : %v: index where [range(%v, 0, 1)]
+
+func.def inline @ggml_hrx_gdn_panel_store(%out: buffer, %nt: index, %ch: index, %t: index, %y: f32) {
+  %zero = index.constant 0 : offset
+  %c1 = index.constant 1 : index
+  %c128 = index.constant 128 : index
+  %mode = config.get @ggml.gdn.scan_rows : index
+  %scan = index.cmp eq, %mode, %c1 : index
+  %row = index.assume %t [lt(%t, %nt)] : index
+  %col = index.assume %ch [range(%ch, 0, 8191)] : index
+  scf.if %scan {
+    %head = index.div %col, %c128 : index
+    %lane = index.rem %col, %c128 : index
+    %v = buffer.view %out[%zero] : buffer -> view<64x[%nt]x128xf32>
+    view.store %y, %v[%head, %row, %lane] : f32, view<64x[%nt]x128xf32>
+  } else {
+    %v = buffer.view %out[%zero] : buffer -> view<[%nt]x8192xf32>
+    view.store %y, %v[%row, %col] : f32, view<[%nt]x8192xf32>
+  }
+  func.return
+}
+
+func.def inline @ggml_hrx_gdn_panel_body(%tile: buffer, %raw: buffer, %out: buffer, %weight: buffer, %row_origin: index, %ch_origin: index, %n_tokens: index, %n_edges: index, %allow_tail: i1, %step: index) {
+  %zero = index.constant 0 : offset
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c2 = index.constant 2 : index
+  %c3 = index.constant 3 : index
+  %c4 = index.constant 4 : index
+  %c6 = index.constant 6 : index
+  %c58 = index.constant 58 : index
+  %c61 = index.constant 61 : index
+  %c64 = index.constant 64 : index
+  %c128 = index.constant 128 : index
+  %tid_v = kernel.workitem.id<x> : index
+  %tid = index.assume %tid_v [range(%tid_v, 0, 511)] : index
+  %lane = index.rem %tid, %c128 : index
+  %ch_v = index.add %ch_origin, %lane : index
+  %ch = index.assume %ch_v [range(%ch_v, 0, 8191)] : index
+  %r0 = index.div %tid, %c128 : index
+  %panel = index.div %row_origin, %c64 : index
+  %edge0 = index.mul %panel, %c6 : index
+  %local = buffer.view %tile[%zero] : buffer -> view<64x128xf32>
+  %raw_view = buffer.view %raw[%zero] : buffer -> view<[%n_edges]x8192xf32>
+  %w_view = buffer.view %weight[%zero] : buffer -> view<8192x4xf32>
+  %w0 = view.load %w_view[%ch, %c0] : view<8192x4xf32> -> f32
+  %w1 = view.load %w_view[%ch, %c1] : view<8192x4xf32> -> f32
+  %w2 = view.load %w_view[%ch, %c2] : view<8192x4xf32> -> f32
+  %w3 = view.load %w_view[%ch, %c3] : view<8192x4xf32> -> f32
+  %live_rows = scf.if %allow_tail -> (index) {
+    %clamped = index.min %row_origin, %n_tokens : index
+    %left = index.sub %n_tokens, %clamped : index
+    %live = index.min %left, %c64 : index
+    scf.yield %live : index
+  } else {
+    scf.yield %c64 : index
+  }
+  scf.for %r = [%r0 to %live_rows step %step] {
+    %rr = index.assume %r [range(%r, 0, 63)] : index
+    %v = view.load %local[%rr, %lane] : view<64x128xf32> -> f32
+    %first = index.cmp ult, %rr, %c3 : index
+    scf.if %allow_tail {
+      scf.if %first {
+        %idx = index.add %edge0, %rr : index
+        %row = index.assume %idx [range(%idx, 0, 3071), lt(%idx, %n_edges)] : index
+        view.store %v, %raw_view[%row, %ch] : f32, view<[%n_edges]x8192xf32>
+      }
+      %r3 = index.add %rr, %c3 : index
+      %last = index.cmp uge, %r3, %live_rows : index
+      scf.if %last {
+        %r6 = index.add %rr, %c6 : index
+        %slot = index.sub %r6, %live_rows : index
+        %idx = index.add %edge0, %slot : index
+        %row = index.assume %idx [range(%idx, 0, 3071), lt(%idx, %n_edges)] : index
+        view.store %v, %raw_view[%row, %ch] : f32, view<[%n_edges]x8192xf32>
+      }
+    } else {
+      %last = index.cmp uge, %rr, %c61 : index
+      %edge = scalar.ori %first, %last : i1
+      scf.if %edge {
+        %e = scf.if %first -> (index) {
+          scf.yield %rr : index
+        } else {
+          %tail = index.sub %rr, %c58 : index
+          scf.yield %tail : index
+        }
+        %row_v = index.add %edge0, %e : index
+        %row = index.assume %row_v [range(%row_v, 0, 3071), lt(%row_v, %n_edges)] : index
+        view.store %v, %raw_view[%row, %ch] : f32, view<[%n_edges]x8192xf32>
+      }
+    }
+    %body = index.cmp uge, %rr, %c3 : index
+    scf.if %body {
+      %p3_v = index.sub %rr, %c3 : index
+      %p2_v = index.sub %rr, %c2 : index
+      %p1_v = index.sub %rr, %c1 : index
+      %p3 = index.assume %p3_v [range(%p3_v, 0, 60)] : index
+      %p2 = index.assume %p2_v [range(%p2_v, 1, 61)] : index
+      %p1 = index.assume %p1_v [range(%p1_v, 2, 62)] : index
+      %x0 = view.load %local[%p3, %lane] : view<64x128xf32> -> f32
+      %x1 = view.load %local[%p2, %lane] : view<64x128xf32> -> f32
+      %x2 = view.load %local[%p1, %lane] : view<64x128xf32> -> f32
+      %y = func.call @ggml_hrx_gdn_panel_silu(%w0, %w1, %w2, %w3, %x0, %x1, %x2, %v) : (f32, f32, f32, f32, f32, f32, f32, f32) -> (f32)
+      %t_v = index.add %row_origin, %rr : index
+      %t = index.assume %t_v [range(%t_v, 0, 32767), lt(%t_v, %n_tokens)] : index
+      func.call @ggml_hrx_gdn_panel_store(%out, %n_tokens, %ch, %t, %y) : (buffer, index, index, index, f32)
+    }
+  }
+  func.return
+}
+
+func.def inline @ggml_hrx_gdn_panel_epilogue(%acc00: vector<8xf32>, %acc01: vector<8xf32>, %acc10: vector<8xf32>, %acc11: vector<8xf32>, %acc20: vector<8xf32>, %acc21: vector<8xf32>, %acc30: vector<8xf32>, %acc31: vector<8xf32>, %tile_col0: index, %tile_row0: index, %col0: index, %row0: index, %w_stage: buffer, %conv: buffer, %edge: buffer, %y: buffer, %n_cols_in: index, %allow_tail: i1, %halves: index, %step: index) {
+  %zero = index.constant 0 : offset
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c2 = index.constant 2 : index
+  %c4 = index.constant 4 : index
+  %c6 = index.constant 6 : index
+  %c16 = index.constant 16 : index
+  %c32 = index.constant 32 : index
+  %c48 = index.constant 48 : index
+  %c64 = index.constant 64 : index
+  %c128 = index.constant 128 : index
+  // Reuse the weight LDS after the last K step, one 64-token x 128-channel panel at a time.
+  %stage = buffer.view %w_stage[%zero] : buffer -> view<64x128xf32>
+  %padded = scf.if %allow_tail -> (index) {
+    %c63 = index.constant 63 : index
+    %np = index.add %n_cols_in, %c63 : index
+    scf.yield %np : index
+  } else {
+    scf.yield %n_cols_in : index
+  }
+  %tiles = index.div %padded, %c64 : index
+  %n_edges = index.mul %tiles, %c6 : index
+  %iters = index.mul %c2, %halves : index
+  scf.for %i = [%c0 to %iters step %c1] unroll {
+    %panel = index.div %i, %halves : index
+    %half = index.rem %i, %halves : index
+    %panel_col = index.mul %panel, %c64 : index
+    %panel_row = index.mul %half, %c128 : index
+    %row_lo = index.sub %row0, %panel_row : index
+    %cols_match = index.cmp eq, %col0, %panel_col : index
+    %rows_match = index.cmp ult, %row_lo, %c128 : index
+    %live = scalar.andi %cols_match, %rows_match : i1
+    scf.if %live {
+      %r0 = index.assume %row_lo [range(%row_lo, 0, 96), multiple_of(%row_lo, 32)] : index
+      %r1 = index.add %r0, %c16 : index
+      vector.fragment.store<result> %acc00, %stage[%c0, %r0] shape [%c16, %c16] : vector<8xf32>, view<64x128xf32>
+      vector.fragment.store<result> %acc01, %stage[%c0, %r1] shape [%c16, %c16] : vector<8xf32>, view<64x128xf32>
+      vector.fragment.store<result> %acc10, %stage[%c16, %r0] shape [%c16, %c16] : vector<8xf32>, view<64x128xf32>
+      vector.fragment.store<result> %acc11, %stage[%c16, %r1] shape [%c16, %c16] : vector<8xf32>, view<64x128xf32>
+      vector.fragment.store<result> %acc20, %stage[%c32, %r0] shape [%c16, %c16] : vector<8xf32>, view<64x128xf32>
+      vector.fragment.store<result> %acc21, %stage[%c32, %r1] shape [%c16, %c16] : vector<8xf32>, view<64x128xf32>
+      vector.fragment.store<result> %acc30, %stage[%c48, %r0] shape [%c16, %c16] : vector<8xf32>, view<64x128xf32>
+      vector.fragment.store<result> %acc31, %stage[%c48, %r1] shape [%c16, %c16] : vector<8xf32>, view<64x128xf32>
+    }
+    kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+    %r = index.add %tile_col0, %panel_col : index
+    %ch = index.add %tile_row0, %panel_row : index
+    func.call @ggml_hrx_gdn_panel_body(%w_stage, %edge, %y, %conv, %r, %ch, %n_cols_in, %n_edges, %allow_tail, %step) : (buffer, buffer, buffer, buffer, index, index, index, index, i1, index) -> ()
+    kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+  }
+  func.return
+}
+
+kernel.def target(@ggml_wave32) export("ggml_gdn_conv_panel") @ggml_gdn_conv_panel(%n_tokens: index) {
+  %c1 = index.constant 1 : index
+  %c32 = index.constant 32 : index
+  %c128 = index.constant 128 : index
+  %c512 = index.constant 512 : index
+  %tiles = index.div %n_tokens, %c128 : index
+  kernel.launch.config workgroups(%c32, %tiles, %c1) workgroup_size(%c512, %c1, %c1) : index
+} launch(%n_tokens_in: index, %w_s1_in: index, %w_span_in: index, %x_s1_in: index, %x_span_in: index, %weight: buffer, %input: buffer, %taps: buffer, %raw: buffer, %out: buffer) {
+  %n_cols_in = index.assume %n_tokens_in [range(%n_tokens_in, 1024, 8192), multiple_of(%n_tokens_in, 256)] : index
+  %k_size_in = index.constant 2048 : index
+  %n_rows_in = index.constant 8192 : index
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %bytes = index.constant 36864 : offset
+  %w_stage = buffer.alloca<workgroup> align(16) %bytes : buffer
+  %w, %x, %conv, %edge, %y = buffer.assume.noalias %weight, %input, %taps, %raw, %out : buffer, buffer, buffer, buffer, buffer
+  %acc00, %acc01, %acc10, %acc11, %acc20, %acc21, %acc30, %acc31, %tile_col0, %tile_row0, %col0, %row0 = func.call @ggml_hrx_mmqk_r256(%k_size_in, %n_rows_in, %n_cols_in, %c1, %c1, %c1, %w_s1_in, %c0, %c0, %w_span_in, %x_s1_in, %c0, %c0, %x_span_in, %w, %x, %w_stage) : (index, index, index, index, index, index, index, index, index, index, index, index, index, index, buffer, buffer, buffer) -> (vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, index, index, index, index)
+
+  %tail = scalar.constant false : i1
+  %c2 = index.constant 2 : index
+  %c4 = index.constant 4 : index
+  func.call @ggml_hrx_gdn_panel_epilogue(%acc00, %acc01, %acc10, %acc11, %acc20, %acc21, %acc30, %acc31, %tile_col0, %tile_row0, %col0, %row0, %w_stage, %conv, %edge, %y, %n_cols_in, %tail, %c2, %c4) : (vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, index, index, index, index, buffer, buffer, buffer, buffer, index, i1, index, index) -> ()
+  kernel.return
+}
+
+kernel.def target(@ggml_wave32) export("ggml_gdn_conv_panel_q8_r256") @ggml_gdn_conv_panel_q8_r256(%n_tokens: index) {
+  %c1 = index.constant 1 : index
+  %c32 = index.constant 32 : index
+  %c128 = index.constant 128 : index
+  %c512 = index.constant 512 : index
+  %tiles = index.div %n_tokens, %c128 : index
+  kernel.launch.config workgroups(%c32, %tiles, %c1) workgroup_size(%c512, %c1, %c1) : index
+} launch(%n_tokens_in: index, %w_s1_in: index, %w_span_in: index, %x_s1_in: index, %x_span_in: index, %weight: buffer, %input: buffer, %taps: buffer, %raw: buffer, %out: buffer) {
+  %n_cols_in = index.assume %n_tokens_in [range(%n_tokens_in, 2048, 32768), multiple_of(%n_tokens_in, 256)] : index
+  %k_size_in = index.constant 2048 : index
+  %n_rows_in = index.constant 8192 : index
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %bytes = index.constant 36864 : offset
+  %w_stage = buffer.alloca<workgroup> align(16) %bytes : buffer
+  %w, %x, %conv, %edge, %y = buffer.assume.noalias %weight, %input, %taps, %raw, %out : buffer, buffer, buffer, buffer, buffer
+  %acc00, %acc01, %acc10, %acc11, %acc20, %acc21, %acc30, %acc31, %tile_col0, %tile_row0, %col0, %row0 = func.call @ggml_hrx_mmq8_r256(%k_size_in, %n_rows_in, %n_cols_in, %c1, %c1, %c1, %w_s1_in, %c0, %c0, %w_span_in, %x_s1_in, %c0, %c0, %x_span_in, %w, %x, %w_stage) : (index, index, index, index, index, index, index, index, index, index, index, index, index, index, buffer, buffer, buffer) -> (vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, index, index, index, index)
+  %tail = scalar.constant false : i1
+  %c2 = index.constant 2 : index
+  %c4 = index.constant 4 : index
+  func.call @ggml_hrx_gdn_panel_epilogue(%acc00, %acc01, %acc10, %acc11, %acc20, %acc21, %acc30, %acc31, %tile_col0, %tile_row0, %col0, %row0, %w_stage, %conv, %edge, %y, %n_cols_in, %tail, %c2, %c4) : (vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, index, index, index, index, buffer, buffer, buffer, buffer, index, i1, index, index) -> ()
+  kernel.return
+}
+
+kernel.def target(@ggml_wave32) export("ggml_gdn_conv_panel_q8_r256_tail") @ggml_gdn_conv_panel_q8_r256_tail(%n_tokens: index) {
+  %c1 = index.constant 1 : index
+  %c32 = index.constant 32 : index
+  %c128 = index.constant 128 : index
+  %c512 = index.constant 512 : index
+  %c127 = index.constant 127 : index
+  %padded = index.add %n_tokens, %c127 : index
+  %tiles = index.div %padded, %c128 : index
+  kernel.launch.config workgroups(%c32, %tiles, %c1) workgroup_size(%c512, %c1, %c1) : index
+} launch(%n_tokens_in: index, %w_s1_in: index, %w_span_in: index, %x_s1_in: index, %x_span_in: index, %weight: buffer, %input: buffer, %taps: buffer, %raw: buffer, %out: buffer) {
+  %n_cols_in = index.assume %n_tokens_in [range(%n_tokens_in, 2048, 32768)] : index
+  %k_size_in = index.constant 2048 : index
+  %n_rows_in = index.constant 8192 : index
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %bytes = index.constant 36864 : offset
+  %w_stage = buffer.alloca<workgroup> align(16) %bytes : buffer
+  %w, %x, %conv, %edge, %y = buffer.assume.noalias %weight, %input, %taps, %raw, %out : buffer, buffer, buffer, buffer, buffer
+  %acc00, %acc01, %acc10, %acc11, %acc20, %acc21, %acc30, %acc31, %tile_col0, %tile_row0, %col0, %row0 = func.call @ggml_hrx_mmq8_r256(%k_size_in, %n_rows_in, %n_cols_in, %c1, %c1, %c1, %w_s1_in, %c0, %c0, %w_span_in, %x_s1_in, %c0, %c0, %x_span_in, %w, %x, %w_stage) : (index, index, index, index, index, index, index, index, index, index, index, index, index, index, buffer, buffer, buffer) -> (vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, index, index, index, index)
+  %tail = scalar.constant true : i1
+  %c2 = index.constant 2 : index
+  %c4 = index.constant 4 : index
+  func.call @ggml_hrx_gdn_panel_epilogue(%acc00, %acc01, %acc10, %acc11, %acc20, %acc21, %acc30, %acc31, %tile_col0, %tile_row0, %col0, %row0, %w_stage, %conv, %edge, %y, %n_cols_in, %tail, %c2, %c4) : (vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, index, index, index, index, buffer, buffer, buffer, buffer, index, i1, index, index) -> ()
+  kernel.return
+}
+
+kernel.def target(@ggml_wave32) export("ggml_gdn_conv_panel_q8_wide") @ggml_gdn_conv_panel_q8_wide(%n_tokens: index) {
+  %c1 = index.constant 1 : index
+  %c64 = index.constant 64 : index
+  %c127 = index.constant 127 : index
+  %c128 = index.constant 128 : index
+  %c256 = index.constant 256 : index
+  %padded = index.add %n_tokens, %c127 : index
+  %tiles = index.div %padded, %c128 : index
+  kernel.launch.config workgroups(%c64, %tiles, %c1) workgroup_size(%c256, %c1, %c1) : index
+} launch(%n_tokens_in: index, %w_s1_in: index, %w_span_in: index, %x_s1_in: index, %x_span_in: index, %weight: buffer, %input: buffer, %taps: buffer, %raw: buffer, %out: buffer) {
+  %n_cols_in = index.assume %n_tokens_in [range(%n_tokens_in, 256, 2047)] : index
+  %k_size_in = index.constant 2048 : index
+  %n_rows_in = index.constant 8192 : index
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c2 = index.constant 2 : index
+  %w_bytes = index.constant 32768 : offset
+  %x_bytes = index.constant 18432 : offset
+  %w_stage = buffer.alloca<workgroup> align(16) %w_bytes : buffer
+  %x_stage = buffer.alloca<workgroup> align(16) %x_bytes : buffer
+  %w, %x, %conv, %edge, %y = buffer.assume.noalias %weight, %input, %taps, %raw, %out : buffer, buffer, buffer, buffer, buffer
+  %acc00, %acc01, %acc10, %acc11, %acc20, %acc21, %acc30, %acc31, %tile_col0, %tile_row0, %sub_col0, %sub_row0 = func.call @ggml_hrx_mmq8_wide(%k_size_in, %n_rows_in, %n_cols_in, %c1, %c1, %c1, %w_s1_in, %c0, %c0, %w_span_in, %x_s1_in, %c0, %c0, %x_span_in, %w, %x, %w_stage, %x_stage) : (index, index, index, index, index, index, index, index, index, index, index, index, index, index, buffer, buffer, buffer, buffer) -> (vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, index, index, index, index)
+  %tail = scalar.constant true : i1
+  func.call @ggml_hrx_gdn_panel_epilogue(%acc00, %acc01, %acc10, %acc11, %acc20, %acc21, %acc30, %acc31, %tile_col0, %tile_row0, %sub_col0, %sub_row0, %w_stage, %conv, %edge, %y, %n_cols_in, %tail, %c1, %c2) : (vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, index, index, index, index, buffer, buffer, buffer, buffer, index, i1, index, index) -> ()
+  kernel.return
+}
+
+// One lane owns the first three outputs and the history update of its channel.
+func.def inline @ggml_hrx_gdn_panel_edges(%n_tokens_in: index, %past: buffer, %weight: buffer, %raw: buffer, %out: buffer, %state: buffer, %allow_tail: i1) {
+  %n_tokens = index.assume %n_tokens_in [range(%n_tokens_in, 256, 32768)] : index
+  %zero = index.constant 0 : offset
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c2 = index.constant 2 : index
+  %c3 = index.constant 3 : index
+  %c6 = index.constant 6 : index
+  %c64 = index.constant 64 : index
+  %c256 = index.constant 256 : index
+  %padded = scf.if %allow_tail -> (index) {
+    %c63 = index.constant 63 : index
+    %np = index.add %n_tokens, %c63 : index
+    scf.yield %np : index
+  } else {
+    scf.yield %n_tokens : index
+  }
+  %tiles = index.div %padded, %c64 : index
+  %n_edges = index.mul %tiles, %c6 : index
+  %panel = kernel.workgroup.id<x> : index
+  %ch_group = kernel.workgroup.id<y> : index
+  %tid = kernel.workitem.id<x> : index
+  %ch_v = index.madd %ch_group, %c256, %tid : index
+  %ch = index.assume %ch_v [range(%ch_v, 0, 8191)] : index
+  %start = index.mul %panel, %c64 : index
+  %edge = index.mul %panel, %c6 : index
+  %first = index.cmp eq, %panel, %c0 : index
+  %raw_view = buffer.view %raw[%zero] : buffer -> view<[%n_edges]x8192xf32>
+  %w_view = buffer.view %weight[%zero] : buffer -> view<8192x4xf32>
+  %p_view = buffer.view %past[%zero] : buffer -> view<8192x3xf32>
+  %s_view = buffer.view %state[%zero] : buffer -> view<8192x3xf32>
+  %w0 = view.load %w_view[%ch, %c0] : view<8192x4xf32> -> f32
+  %w1 = view.load %w_view[%ch, %c1] : view<8192x4xf32> -> f32
+  %w2 = view.load %w_view[%ch, %c2] : view<8192x4xf32> -> f32
+  %w3 = view.load %w_view[%ch, %c3] : view<8192x4xf32> -> f32
+  %p0, %p1, %p2 = scf.if %first -> (f32, f32, f32) {
+    %a = view.load %p_view[%ch, %c0] : view<8192x3xf32> -> f32
+    %b = view.load %p_view[%ch, %c1] : view<8192x3xf32> -> f32
+    %c = view.load %p_view[%ch, %c2] : view<8192x3xf32> -> f32
+    scf.yield %a, %b, %c : f32, f32, f32
+  } else {
+    %prev = index.sub %edge, %c3 : index
+    %prev1 = index.add %prev, %c1 : index
+    %prev2 = index.add %prev, %c2 : index
+    %r0 = index.assume %prev [range(%prev, 0, 3071), lt(%prev, %n_edges)] : index
+    %r1 = index.assume %prev1 [range(%prev1, 0, 3071), lt(%prev1, %n_edges)] : index
+    %r2 = index.assume %prev2 [range(%prev2, 0, 3071), lt(%prev2, %n_edges)] : index
+    %a = view.load %raw_view[%r0, %ch] : view<[%n_edges]x8192xf32> -> f32
+    %b = view.load %raw_view[%r1, %ch] : view<[%n_edges]x8192xf32> -> f32
+    %c = view.load %raw_view[%r2, %ch] : view<[%n_edges]x8192xf32> -> f32
+    scf.yield %a, %b, %c : f32, f32, f32
+  }
+  %true = scalar.constant true : i1
+  %end0, %end1, %end2 = scf.for %i = [%c0 to %c3 step %c1](%a = %p0 : f32, %b = %p1 : f32, %c = %p2 : f32) -> (f32, f32, f32) unroll {
+    %tp = index.add %start, %i : index
+    %valid = index.cmp ult, %tp, %n_tokens : index
+    %use = scf.select %allow_tail, %valid, %true : i1
+    %a1, %b1, %c1_prev = scf.if %use -> (f32, f32, f32) {
+      %e_v = index.add %edge, %i : index
+      %e = index.assume %e_v [range(%e_v, 0, 3071), lt(%e_v, %n_edges)] : index
+      %x = view.load %raw_view[%e, %ch] : view<[%n_edges]x8192xf32> -> f32
+      %y = func.call @ggml_hrx_gdn_panel_silu(%w0, %w1, %w2, %w3, %a, %b, %c, %x) : (f32, f32, f32, f32, f32, f32, f32, f32) -> (f32)
+      %t_v = index.add %start, %i : index
+      %t = index.assume %t_v [range(%t_v, 0, 32767), lt(%t_v, %n_tokens)] : index
+      func.call @ggml_hrx_gdn_panel_store(%out, %n_tokens, %ch, %t, %y) : (buffer, index, index, index, f32)
+      scf.yield %b, %c, %x : f32, f32, f32
+    } else {
+      scf.yield %a, %b, %c : f32, f32, f32
+    }
+    scf.yield %a1, %b1, %c1_prev : f32, f32, f32
+  }
+  scf.if %first {
+    %tail = index.sub %n_edges, %c3 : index
+    scf.for %i = [%c0 to %c3 step %c1] unroll {
+      %at = index.assume %i [range(%i, 0, 2)] : index
+      %e_v = scf.if %allow_tail -> (index) {
+        %last0 = index.sub %n_tokens, %c3 : index
+        %last = index.add %last0, %at : index
+        %piece = index.div %last, %c64 : index
+        %piece_next = index.add %piece, %c1 : index
+        %tile_end = index.mul %piece_next, %c64 : index
+        %end = index.min %tile_end, %n_tokens : index
+        %last6 = index.add %last, %c6 : index
+        %slot = index.sub %last6, %end : index
+        %base = index.mul %piece, %c6 : index
+        %i = index.add %base, %slot : index
+        scf.yield %i : index
+      } else {
+        %i = index.add %tail, %at : index
+        scf.yield %i : index
+      }
+      %e = index.assume %e_v [range(%e_v, 0, 3071), lt(%e_v, %n_edges)] : index
+      %x = view.load %raw_view[%e, %ch] : view<[%n_edges]x8192xf32> -> f32
+      view.store %x, %s_view[%ch, %at] : f32, view<8192x3xf32>
+    }
+  }
+  func.return
+}
+
+kernel.def target(@ggml_wave32) export("ggml_gdn_conv_panel_edges") @ggml_gdn_conv_panel_edges(%n_tokens: index) {
+  %c1 = index.constant 1 : index
+  %c32 = index.constant 32 : index
+  %c64 = index.constant 64 : index
+  %c256 = index.constant 256 : index
+  %tiles = index.div %n_tokens, %c64 : index
+  kernel.launch.config workgroups(%tiles, %c32, %c1) workgroup_size(%c256, %c1, %c1) : index
+} launch(%n_tokens_in: index, %past: buffer, %weight: buffer, %raw: buffer, %out: buffer, %state: buffer) {
+  %tail = scalar.constant false : i1
+  func.call @ggml_hrx_gdn_panel_edges(%n_tokens_in, %past, %weight, %raw, %out, %state, %tail) : (index, buffer, buffer, buffer, buffer, buffer, i1) -> ()
+  kernel.return
+}
+
+kernel.def target(@ggml_wave32) export("ggml_gdn_conv_panel_edges_tail") @ggml_gdn_conv_panel_edges_tail(%n_tokens: index) {
+  %c1 = index.constant 1 : index
+  %c32 = index.constant 32 : index
+  %c64 = index.constant 64 : index
+  %c256 = index.constant 256 : index
+  %c63 = index.constant 63 : index
+  %padded = index.add %n_tokens, %c63 : index
+  %tiles = index.div %padded, %c64 : index
+  kernel.launch.config workgroups(%tiles, %c32, %c1) workgroup_size(%c256, %c1, %c1) : index
+} launch(%n_tokens_in: index, %past: buffer, %weight: buffer, %raw: buffer, %out: buffer, %state: buffer) {
+  %tail = scalar.constant true : i1
+  func.call @ggml_hrx_gdn_panel_edges(%n_tokens_in, %past, %weight, %raw, %out, %state, %tail) : (index, buffer, buffer, buffer, buffer, buffer, i1) -> ()
+  kernel.return
+}
