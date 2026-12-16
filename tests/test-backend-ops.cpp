@@ -9595,12 +9595,30 @@ struct test_moe_glu_f16 : public test_case {
     }
     bool run_whole_graph() override { return true; }
     double max_nmse_err() override { return 5e-4; }
+    // a stale skipped row is small next to the SWIGLU values, so the nmse alone misses it: a row the CPU leaves all zero must be all zero
+    double err(const float * a, const float * b, size_t n) override {
+        for (size_t r = 0; skip && r + n_ff <= n; r += n_ff) {
+            auto zero = [&](const float * x) { return std::all_of(x + r, x + r + n_ff, [](float v) { return v == 0.0f; }); };
+            if (zero(b) && !zero(a)) {
+                return 1.0;
+            }
+        }
+        return nmse(a, b, n);
+    }
     uint64_t op_flops(ggml_tensor * t) override { GGML_UNUSED(t); return (uint64_t) 2 * 2 * n_embd * n_ff * n_used * n_tokens; }
 
     // GGML_VK_TEST_REQUIRE_PAIR_GLU=1: the fused launch must run for q4_K / q5_K with M % 128 == 0 and K % 256 == 0 (iq3_s: K % 512 == 0),
     // and must not run otherwise
+    // GGML_VK_TEST_REQUIRE_MMID_GLU=1: the second GEMM of a q8_0 f16 chain must store the SWIGLU (MUL_MAT_ID_CPY16_SWIGLU)
     bool checks_engagement() override { return true; }
     bool verify_engagement(ggml_backend_t backend, std::string & msg) override {
+        if (type_w == GGML_TYPE_Q8_0 && !chain32 && engagement_required(backend, "GGML_VK_TEST_REQUIRE_MMID_GLU", "MUL_MAT_ID_CPY16_SWIGLU")) {
+            const int64_t n = dispatch_census_count(backend, "MUL_MAT_ID_CPY16_SWIGLU");
+            if (n != 1) {
+                msg = "MUL_MAT_ID_CPY16_SWIGLU dispatches: " + std::to_string(n) + " (expected 1; GGML_VK_TEST_REQUIRE_MMID_GLU=1)";
+                return false;
+            }
+        }
         if (!engagement_required(backend, "GGML_VK_TEST_REQUIRE_PAIR_GLU", "MUL_MAT_ID_PAIR_SWIGLU")) {
             return true;
         }
@@ -19193,6 +19211,14 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         for (bool chain32 : { false, true }) {
             for (int64_t nt : { 33, 129 }) {
                 test_cases.emplace_back(new test_moe_glu_f16(tw, GGML_TYPE_F32, 512, 256, 32, 8, nt, nt == 33, false, chain32, true));
+            }
+        }
+    }
+    // MUL_MAT_ID_CPY16_SWIGLU: the second GEMM stores silu(gate) * up; both graph orders, with and without skipped slots
+    for (bool up_first : { false, true }) {
+        for (bool skip : { false, true }) {
+            for (int64_t nt : { 33, 129 }) {
+                test_cases.emplace_back(new test_moe_glu_f16(GGML_TYPE_Q8_0, GGML_TYPE_F32, 512, 256, 32, 8, nt, up_first, false, false, skip));
             }
         }
     }
