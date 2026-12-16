@@ -6,6 +6,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <map>
+#include <cstring>
 #include <regex>
 #include <stdexcept>
 #include <string>
@@ -1216,6 +1217,154 @@ static std::vector<size_t> unicode_regex_split_custom_newlines(const std::string
     return bpe_offsets;
 }
 
+// ERNIE 5.5 (pre "ernie5"), first expression: \p{N}{1,3}(?=(?:\p{N}{3})*(?!\p{N})), digits in right-aligned
+// groups of 3 (1234567 -> 1, 234, 567), the text between digit runs kept as its own pieces. (Not the AFMoE splitter:
+// that one joins the text before a digit run to its first group.)
+static std::vector<size_t> unicode_regex_split_custom_ernie5_digits(const std::string & text, const std::vector<size_t> & offsets) {
+    std::vector<size_t> bpe_offsets;
+    bpe_offsets.reserve(offsets.size());
+    const auto cpts = unicode_cpts_from_utf8(text);
+    size_t start = 0;
+    for (auto offset : offsets) {
+        const size_t end = start + offset;
+        size_t prev = start;
+        for (size_t pos = start; pos < end; ) {
+            if (!unicode_cpt_flags_from_cpt(cpts[pos]).is_number) { pos++; continue; }
+            if (pos > prev) { bpe_offsets.push_back(pos - prev); }
+            size_t e = pos;
+            while (e < end && unicode_cpt_flags_from_cpt(cpts[e]).is_number) { e++; }
+            const size_t n = e - pos;
+            if (n % 3) { bpe_offsets.push_back(n % 3); }
+            for (size_t g = n % 3; g < n; g += 3) { bpe_offsets.push_back(3); }
+            prev = pos = e;
+        }
+        if (end > prev) { bpe_offsets.push_back(end - prev); }
+        start = end;
+    }
+    return bpe_offsets;
+}
+
+// ERNIE 5.5 (pre "ernie5"), second expression: [一-龥぀-ゟ゠-ヿ]+ (runs of CJK ideographs U+4E00-U+9FA5, hiragana
+// U+3040-U+309F, katakana U+30A0-U+30FF). The std::regex fallback recurses per character and overflows the stack on
+// long runs.
+static std::vector<size_t> unicode_regex_split_custom_ernie5_cjk(const std::string & text, const std::vector<size_t> & offsets) {
+    std::vector<size_t> bpe_offsets;
+    bpe_offsets.reserve(offsets.size());
+    const auto cpts = unicode_cpts_from_utf8(text);
+    auto is_cjk = [](uint32_t c) {
+        return (0x4E00 <= c && c <= 0x9FA5) || (0x3040 <= c && c <= 0x309F) || (0x30A0 <= c && c <= 0x30FF);
+    };
+    size_t start = 0;
+    for (auto offset : offsets) {
+        const size_t end = start + offset;
+        size_t prev = start;
+        for (size_t pos = start; pos < end; ) {
+            if (!is_cjk(cpts[pos])) { pos++; continue; }
+            if (pos > prev) { bpe_offsets.push_back(pos - prev); }
+            size_t e = pos;
+            while (e < end && is_cjk(cpts[e])) { e++; }
+            bpe_offsets.push_back(e - pos);
+            prev = pos = e;
+        }
+        if (end > prev) { bpe_offsets.push_back(end - prev); }
+        start = end;
+    }
+    return bpe_offsets;
+}
+
+// ERNIE 5.5 (pre "ernie5"), third expression, the DeepSeek-V3 split:
+//   [!"#$%&'()*+,\-./:;<=>?@\[\\\]^_`{|}~][A-Za-z]+|[^\r\n\p{L}\p{P}\p{S}]?[\p{L}\p{M}]+| ?[\p{P}\p{S}]+[\r\n]*|
+//   \s*[\r\n]+|\s+(?!\S)|\s+
+// with the classes of the std::regex fallback's collapsed text (unicode_regex_split): ASCII code points as themselves
+// (\s = space, \t, \n, \v, \f, \r; the k_ucat_map ASCII sets for \p{L} / \p{P} / \p{S}), other code points by their
+// category, whitespace first. Alternatives are tried in order at each position (ECMAScript leftmost-first, greedy
+// with backtracking), unmatched code points are kept as runs between matches. Same offsets as the fallback, which
+// overflows the stack on long runs of one class.
+static std::vector<size_t> unicode_regex_split_custom_ernie5_main(const std::string & text, const std::vector<size_t> & offsets) {
+    std::vector<size_t> bpe_offsets;
+    bpe_offsets.reserve(offsets.size());
+    const auto cpts = unicode_cpts_from_utf8(text);
+
+    // class bits of one code point
+    enum : uint8_t { L = 1, P = 2, S = 4, M = 8, WS = 16, CRLF = 32, APUN = 64, ALET = 128 };
+    std::vector<uint8_t> cls(cpts.size());
+    for (size_t i = 0; i < cpts.size(); ++i) {
+        const uint32_t c = cpts[i];
+        uint8_t k = 0;
+        if (c < 128) {
+            if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')) { k |= L | ALET; }
+            if (c == ' ' || (c >= 0x09 && c <= 0x0D)) { k |= WS; }
+            if (c == '\r' || c == '\n') { k |= CRLF; }
+            if (strchr("!\"#%&'()*,-./:;?@[\\]_{}", (int) c) && c != 0) { k |= P; }
+            if (strchr("$+<=>^`|~", (int) c) && c != 0) { k |= S; }
+            if ((c >= 0x21 && c <= 0x2F) || (c >= 0x3A && c <= 0x40) || (c >= 0x5B && c <= 0x60) || (c >= 0x7B && c <= 0x7E)) { k |= APUN; }
+        } else {
+            const auto f = unicode_cpt_flags_from_cpt(c);
+            if (f.is_whitespace)         { k |= WS; }
+            else if (f.is_letter)        { k |= L; }
+            else if (f.is_punctuation)   { k |= P; }
+            else if (f.is_symbol)        { k |= S; }
+            else if (f.is_accent_mark)   { k |= M; }
+        }
+        cls[i] = k;
+    }
+
+    size_t start = 0;
+    for (auto offset : offsets) {
+        const size_t end = start + offset;
+        auto has = [&](size_t i, uint8_t m) { return i < end && (cls[i] & m) != 0; };
+        auto run = [&](size_t i, uint8_t m) { while (i < end && (cls[i] & m)) { i++; } return i; };
+
+        // length of the match at pos, 0 if none
+        auto match = [&](size_t pos) -> size_t {
+            // 1. ASCII punctuation / symbol, then ASCII letters
+            if (has(pos, APUN) && has(pos + 1, ALET)) {
+                return run(pos + 1, ALET) - pos;
+            }
+            // 2. [^\r\n\p{L}\p{P}\p{S}]? [\p{L}\p{M}]+
+            if (!(cls[pos] & (CRLF | L | P | S)) && has(pos + 1, L | M)) {
+                return run(pos + 1, L | M) - pos;
+            }
+            if (has(pos, L | M)) {
+                return run(pos, L | M) - pos;
+            }
+            // 3. ' '? [\p{P}\p{S}]+ [\r\n]*
+            {
+                size_t p = pos;
+                if (cpts[p] == ' ' && has(p + 1, P | S)) { p++; }
+                if (has(p, P | S)) {
+                    return run(run(p, P | S), CRLF) - pos;
+                }
+            }
+            if (has(pos, WS)) {
+                const size_t ws_end = run(pos, WS);
+                // 4. \s* [\r\n]+: up to the last \r or \n of the whitespace run
+                for (size_t q = ws_end; q > pos; --q) {
+                    if (cls[q - 1] & CRLF) { return q - pos; }
+                }
+                // 5. \s+ (?!\S): all of it at the end of the text, else all but the last one
+                if (ws_end == end)    { return ws_end - pos; }
+                if (ws_end - pos > 1) { return ws_end - pos - 1; }
+                // 6. \s+
+                return ws_end - pos;
+            }
+            return 0;
+        };
+
+        size_t prev = start;
+        for (size_t pos = start; pos < end; ) {
+            const size_t len = match(pos);
+            if (len == 0) { pos++; continue; }
+            if (pos > prev) { bpe_offsets.push_back(pos - prev); }
+            bpe_offsets.push_back(len);
+            prev = pos = pos + len;
+        }
+        if (end > prev) { bpe_offsets.push_back(end - prev); }
+        start = end;
+    }
+    return bpe_offsets;
+}
+
 static std::vector<size_t> unicode_regex_split_custom(const std::string & text, const std::string & regex_expr, const std::vector<size_t> & offsets) {
     std::vector<size_t> bpe_offsets;
 
@@ -1242,6 +1391,13 @@ static std::vector<size_t> unicode_regex_split_custom(const std::string & text, 
     } else if (regex_expr == "\\p{AFMoE_digits}") {
         // AFMOE digit pattern - use custom implementation for proper splitting
         bpe_offsets = unicode_regex_split_custom_afmoe(text, offsets);
+    } else if (regex_expr == "\\p{N}{1,3}(?=(?:\\p{N}{3})*(?!\\p{N}))") {
+        bpe_offsets = unicode_regex_split_custom_ernie5_digits(text, offsets);
+    } else if (regex_expr == "[一-龥぀-ゟ゠-ヿ]+") {
+        bpe_offsets = unicode_regex_split_custom_ernie5_cjk(text, offsets);
+    } else if (regex_expr == "[!\"#$%&'()*+,\\-./:;<=>?@\\[\\\\\\]^_`{|}~][A-Za-z]+|[^\r\n\\p{L}\\p{P}\\p{S}]?[\\p{L}\\p{M}]+| ?[\\p{P}\\p{S}]+[\r\n]*|\\s*[\r\n]+|\\s+(?!\\S)|\\s+") {
+        // the DeepSeek-V3 split as ERNIE 5.5 uses it
+        bpe_offsets = unicode_regex_split_custom_ernie5_main(text, offsets);
     } else if (regex_expr == "[^\\n]+|[\\n]+") {
         bpe_offsets = unicode_regex_split_custom_newlines(text, offsets);
     } else if (regex_expr == "\\d{1,3}(?=(?:\\d{3})*\\b)") {
