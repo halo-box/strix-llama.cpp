@@ -668,6 +668,51 @@ static void test_split(testing & t) {
         t.assert_equal(6u, ba.get_n_used());
     });
 
+    // the sequence ids of each ubatch of a batch with n_tps tokens per sequence
+    const auto split_ids = [&](const std::vector<llama_seq_id> & seq_ids, bool allow_stride, int n_tps = 1, uint32_t n_ubatch = 16) {
+        batch_builder bb(/*n_embd*/ 2, /*mem*/ nullptr, /*n_seq_max*/ 8);
+        for (const llama_seq_id seq_id : seq_ids) {
+            for (int i = 0; i < n_tps; ++i) {
+                bb.add(i, {seq_id}, true);
+            }
+        }
+
+        llama_batch_allocr ba(1);
+        GGML_ASSERT(ba.init(bb.b, vocab, false));
+
+        std::string res;
+        while (true) {
+            const llama_ubatch ub = ba.split_equal(n_ubatch, true, 0, allow_stride);
+            if (ub.n_tokens == 0) {
+                break;
+            }
+            res += "{";
+            for (uint32_t s = 0; s < ub.n_seqs; ++s) {
+                res += (s == 0 ? "" : " ") + std::to_string(ub.seq_id[s*ub.n_seq_tokens][0]);
+            }
+            res += "}";
+        }
+        return res;
+    };
+
+    t.test("split_equal_stride", [&](testing & t) {
+        t.assert_equal(std::string("{0}{2}"),     split_ids({0, 2},       false));
+        t.assert_equal(std::string("{0 2}"),      split_ids({0, 2},       true));
+        t.assert_equal(std::string("{1 3}"),      split_ids({1, 3},       true));
+        t.assert_equal(std::string("{0 3 6}"),    split_ids({0, 3, 6},    true));
+        t.assert_equal(std::string("{0 1 2 3}"),  split_ids({0, 1, 2, 3}, true));
+        // no constant step: the consecutive ids first, then the rest
+        t.assert_equal(std::string("{0 1}{3}"),   split_ids({0, 1, 3},    true));
+        t.assert_equal(std::string("{0}{2 3}"),   split_ids({0, 2, 3},    true));
+        t.assert_equal(std::string("{0 1}{3 5}"), split_ids({0, 1, 3, 5}, true));
+        // a stride only if all the tokens fit in one ubatch
+        t.assert_equal(std::string("{0 2}"),      split_ids({0, 2},       true, 4, 8));
+        t.assert_equal(std::string("{0}{2}"),     split_ids({0, 2},       true, 4, 7));
+        // ids that do not increase
+        t.assert_equal(std::string("{2}{0}"),     split_ids({2, 0},       true));
+        t.assert_equal(std::string("{1 2 3}{0}"), split_ids({1, 2, 3, 0}, true));
+    });
+
     t.test("split_equal_coupled", [&](testing & t) {
         batch_builder bb;
         bb.add(0, {0, 1}, false);

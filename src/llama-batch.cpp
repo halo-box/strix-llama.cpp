@@ -702,7 +702,38 @@ llama_ubatch llama_batch_allocr::split_simple(uint32_t n_ubatch) {
     return ubatch_add(idxs, idxs.size(), false);
 }
 
-llama_ubatch llama_batch_allocr::split_equal(uint32_t n_ubatch, bool sequential, uint32_t n_keep_tail) {
+llama_seq_id llama_batch_allocr::pending_seq_stride() const {
+    seq_set_t seen;
+
+    llama_seq_id last   = -1;
+    llama_seq_id stride = 0;
+
+    for (int32_t i = 0; i < batch.n_tokens; ++i) {
+        const llama_seq_id seq_id = batch.seq_id[i][0];
+
+        if (used[i] || seen.test(seq_id)) {
+            continue;
+        }
+
+        seen.set(seq_id);
+
+        if (last >= 0) {
+            const llama_seq_id step = seq_id - last;
+
+            if (step <= 0 || (stride != 0 && step != stride)) {
+                return 1;
+            }
+
+            stride = step;
+        }
+
+        last = seq_id;
+    }
+
+    return stride == 0 ? 1 : stride;
+}
+
+llama_ubatch llama_batch_allocr::split_equal(uint32_t n_ubatch, bool sequential, uint32_t n_keep_tail, bool allow_stride) {
     if (sequential && has_cpl) {
         LLAMA_LOG_ERROR("%s: sequential split is not supported when there are coupled sequences in the input batch (you may need to use the -kvu flag)\n", __func__);
 
@@ -712,6 +743,12 @@ llama_ubatch llama_batch_allocr::split_equal(uint32_t n_ubatch, bool sequential,
     std::vector<seq_set_t> cur_seq_set;
 
     llama_seq_id last_seq_id = -1;
+
+    // a stride is used only if it covers all the remaining sequences, so there are never more ubatches than without it
+    // and only if the remaining tokens fit in one ubatch: long prompts fill their own ubatches, which is faster
+    const bool use_stride = sequential && allow_stride && get_n_tokens() - n_used <= n_ubatch;
+
+    const llama_seq_id seq_stride = use_stride ? pending_seq_stride() : 1;
 
     // determine the non-overlapping sequence sets participating in this ubatch
     for (int32_t i = 0; i < batch.n_tokens; ++i) {
@@ -729,9 +766,9 @@ llama_ubatch llama_batch_allocr::split_equal(uint32_t n_ubatch, bool sequential,
             }
         }
 
-        // accept only increasing sequence ids
+        // accept only increasing sequence ids with a constant step
         if (sequential) {
-            add = add && (cur_seq_set.empty() || batch.seq_id[i][0] == last_seq_id + 1);
+            add = add && (cur_seq_set.empty() || batch.seq_id[i][0] == last_seq_id + seq_stride);
         }
 
         if (add) {
