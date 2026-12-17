@@ -9305,7 +9305,9 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
                 }
                 if (ok && nread > 0 && ggml_cuda_marks_readers_local(cgraph, d)) ggml_cuda_mmb_mark_bf16_only(*cuda_ctx, d);
             }
-            for (int i = 0; i < cgraph->n_nodes; ++i) {   // BF16 z: z of a GDN gated norm that the v2 scan epilogue reads:
+            // Opt out of the BF16-only z store while keeping the gated-norm fusion enabled.
+            static const bool gdn_z_f32 = ggml_cuda_env_flag("GGML_CUDA_GDN_PREFILL_Z_F32");
+            for (int i = 0; !gdn_z_f32 && i < cgraph->n_nodes; ++i) {   // BF16 z: z of a GDN gated norm that the v2 scan epilogue reads:
                 ggml_cuda_norm_gated_match m;                 // its MMB GEMM stores BF16 only (half the z write + read)
                 const int sk = ggml_cuda_norm_gated_match_at(cgraph, i, m);
                 if (sk <= 0 || !m.z || !m.x || m.pre >= 0 || m.staged) continue;
