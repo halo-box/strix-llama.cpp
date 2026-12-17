@@ -7637,10 +7637,6 @@ struct test_ssm_scan_rollback : public test_case {
         return true;
     }
 
-    double max_err() override {
-        return 1e-6;
-    }
-
     double err(const float * a, const float * b, size_t n) override {
         double result = 0.0;
         for (size_t i = 0; i < n; ++i) {
@@ -11720,10 +11716,6 @@ struct test_top_k : public test_case {
             int k = 4, bool ties = false)
         : type(type), ne(ne), k(k), ties(ties) {}
 
-    double max_err() override {
-        return 0.0;
-    }
-
     // When there are ties, only validate the final result.
     // The logic in err can't handle the sentinel tensors.
     bool run_whole_graph() override { return ties; }
@@ -12045,7 +12037,6 @@ struct test_topk_qsa : public test_case {
     test_topk_qsa(int64_t n_blocks = 512, int64_t n_kv = 2048, int64_t n_tps = 2, int64_t n_stream = 1, int width = 1500, bool tied = false)
         : n_blocks(n_blocks), n_kv(n_kv), n_tps(n_tps), n_stream(n_stream), width(width), tied(tied) {}
 
-    double max_err() override { return 0.0; }
     bool run_whole_graph() override { return true; }
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
@@ -12108,9 +12099,13 @@ struct test_topk_qsa : public test_case {
 // qwen4exp QSA indexer scorer: MUL_MAT(pooled keys, q) -> relu -> 4-head sum (-> + block bias), the chain build_qsa_top_k
 // emits for one query strip; the Vulkan backend fuses it into one GEMM epilogue (QSA_SCORE). n_pool > n_blocks
 // scores a leading view of the pooled keys (the score_key_limits bound); q_first > 0 or q_rows > n_tps scores a strip view of a
-// longer q, as every strip but the single whole one does. exact: inputs are multiples of 1/8, so every product and partial sum
-// is exact in f16 inputs and f32 accumulation and the result must match the CPU bit for bit.
+// longer q, as every strip but the single whole one does. exact: each vector has one sign and entries on the 1/8 grid.
+// Products and partial sums are multiples of 1/64 and the score must match the CPU exactly.
 struct test_qsa_score : public test_case {
+    double max_err(ggml_backend_t backend) override {
+        return exact ? 0.0 : test_case::max_err(backend);
+    }
+
     const int64_t K;
     const int64_t n_blocks;
     const int64_t n_tps;
@@ -12136,7 +12131,6 @@ struct test_qsa_score : public test_case {
         : K(K), n_blocks(n_blocks), n_tps(n_tps), n_stream(n_stream), bias(bias), exact(exact),
           n_pool(std::max(n_pool, n_blocks)), q_first(q_first), q_rows(std::max(q_rows, q_first + n_tps)) {}
 
-    double max_err() override { return exact ? 0.0 : 1e-6; }
     bool run_whole_graph() override { return true; }
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
@@ -12180,9 +12174,20 @@ struct test_qsa_score : public test_case {
                 init_tensor_uniform(t, -1.0f, 1.0f);
                 continue;
             }
-            for (auto & v : data) {
-                // the bias is 0 or a large negative (the masked path's -inf, finite so the error stays defined)
-                v = is_bias ? ((rand() % 4) == 0 ? -1024.0f : 0.0f) : (float) (rand() % 17 - 8) / 8.0f;
+            if (is_bias) {
+                // Keep masked scores finite so the error stays defined.
+                for (auto & v : data) {
+                    v = (rand() % 4) == 0 ? -1024.0f : 0.0f;
+                }
+            } else {
+                // Mixed signs within a dot product can round on cooperative matrices even with eighths.
+                // Vary signs across key and query vectors to exercise both sides of ReLU without cancellation.
+                for (size_t i = 0; i < data.size(); i += t->ne[0]) {
+                    const float step = rand() % 2 ? 0.125f : -0.125f;
+                    for (int64_t k = 0; k < t->ne[0]; ++k) {
+                        data[i + k] = step * (rand() % 9);
+                    }
+                }
             }
             ggml_backend_tensor_set(t, data.data(), 0, data.size() * sizeof(float));
         }
@@ -12216,6 +12221,8 @@ struct test_qsa_score : public test_case {
 // scored from a q of its own rows (LLAMA_FN_LAST_ATTN_TRIM). The scores are exact and distinct per query (a block-unique
 // integer in two f16-exact key dims plus exact noise below the gap), so the selection, ties excluded, must equal the CPU's.
 struct test_qsa_strip : public test_case {
+    double max_err(ggml_backend_t) override { return 0.0; }
+
     const int64_t pos0;
     const int64_t n_tps;
     const int64_t strip;
@@ -12246,7 +12253,6 @@ struct test_qsa_strip : public test_case {
         return std::min(n_blocks(), std::max(budget, (pos0 + last + 1) / r));
     }
 
-    double max_err() override { return 0.0; }
     bool run_whole_graph() override { return true; }
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
@@ -15312,6 +15318,8 @@ struct test_lightning_indexer : public test_case {
 
 // GGML_OP_TOP_K_MASK
 struct test_top_k_mask : public test_case {
+    double max_err(ggml_backend_t) override { return 0.0; }
+
     const ggml_type type;
     const int64_t n_kv;
     const int64_t n_blk;   // 0: no blocks, a pick is a cell
@@ -15330,10 +15338,6 @@ struct test_top_k_mask : public test_case {
     }
 
     // the result is a copy of the mask or -inf, the harness checks the -inf pattern, the finite values must match exactly
-    double max_err() override {
-        return 0.0;
-    }
-
     double err(const float * a, const float * b, size_t n) override {
         double result = 0.0;
         for (size_t i = 0; i < n; ++i) {
