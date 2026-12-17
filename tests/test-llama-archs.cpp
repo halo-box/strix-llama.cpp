@@ -2299,16 +2299,19 @@ static bool free_rows_are_zero(llama_memory_t mem, llama_seq_id seq_id) {
         const auto & cells = kv->get_cells(seq_id);
 
         for (const uint32_t il : kv->get_layer_ids()) {
-            const ggml_tensor * t = kv->get_k_storage(il);
-
-            std::vector<uint8_t> row(t->nb[1]);
-            for (uint32_t i = 0; i < kv->get_size(); i++) {
-                if (!cells.is_empty(i)) {
+            for (const auto * t : { kv->get_k_storage(il), kv->get_v_row_storage(il) }) {
+                if (!t || !t->buffer) {
                     continue;
                 }
-                ggml_backend_tensor_get(t, row.data(), kv->get_stream(seq_id)*t->nb[2] + i*t->nb[1], row.size());
-                if (!std::all_of(row.begin(), row.end(), [](uint8_t b) { return b == 0; })) {
-                    return false;
+                std::vector<uint8_t> row(t->nb[1]);
+                for (uint32_t i = 0; i < kv->get_size(); i++) {
+                    if (!cells.is_empty(i)) {
+                        continue;
+                    }
+                    ggml_backend_tensor_get(t, row.data(), kv->get_stream(seq_id)*t->nb[2] + i*t->nb[1], row.size());
+                    if (!std::all_of(row.begin(), row.end(), [](uint8_t b) { return b == 0; })) {
+                        return false;
+                    }
                 }
             }
         }
