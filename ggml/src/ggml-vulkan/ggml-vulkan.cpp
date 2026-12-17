@@ -12253,8 +12253,7 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
     // (n_rows >= 64); measured neutral at shallow depth and up to ~2x at long context.
     // The scratch is bound as a single storage buffer holding K and V back to back, so the SUM of
     // the two must fit maxStorageBufferRange, not each half independently.
-    // Each stream (dim 3) has to be dense, the streams can be apart: a KV cache with one stream per sequence has
-    // n_kv < kv_size rows in the view. The streams are copied one by one, from descriptor offsets.
+    // Each stream must be dense. Copy streams separately because their cache views can have gaps.
     const uint64_t ssbo_align = ctx->device->properties.limits.minStorageBufferOffsetAlignment;
     auto is_dense_kv_cache = [ssbo_align](const ggml_tensor * t) {
         const uint64_t dst_stream = (uint64_t)(t->ne[0] * t->ne[1] * t->ne[2]) * sizeof(ggml_fp16_t);
@@ -12752,7 +12751,7 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
         vk_subbuffer v_dst = vk_subbuffer{ ctx->prealloc_x, k_f16_sz, v_f16_sz };
         auto copy_streams = [&](vk_pipeline & tr, const ggml_tensor * t, const vk_subbuffer & src, const vk_subbuffer & dst) {
             const uint32_t nel = (uint32_t)(ggml_nelements(t) / t->ne[3]);
-            const uint64_t src_sz = t->ne[3] == 1 ? src.size : src.size - (t->ne[3] - 1) * t->nb[3];
+            const uint64_t src_sz = src.size - (t->ne[3] - 1) * t->nb[3];
             const std::vector<uint32_t> pc = { (uint32_t)t->ne[0], (uint32_t)t->ne[2], (uint32_t)KV, 0, nel };
             for (int64_t s = 0; s < t->ne[3]; ++s) {
                 ggml_vk_dispatch_pipeline(ctx, subctx, tr,
@@ -12773,7 +12772,7 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
     }
 
     if (use_vt) {
-        // V -> V^T [nev2][HSV][KV + 128] in prealloc_x, after the K/V contiguize scratch when that ran
+        // V -> V^T [nev3][nev2][HSV][KV + 128] in prealloc_x, after the K/V contiguize scratch when that ran
         if (ctx->prealloc_size_x < vt_offset + vt_size) {
             // only reachable without the contiguize pass, which reserves the V^T region itself
             GGML_ASSERT(!use_dequant_kv);
@@ -12786,7 +12785,7 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
             ggml_vk_sync_buffers(ctx, subctx);
         }
         vk_subbuffer vt_dst = vk_subbuffer{ ctx->prealloc_x, vt_offset, vt_size };
-        // source element strides: the contiguized scratch is [HSV][KV][nev2], the tensor has nbv1 / nbv2
+        // source element strides: the contiguized scratch is [HSV][KV][nev2][nev3], the tensor has nbv1 / nbv2
         const uint32_t src_kv_stride   = use_dequant_kv ? HSV      : (uint32_t)(nbv1 / sizeof(ggml_fp16_t));
         const uint32_t src_head_stride = use_dequant_kv ? HSV * KV : (uint32_t)(nbv2 / sizeof(ggml_fp16_t));
         const std::vector<uint32_t> tr_pc = { HSV, vt_kv_pad, src_kv_stride, src_head_stride, 0 };
