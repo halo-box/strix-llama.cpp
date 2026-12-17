@@ -98,7 +98,7 @@ public:
     explicit llama_memory_hybrid_context(llama_memory_status status);
 
     // init full
-    explicit llama_memory_hybrid_context(llama_memory_hybrid * mem);
+    explicit llama_memory_hybrid_context(llama_memory_hybrid * mem, bool single_stream = false);
 
     // init update
     explicit llama_memory_hybrid_context(
