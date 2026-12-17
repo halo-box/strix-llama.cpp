@@ -220,7 +220,8 @@ public:
     // allow_stride: with sequential == true, sequence ids with a constant step > 1 (f.ex. 0, 2) also go in one ubatch
     //   if the remaining tokens fit in it
     //   only for memories whose stream views take a stride (see llama_kv_cache::slot_info::sd)
-    llama_ubatch split_equal(uint32_t n_ubatch, bool sequential, uint32_t n_keep_tail, bool allow_stride = false);
+    // single_seq: one sequence set per ubatch
+    llama_ubatch split_equal(uint32_t n_ubatch, bool sequential, uint32_t n_keep_tail, bool allow_stride = false, bool single_seq = false);
 
     // sequence-set-wise split - each ubatch contains a single sequence-set
     // TODO: extend to support multiple _full_ sequences in the ubatch
