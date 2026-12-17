@@ -9587,17 +9587,38 @@ struct test_moe_glu_f16 : public test_case {
     const bool up_first;
     const bool hist;
     const bool chain32;   // the f32 chain: MUL_MAT_ID x 2 + an f32 SWIGLU, no casts (models without fused_moe_f16)
+    const bool skip;      // set some ids to -1 (skipped slots: zero rows)
 
     std::string op_desc(ggml_tensor * t) override { GGML_UNUSED(t); return "MOE_GLU"; }
-    std::string vars() override { return VARS_TO_STR10(type_w, type_x, n_embd, n_ff, n_expert, n_used, n_tokens, up_first, hist, chain32); }
+    std::string vars() override {
+        return VARS_TO_STR10(type_w, type_x, n_embd, n_ff, n_expert, n_used, n_tokens, up_first, hist, chain32) + (skip ? ",skip=1" : "");
+    }
     bool run_whole_graph() override { return true; }
     double max_nmse_err() override { return 5e-4; }
+    // a stale skipped row is small next to the SWIGLU values, so the nmse alone misses it: a row the CPU leaves all zero must be all zero
+    double err(const float * a, const float * b, size_t n) override {
+        for (size_t r = 0; skip && r + n_ff <= n; r += n_ff) {
+            auto zero = [&](const float * x) { return std::all_of(x + r, x + r + n_ff, [](float v) { return v == 0.0f; }); };
+            if (zero(b) && !zero(a)) {
+                return 1.0;
+            }
+        }
+        return nmse(a, b, n);
+    }
     uint64_t op_flops(ggml_tensor * t) override { GGML_UNUSED(t); return (uint64_t) 2 * 2 * n_embd * n_ff * n_used * n_tokens; }
 
     // GGML_VK_TEST_REQUIRE_PAIR_GLU=1: the fused launch must run for q4_K / q5_K with M % 128 == 0 and K % 256 == 0 (iq3_s: K % 512 == 0),
     // and must not run otherwise
+    // GGML_VK_TEST_REQUIRE_MMID_GLU=1: the second GEMM of a q8_0 f16 chain must store the SWIGLU (MUL_MAT_ID_CPY16_SWIGLU)
     bool checks_engagement() override { return true; }
     bool verify_engagement(ggml_backend_t backend, std::string & msg) override {
+        if (type_w == GGML_TYPE_Q8_0 && !chain32 && engagement_required(backend, "GGML_VK_TEST_REQUIRE_MMID_GLU", "MUL_MAT_ID_CPY16_SWIGLU")) {
+            const int64_t n = dispatch_census_count(backend, "MUL_MAT_ID_CPY16_SWIGLU");
+            if (n != 1) {
+                msg = "MUL_MAT_ID_CPY16_SWIGLU dispatches: " + std::to_string(n) + " (expected 1; GGML_VK_TEST_REQUIRE_MMID_GLU=1)";
+                return false;
+            }
+        }
         if (!engagement_required(backend, "GGML_VK_TEST_REQUIRE_PAIR_GLU", "MUL_MAT_ID_PAIR_SWIGLU")) {
             return true;
         }
@@ -9613,9 +9634,9 @@ struct test_moe_glu_f16 : public test_case {
     }
 
     test_moe_glu_f16(ggml_type type_w, ggml_type type_x, int64_t n_embd, int64_t n_ff, int n_expert, int n_used, int64_t n_tokens,
-                     bool up_first = false, bool hist = false, bool chain32 = false)
+                     bool up_first = false, bool hist = false, bool chain32 = false, bool skip = false)
         : type_w(type_w), type_x(type_x), n_embd(n_embd), n_ff(n_ff), n_expert(n_expert), n_used(n_used), n_tokens(n_tokens),
-          up_first(up_first), hist(hist), chain32(chain32) {}
+          up_first(up_first), hist(hist), chain32(chain32), skip(skip) {}
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
         ggml_tensor * ids = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_expert, n_tokens);
@@ -9645,10 +9666,10 @@ struct test_moe_glu_f16 : public test_case {
 
     void initialize_tensors(ggml_context * ctx) override {
         if (!hist) {
-            init_mul_mat_id_tensors(ctx, n_expert);
+            init_mul_mat_id_tensors(ctx, n_expert, skip);
             return;
         }
-        GGML_ASSERT(n_expert == 512 && n_used == 10);
+        GGML_ASSERT(n_expert == 512 && n_used == 10 && !skip);
         for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
             if (t->view_src) continue;
             if (t->type != GGML_TYPE_I32) { init_tensor_uniform(t); continue; }
@@ -19185,6 +19206,22 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_moe_glu_f16(GGML_TYPE_Q4_K, GGML_TYPE_F32, 2048, 1792, 32, 4, 300, true, false, true));
     test_cases.emplace_back(new test_moe_glu_f16(GGML_TYPE_Q4_K, GGML_TYPE_F32, 4096, 2048, 256, 6, 130, false, false, true));
     test_cases.emplace_back(new test_moe_glu_f16(GGML_TYPE_Q6_K, GGML_TYPE_F32, 512, 256, 32, 8, 65, false, false, true));
+    // skipped slots (ids -1): the launch leaves their rows to count_experts, which zeroes them in the SWIGLU output's geometry
+    for (ggml_type tw : { GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_IQ3_S }) {
+        for (bool chain32 : { false, true }) {
+            for (int64_t nt : { 33, 129 }) {
+                test_cases.emplace_back(new test_moe_glu_f16(tw, GGML_TYPE_F32, 512, 256, 32, 8, nt, nt == 33, false, chain32, true));
+            }
+        }
+    }
+    // MUL_MAT_ID_CPY16_SWIGLU: the second GEMM stores silu(gate) * up; both graph orders, with and without skipped slots
+    for (bool up_first : { false, true }) {
+        for (bool skip : { false, true }) {
+            for (int64_t nt : { 33, 129 }) {
+                test_cases.emplace_back(new test_moe_glu_f16(GGML_TYPE_Q8_0, GGML_TYPE_F32, 512, 256, 32, 8, nt, up_first, false, false, skip));
+            }
+        }
+    }
     // every weight type: only q4_K, q5_K and iq3_s may take the fused launch, the rest must fall back and still match
     for (ggml_type tw : {GGML_TYPE_Q1_0, GGML_TYPE_Q2_0, GGML_TYPE_Q4_0, GGML_TYPE_Q4_1, GGML_TYPE_Q5_0, GGML_TYPE_Q5_1, GGML_TYPE_Q8_0,
                          GGML_TYPE_Q2_K, GGML_TYPE_Q3_K, GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K, GGML_TYPE_IQ1_S, GGML_TYPE_IQ1_M,

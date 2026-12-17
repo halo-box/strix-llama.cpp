@@ -10960,9 +10960,10 @@ static void ggml_vk_mmid_pair_glu(ggml_backend_vk_context * ctx, vk_context& sub
                                                   (uint32_t) (ids->nb[1] / ggml_type_size(ids->type)),
                                                   (uint32_t) (get_misalign_bytes(ctx, ids) / ggml_type_size(ids->type)),
                                                   n_as, 0, 0, mmid_pair_glu_bn, (uint32_t) row_ids_offset,
-                                                  0, 0, 0 };
+                                                  // also zeroes the SWIGLU rows of skipped slots (negative ids), in 4-byte words
+                                                  (uint32_t) (M * ggml_type_size(glu->type) / 4), (uint32_t) (glu->nb[1] / 4), (uint32_t) (glu->nb[2] / 4) };
         init_pushconst_fastdiv(pc);
-        ggml_vk_dispatch_pipeline(ctx, subctx, count_experts, { ggml_vk_tensor_subbuffer(ctx, ids, true), expert_buf, expert_buf }, pc, { 1, 1, 1 });
+        ggml_vk_dispatch_pipeline(ctx, subctx, count_experts, { ggml_vk_tensor_subbuffer(ctx, ids, true), expert_buf, ggml_vk_tensor_subbuffer(ctx, glu) }, pc, { 1, 1, 1 });
     }
     ggml_vk_sync_buffers(ctx, subctx);
 
@@ -21117,8 +21118,8 @@ static bool ggml_vk_can_fuse_mmid_pair_glu(ggml_backend_vk_context * ctx, const 
         return reject("an intermediate has another reader or is an output");
     }
     if (get_misalign_bytes(ctx, w_a) % 16 != 0 || get_misalign_bytes(ctx, w_b) % 16 != 0 || get_misalign_bytes(ctx, x) % 16 != 0 ||
-        get_misalign_bytes(ctx, glu) % (f32 ? 16 : 8) != 0) {
-        return reject("buffer offsets not 16-byte (weights, activations, f32 output) / 8-byte (f16 output) aligned");
+        get_misalign_bytes(ctx, glu) != 0) {
+        return reject("buffer offsets not 16-byte aligned (weights, activations) or an output not at its binding's start (count_experts)");
     }
     return true;
 }
