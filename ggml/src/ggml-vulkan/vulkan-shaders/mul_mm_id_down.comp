@@ -8,8 +8,8 @@
 #extension GL_KHR_memory_scope_semantics : require
 #extension GL_KHR_cooperative_matrix : require
 
-// Routed MoE down projection, MUL_MAT_ID (+ MUL by the router weights) + CPY(f16), q5_1 experts, f16 output = the CPY's
-// destination. Weight-streaming design (after halo-box PR #213's HIP R2 down kernel): at prefill every expert's rows are read
+// Routed MoE down projection, MUL_MAT_ID (+ MUL by the router weights) + CPY(f16), q5_1 experts (A_Q4_K / A_Q5_K / A_Q6_K:
+// those k-quants), f16 output = the CPY's destination. Weight-streaming design (after halo-box PR #213's HIP R2 down kernel): at prefill every expert's rows are read
 // once per 64-token tile, so the kernel is bound by how fast it streams the weights. They go from global memory straight
 // into registers, one 64-K stage ahead, and never touch shared memory.
 //
@@ -21,6 +21,14 @@
 // Fragment layout (RDNA3 + RADV, wave32; the host requires ggml_vk_check_coopmat_rdna3_layout):
 //   A: lane L holds row L % 16, element i = k i;  B: lane L holds column L % 16, element i = k i;
 //   f32 accumulator: lane L holds column L % 16, element e = row L / 16 + 2 e.
+//
+// k-quants (A_KQ): f16 B like the f16-B pf tile (mul_mm.comp, not the int8 MMQ tile these types take by default), with its
+// roundings: q4_K / q5_K (d, m) pairs go through f16 first (its f16 scache_dm), q6_K is f16((q - 32) * (d * sc)), and the
+// router-weight product is stored like mmid_scaled_store. The opaque p.zero keeps those roundings (RADV folds a bare
+// float(float16_t(x)) and can merge a multiply into the f16 conversion that follows it).
+#if defined(A_Q4_K) || defined(A_Q5_K) || defined(A_Q6_K)
+#define A_KQ 1
+#endif
 
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 
@@ -28,7 +36,7 @@ layout(push_constant) uniform parameter {
     uint M;              // output features per expert (n_embd), multiple of 256
     uint K;              // n_ff, multiple of 64
     uint a_offset;       // weights, uvec4 units
-    uint stride_e;       // uvec4 per expert (M * K / 32 * 24 / 16)
+    uint stride_e;       // uvec4 per expert (q5_1: M * K / 32 * 24 / 16)
     uint b_offset;       // B, in uvec4 units
     uint b_s1;           // B stride per slot (ne11 > 1), uvec4 units
     uint b_s2;           // B stride per token, uvec4 units
@@ -38,9 +46,15 @@ layout(push_constant) uniform parameter {
     uint row_ids_offset;
     uint s_offset;       // router weights [1, n_used, n_tokens], floats
     uint scaled;         // 0: no MUL in the chain (the scale binding is not read)
+    uint zero;           // always 0 (A_KQ: opaque zero, see above)
 } p;
 
+#if defined(A_Q6_K)
+// q6_K blocks are 210 bytes (2-byte aligned): read as uint, a row starts on a uint (host: K % 512 == 0); a_offset, stride_e in uint
+layout(binding = 0) readonly buffer A  { uint data_a[]; };
+#else
 layout(binding = 0) readonly buffer A  { uvec4 data_a[]; };
+#endif
 layout(binding = 1) readonly buffer B  { uvec4 data_b[]; };
 layout(binding = 2) writeonly buffer D { f16vec4 data_d[]; };
 layout(binding = 3) readonly buffer E  { uint data_e[]; };   // count_experts: [0] tiles, (expert, rows) per tile, row ids
@@ -51,7 +65,12 @@ layout(binding = 4) readonly buffer S  { float data_s[]; };
 #define ACC  coopmat<float,     gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>
 
 #define BN 64            // tokens per tile (the count_experts row tile)
-#define KC 64            // K per stage: two q5_1 blocks, 48 bytes = 3 uvec4 per row
+#define KC 64            // K per stage (q5_1: two blocks, 48 bytes = 3 uvec4 per row)
+#if defined(A_Q5_K)
+#define BU 11            // uvec4 per 256-K superblock: header (d, dmin, 12 scale bytes), qh (32 bytes), qs (128 bytes)
+#elif defined(A_Q4_K)
+#define BU 9             // q4_K: header, qs (128 bytes)
+#endif
 #define SB 36            // shared row stride in uints (32 data + 4 pad, 16-byte aligned rows)
 
 shared uint buf_b[2][BN * SB];
@@ -69,6 +88,61 @@ void q51_frag(const uvec4 qs, const uint qh, const uint h, const float d, const 
         o[2 * w + 1] = packFloat2x16(f16vec2(fma(d, v.z, m), fma(d, v.w, m)));
     }
 }
+
+#if defined(A_KQ)
+float round16(const float x) { return float(unpackFloat2x16(packFloat2x16(f16vec2(x, 0.0)) ^ p.zero).x); }
+#endif
+
+#if defined(A_Q4_K) || defined(A_Q5_K)
+// q4_K (get_scale_min_k4): 6-bit scale and min of sub-block j from the 12 scale bytes
+// (hdr.x = d, dmin; hdr.y, hdr.z, hdr.w = scale bytes 0..3, 4..7, 8..11)
+uvec2 q4k_scale_min(const uvec4 hdr, const uint j) {
+    uint sc, mn;
+    if (j < 4) {
+        sc = (hdr.y >> (8 * j)) & 63u;
+        mn = (hdr.z >> (8 * j)) & 63u;
+    } else {
+        const uint jj = j - 4;
+        const uint q8  = (hdr.w >> (8 * jj)) & 0xFFu;   // scales[j + 4]
+        const uint qlo = (hdr.y >> (8 * jj)) & 0xFFu;   // scales[j - 4]
+        const uint qmd = (hdr.z >> (8 * jj)) & 0xFFu;   // scales[j]
+        sc = (q8 & 0xFu) | ((qlo >> 6) << 4);
+        mn = (q8 >> 4)   | ((qmd >> 6) << 4);
+    }
+    return uvec2(sc, mn);
+}
+
+// 16 K values (bytes of q, nibble half sh) of this lane's row -> 8 packed f16 pairs f16(fma(d, q, m)); q5_K: bit hb of the qh
+// bytes qh is the fifth bit
+void qk_frag(const uvec4 q, const uint sh, const uvec4 qh, const uint hb, const float d, const float m, out uint o[8]) {
+    [[unroll]] for (uint w = 0; w < 4; w++) {
+#if defined(A_Q5_K)
+        const uint nb = ((q[w] >> sh) & 0x0F0F0F0Fu) | (((qh[w] >> hb) & 0x01010101u) << 4);
+#else
+        const uint nb = (q[w] >> sh) & 0x0F0F0F0Fu;
+#endif
+        const vec4 v = vec4(float(nb & 0xFFu), float((nb >> 8) & 0xFFu), float((nb >> 16) & 0xFFu), float(nb >> 24));
+        o[2 * w]     = packFloat2x16(f16vec2(fma(d, v.x, m), fma(d, v.y, m)));
+        o[2 * w + 1] = packFloat2x16(f16vec2(fma(d, v.z, m), fma(d, v.w, m)));
+    }
+}
+#endif
+
+#if defined(A_Q6_K)
+// the 4 bytes at a 2-byte aligned byte offset: r0, r1 = the uints at and after it, mis = the offset is 2 mod 4
+uint w32(const uint r0, const uint r1, const bool mis) { return mis ? ((r0 >> 16) | (r1 << 16)) : r0; }
+
+// 16 K values of this lane's row: ql words (nibble shift sh), qh words (2-bit field at hs) -> 8 packed f16 pairs (q - 32) * ds
+void q6k_frag(const uvec4 ql, const uint sh, const uvec4 qh, const uint hs, const float ds, out uint o[8]) {
+    [[unroll]] for (uint w = 0; w < 4; w++) {
+        const uint nb = ((ql[w] >> sh) & 0x0F0F0F0Fu) | (((qh[w] >> hs) & 0x03030303u) << 4);
+        const vec4 v = vec4(float(nb & 0xFFu), float((nb >> 8) & 0xFFu), float((nb >> 16) & 0xFFu), float(nb >> 24)) - 32.0f;
+        const vec4 r = uintBitsToFloat(floatBitsToUint(v * ds) ^ uvec4(p.zero));
+        o[2 * w]     = packFloat2x16(f16vec2(r.xy));
+        o[2 * w + 1] = packFloat2x16(f16vec2(r.zw));
+    }
+}
+#endif
 
 void main() {
     const uint tile = gl_WorkGroupID.y + gl_WorkGroupID.z * gl_NumWorkGroups.y;
@@ -120,10 +194,39 @@ void main() {
     uvec4 br0, br1, br2 = uvec4(0), br3 = uvec4(0);
 #endif
 
-    // A: this lane's row, 3 uvec4 per 64-K stage = two 24-byte q5_1 blocks (d, m | qh | 16 qs bytes)
     const uint feat0 = gl_WorkGroupID.x * 256 + wave * 32;
+#if defined(A_Q4_K) || defined(A_Q5_K)
+    // A: this lane's row, BU uvec4 per 256-K superblock; stage g of a superblock = sub-blocks 2 g, 2 g + 1: qs bytes 32 g .. 32 g + 31
+    // (both nibbles), the header and (q5_K) all 32 qh bytes (bits 2 g, 2 g + 1)
+    const uint a_row = p.a_offset + expert * p.stride_e + (feat0 + lane) * (p.K / 256) * BU;
+#if defined(A_Q5_K)
+#define LOAD_A(st, h, q0, q1, h0, h1) { const uint sb = (st) / 4, g = (st) % 4, ai = a_row + sb * BU; \
+        h = data_a[ai]; h0 = data_a[ai + 1]; h1 = data_a[ai + 2]; q0 = data_a[ai + 3 + 2 * g]; q1 = data_a[ai + 4 + 2 * g]; }
+#else
+#define LOAD_A(st, h, q0, q1, h0, h1) { const uint sb = (st) / 4, g = (st) % 4, ai = a_row + sb * BU; \
+        h = data_a[ai]; q0 = data_a[ai + 1 + 2 * g]; q1 = data_a[ai + 2 + 2 * g]; }
+#endif
+#elif defined(A_Q6_K)
+    // A: this lane's row, 105 uint per two 210-byte superblocks (byte s0 = 210 sb). Stages 2 j, 2 j + 1 (j = 128-K half n of
+    // superblock sb) share the half's 64 ql bytes (low / high nibbles) and 32 qh bytes, so they are loaded on even stages only:
+    // ql bytes 64 n .. 64 n + 63 at s0, qh bytes 32 n .. 32 n + 31 at s0 + 128, scales 8 n .. 8 n + 7 at s0 + 192, d at s0 + 208
+    const uint a_row = p.a_offset + expert * p.stride_e + (feat0 + lane) * (p.K / 512) * 105;
+#define LOAD_A6(st, ql, qh, sc, dd) { const uint s0 = ((st) / 4) * 210, n = ((st) / 2) % 2; const bool mis = (s0 & 2u) != 0; \
+        const uint bl = a_row + (s0 + 64 * n) / 4, bh = a_row + (s0 + 128 + 32 * n) / 4, bs = a_row + (s0 + 192 + 8 * n) / 4; \
+        uint r[17]; [[unroll]] for (uint i = 0; i < 17; i++) { r[i] = data_a[bl + i]; } \
+        [[unroll]] for (uint i = 0; i < 4; i++) { ql[i] = uvec4(w32(r[4 * i], r[4 * i + 1], mis), w32(r[4 * i + 1], r[4 * i + 2], mis), \
+                                                       w32(r[4 * i + 2], r[4 * i + 3], mis), w32(r[4 * i + 3], r[4 * i + 4], mis)); } \
+        uint t[9]; [[unroll]] for (uint i = 0; i < 9; i++) { t[i] = data_a[bh + i]; } \
+        [[unroll]] for (uint i = 0; i < 2; i++) { qh[i] = uvec4(w32(t[4 * i], t[4 * i + 1], mis), w32(t[4 * i + 1], t[4 * i + 2], mis), \
+                                                       w32(t[4 * i + 2], t[4 * i + 3], mis), w32(t[4 * i + 3], t[4 * i + 4], mis)); } \
+        const uint s_0 = data_a[bs], s_1 = data_a[bs + 1], s_2 = data_a[bs + 2]; \
+        sc = uvec2(w32(s_0, s_1, mis), w32(s_1, s_2, mis)); \
+        dd = (data_a[a_row + (s0 + 208) / 4] >> ((s0 & 2u) * 8)) & 0xFFFFu; }
+#else
+    // A: this lane's row, 3 uvec4 per 64-K stage = two 24-byte q5_1 blocks (d, m | qh | 16 qs bytes)
     const uint a_row = p.a_offset + expert * p.stride_e + (feat0 + lane) * (p.K / KC) * 3;
 #define LOAD_A(st, a0, a1, a2) { const uint ai = a_row + (st) * 3; a0 = data_a[ai]; a1 = data_a[ai + 1]; a2 = data_a[ai + 2]; }
+#endif
 
     ACC acc0[4];   // features feat0 .. feat0 + 15
     ACC acc1[4];   // features feat0 + 16 .. feat0 + 31
@@ -132,6 +235,106 @@ void main() {
         acc1[t] = ACC(0.0);
     }
 
+#if defined(A_KQ)
+    const uint n_stages = p.K / KC;
+#if defined(A_Q4_K) || defined(A_Q5_K)
+    uvec4 ah, aq0, aq1, aqh0 = uvec4(0), aqh1 = uvec4(0);
+    LOAD_A(0, ah, aq0, aq1, aqh0, aqh1);
+#else
+    uvec4 aql[4], aqh[2];
+    uvec2 asc;
+    uint ad;
+    LOAD_A6(0, aql, aqh, asc, ad);
+#endif
+    LOAD_B(0, br0, br1, br2, br3);
+    STORE_B(0, br0, br1, br2, br3);
+    barrier();
+
+    for (uint st = 0; st < n_stages; st++) {
+        const uint cur = st & 1;
+        const bool more = st + 1 < n_stages;
+#if defined(A_Q4_K) || defined(A_Q5_K)
+        uvec4 nh, nq0, nq1, nqh0 = uvec4(0), nqh1 = uvec4(0);
+        if (more) {
+            LOAD_A(st + 1, nh, nq0, nq1, nqh0, nqh1);
+        }
+#else
+        const bool more_a = more && ((st + 1) & 1u) == 0;
+        uvec4 nql[4], nqh[2];
+        uvec2 nsc;
+        uint nd;
+        if (more_a) {
+            LOAD_A6(st + 1, nql, nqh, nsc, nd);
+        }
+#endif
+        if (more) {
+            LOAD_B(st + 1, br0, br1, br2, br3);
+        }
+
+#if defined(A_Q4_K) || defined(A_Q5_K)
+        // sub-blocks 2 g (low nibbles of the 32 qs bytes) and 2 g + 1 (high nibbles) of superblock st / 4; (d, m) through f16
+        const uint g = st % 4;
+        const vec2 dm = unpackHalf2x16(ah.x);
+        const uvec2 sm0 = q4k_scale_min(ah, 2 * g);
+        const uvec2 sm1 = q4k_scale_min(ah, 2 * g + 1);
+        const float d0 = round16(dm.x * float(sm0.x)), m0 = round16(-dm.y * float(sm0.y));
+        const float d1 = round16(dm.x * float(sm1.x)), m1 = round16(-dm.y * float(sm1.y));
+#else
+        // half n = (st / 2) % 2 of superblock st / 4, nibble h = st % 2; 16-K step ks = 2 j2 + lh takes ql bytes 32 j2 + 16 lh .. + 15,
+        // qh bytes 16 lh .. + 15 (bits 2 j2 + 4 h .. + 1) and scale byte lh + 2 j2 + 4 h of the half
+        const uint h = st & 1u;
+        const float dd = unpackHalf2x16(ad).x;
+#endif
+
+        [[unroll]] for (uint ks = 0; ks < 4; ks++) {
+            uint own[8];
+#if defined(A_Q4_K) || defined(A_Q5_K)
+            // (bytes 0..15, low), (bytes 16..31, low), (bytes 0..15, high), (bytes 16..31, high)
+            qk_frag((ks & 1) == 0 ? aq0 : aq1, ks < 2 ? 0u : 4u, (ks & 1) == 0 ? aqh0 : aqh1, 2 * g + (ks < 2 ? 0u : 1u),
+                    ks < 2 ? d0 : d1, ks < 2 ? m0 : m1, own);
+#else
+            const uint j2 = ks / 2, lh = ks % 2;
+            const uint is = lh + 2 * j2 + 4 * h;
+            const float ds = dd * float(int(asc[is / 4] << (24 - 8 * (is % 4))) >> 24);
+            q6k_frag(aql[2 * j2 + lh], 4 * h, aqh[lh], 2 * j2 + 4 * h, ds, own);
+#endif
+            MATA f0, f1;
+            [[unroll]] for (uint j = 0; j < 8; j++) {
+                const uint oth = subgroupShuffleXor(own[j], 16);
+                const f16vec2 v0 = unpackFloat2x16(lo ? own[j] : oth);
+                const f16vec2 v1 = unpackFloat2x16(lo ? oth : own[j]);
+                f0[2 * j] = v0.x; f0[2 * j + 1] = v0.y;
+                f1[2 * j] = v1.x; f1[2 * j + 1] = v1.y;
+            }
+            [[unroll]] for (uint t = 0; t < 4; t++) {
+                if (t < nt) {
+                    MATB bf;
+                    const uint bb = (t * 16 + lane % 16) * SB + ks * 8;
+                    [[unroll]] for (uint j = 0; j < 8; j++) {
+                        const f16vec2 v = unpackFloat2x16(buf_b[cur][bb + j]);
+                        bf[2 * j] = v.x; bf[2 * j + 1] = v.y;
+                    }
+                    acc0[t] = coopMatMulAdd(f0, bf, acc0[t]);
+                    acc1[t] = coopMatMulAdd(f1, bf, acc1[t]);
+                }
+            }
+        }
+
+        if (more) {
+            STORE_B(cur ^ 1, br0, br1, br2, br3);
+#if defined(A_Q4_K) || defined(A_Q5_K)
+            ah = nh; aq0 = nq0; aq1 = nq1; aqh0 = nqh0; aqh1 = nqh1;
+#endif
+        }
+#if defined(A_Q6_K)
+        if (more_a) {
+            aql = nql; aqh = nqh; asc = nsc; ad = nd;
+        }
+#endif
+        barrier();
+    }
+
+#else
     const uint n_stages = p.K / KC;
     uvec4 a0, a1, a2;
     LOAD_A(0, a0, a1, a2);
@@ -189,6 +392,7 @@ void main() {
         barrier();
     }
 
+#endif
     // epilogue: times the router weight, then f16 (the unfused chain's MUL in f32, then the CPY); one xor-16 shuffle gives
     // each lane 4 consecutive features of its token (low half: rows 2e .. 2e + 3, high half: the next four), one f16vec4 store
     [[unroll]] for (uint t = 0; t < 4; t++) {
@@ -200,10 +404,18 @@ void main() {
             const uint dst_row = slot * (p.M / 4);
             [[unroll]] for (uint f = 0; f < 2; f++) {
                 [[unroll]] for (uint e = 0; e < 8; e += 4) {
+#if defined(A_KQ)
+                    // mmid_scaled_store: the product is not merged into the f16 conversion
+                    const float c0 = uintBitsToFloat(floatBitsToUint((f == 0 ? acc0[t][e]     : acc1[t][e])     * w) ^ p.zero);
+                    const float c1 = uintBitsToFloat(floatBitsToUint((f == 0 ? acc0[t][e + 1] : acc1[t][e + 1]) * w) ^ p.zero);
+                    const float c2 = uintBitsToFloat(floatBitsToUint((f == 0 ? acc0[t][e + 2] : acc1[t][e + 2]) * w) ^ p.zero);
+                    const float c3 = uintBitsToFloat(floatBitsToUint((f == 0 ? acc0[t][e + 3] : acc1[t][e + 3]) * w) ^ p.zero);
+#else
                     const float c0 = (f == 0 ? acc0[t][e]     : acc1[t][e])     * w;
                     const float c1 = (f == 0 ? acc0[t][e + 1] : acc1[t][e + 1]) * w;
                     const float c2 = (f == 0 ? acc0[t][e + 2] : acc1[t][e + 2]) * w;
                     const float c3 = (f == 0 ? acc0[t][e + 3] : acc1[t][e + 3]) * w;
+#endif
                     const float r0 = subgroupShuffleXor(lo ? c2 : c0, 16);
                     const float r1 = subgroupShuffleXor(lo ? c3 : c1, 16);
                     const vec4 v = lo ? vec4(c0, r0, c1, r1) : vec4(r0, c2, r1, c3);
