@@ -1422,12 +1422,6 @@ class vk_perf_logger {
     uint32_t print_count {};
 };
 
-struct vk_submit_shape {
-    int      n_nodes = -1;
-    int64_t  tokens  = -1;
-    uint64_t flops   = 0;
-};
-
 struct ggml_backend_vk_context {
     std::string name;
 
@@ -1460,11 +1454,6 @@ struct ggml_backend_vk_context {
     // write partial sums to accumulate the square of the vector components
     bool do_add_rms_partials_offset_calculation;
     bool do_add_rms_partials;
-
-    uint64_t last_total_flops {UINT64_MAX};
-    // per graph shape flops of the last run, for the submit threshold (see ggml_backend_vk_graph_compute)
-    vk_submit_shape submit_shape_flops[8] {};
-    uint32_t submit_shape_next {};
 
     // Cache most recent tensor that was converted into prealloc_y, and what pipeline it used to convert.
     vk_pipeline_struct * prealloc_y_last_pipeline_used {};
