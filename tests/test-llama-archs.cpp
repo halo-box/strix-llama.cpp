@@ -1009,8 +1009,8 @@ static int test_mtp_cache_only(const size_t seed, const float stdev) {
     return 0;
 }
 
-// a chat that continues after another chat was decoded in its own stream: same logits as without the other chat, and
-// the incremental indexer-key update (a set_rows into the pooled key cache) is back after the first ubatch
+// A second chat in another stream must leave this chat's logits unchanged.
+// The incremental indexer update must resume after the first ubatch.
 static void test_qsa_streams_dev(ggml_backend_dev_t dev, const size_t seed, const float stdev) {
     gguf_context_ptr meta = get_gguf_ctx_qsa();
     gguf_set_val_u32(meta.get(), "qwen4exp.nextn_predict_layers", 0); // the attention layer belongs to the main model
@@ -1070,7 +1070,8 @@ static void test_qsa_streams_dev(ggml_backend_dev_t dev, const size_t seed, cons
         int pos = 0;
         for (const int n_prompt : { 401, 130 }) {
             if (other) {
-                decode(ctx.get(), 1 - seq_id, 2, pos == 0 ? 0 : 700, pos == 0 ? 700 : 9);
+                const bool first_turn = pos == 0;
+                decode(ctx.get(), 1 - seq_id, 2, first_turn ? 0 : 700, first_turn ? 700 : 9);
             }
             if (pos > 0) {
                 pos -= 2;

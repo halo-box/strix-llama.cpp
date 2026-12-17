@@ -500,7 +500,7 @@ bool llama_memory_hybrid_idx::qsa_metadata(ggml_tensor * members, ggml_tensor * 
 }
 
 // On the tracked prefix (qsa_prefix), position k of the one sequence lives in cell qsa_prefix.cells[k] and
-// nothing else occupies the cache, so the arrays the scan derives per cell follow directly: complete blocks
+// nothing else occupies this stream, so the arrays the scan derives per cell follow directly: complete blocks
 // are the first L/ratio position blocks, everything else maps to the spare block, and a block's bias is
 // -inf past the complete ones, the "always visible" value from the query's incomplete tail onwards, else 0.
 bool llama_memory_hybrid_idx::set_input_qsa_prefix(
@@ -1840,7 +1840,7 @@ bool llama_memory_hybrid_idx::qsa_prefix_matches(const llama_ubatch & u) const {
             qsa_prefix.pos_of[k] != u.pos[i]) { return false; }
         if (!qsa_text_pos(u, i)) { return false; }
     }
-    // rank blocks are the selection's blocks only while this sequence is all the cache holds (otherwise it does not rank)
+    // rank blocks are the selection's blocks only while this sequence is all its stream holds (otherwise it does not rank)
     if ((qsa_prefix.ranked() || !qsa_prefix.identity()) && mem_idx->get_cells(qsa_prefix.sequence).get_used() != qsa_prefix.cells.size()) { return false; }
     return true;
 }
