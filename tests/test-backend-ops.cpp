@@ -6916,6 +6916,25 @@ struct test_ssm_conv_concat : public test_case {
 // against nq queries, SOFT_MAX over the rows and the weighted sum of the normalized rows. The HRX backend runs it as one
 // dispatch. extra_read: the normalized stack is a graph output too. Then it must not fuse.
 struct test_rms_norm_mix : public test_case {
+    // Vulkan can stage f32 operands through f16 at 7 and 512 tokens.
+    double max_nmse_err(ggml_backend_t backend) override {
+        const auto reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(backend));
+        if ((n_tokens == 7 || n_tokens == 512) && strcmp(ggml_backend_reg_name(reg), "Vulkan") == 0) {
+            return 1.75e-7;
+        }
+        return test_case::max_nmse_err(backend);
+    }
+
+    double err(const float * a, const float * b, size_t n) override {
+        // A single bad output can disappear in the mean over millions of elements.
+        for (size_t i = 0; i < n; ++i) {
+            if (fabsf(a[i] - b[i]) > 0.05f * std::max(1.0f, fabsf(b[i]))) {
+                return 1.0;
+            }
+        }
+        return nmse(a, b, n);
+    }
+
     const int64_t ne0;
     const int     n_rows;
     const int64_t nq;
