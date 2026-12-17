@@ -713,6 +713,41 @@ static void test_split(testing & t) {
         t.assert_equal(std::string("{1 2 3}{0}"), split_ids({1, 2, 3, 0}, true));
     });
 
+    // the sequence ids of each ubatch of a batch of { seq_id, n_tokens }, with rollback snapshots for 3 tokens
+    const auto split_ids_rs = [&](const std::vector<std::pair<llama_seq_id, int>> & seqs, bool allow_stride, bool single_seq) {
+        batch_builder bb(/*n_embd*/ 2, /*mem*/ nullptr, /*n_seq_max*/ 8);
+        for (const auto & [seq_id, n] : seqs) {
+            for (int i = 0; i < n; ++i) {
+                bb.add(i, {seq_id}, i == n - 1);
+            }
+        }
+
+        llama_batch_allocr ba(1);
+        GGML_ASSERT(ba.init(bb.b, vocab, false));
+
+        std::string res;
+        while (true) {
+            const llama_ubatch ub = ba.split_equal(256, true, 4, allow_stride, single_seq);
+            if (ub.n_tokens == 0) {
+                break;
+            }
+            res += "{";
+            for (uint32_t s = 0; s < ub.n_seqs; ++s) {
+                res += (s == 0 ? "" : " ") + std::to_string(ub.seq_id[s*ub.n_seq_tokens][0]);
+            }
+            res += " x" + std::to_string(ub.n_seq_tokens) + "}";
+        }
+        return res;
+    };
+
+    t.test("split_equal_single_seq", [&](testing & t) {
+        t.assert_equal(std::string("{0 1 2 x4}{0 2 x16}"),         split_ids_rs({{0, 20}, {1, 4}, {2, 20}}, true,  false));
+        t.assert_equal(std::string("{0 1 2 x4}{0 x16}{2 x16}"),    split_ids_rs({{0, 20}, {1, 4}, {2, 20}}, false, false));
+        t.assert_equal(std::string("{0 x20}{1 x4}{2 x20}"),        split_ids_rs({{0, 20}, {1, 4}, {2, 20}}, true,  true));
+        t.assert_equal(std::string("{2 x4}{0 x20}{1 x20}"),        split_ids_rs({{2, 4}, {0, 20}, {1, 20}}, false, true));
+        t.assert_equal(std::string("{2 3 x4}{0 3 x16}{0 x4}"),     split_ids_rs({{2, 4}, {0, 20}, {3, 20}}, true,  false));
+    });
+
     t.test("split_equal_coupled", [&](testing & t) {
         batch_builder bb;
         bb.add(0, {0, 1}, false);

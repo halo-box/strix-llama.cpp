@@ -491,7 +491,7 @@ llama_memory_context_ptr llama_memory_recurrent::init_update(llama_context * lct
     return std::make_unique<llama_memory_recurrent_context>(LLAMA_MEMORY_STATUS_NO_UPDATE);
 }
 
-bool llama_memory_recurrent::prepare(const std::vector<llama_ubatch> & ubatches) {
+bool llama_memory_recurrent::prepare(const std::vector<llama_ubatch> & ubatches, bool * moved_rs) {
     // simply remember the full state because it is very small for this type of cache
     // TODO: optimize
     auto org_cells = cells;
@@ -500,10 +500,38 @@ bool llama_memory_recurrent::prepare(const std::vector<llama_ubatch> & ubatches)
 
     bool success = true;
 
+    if (moved_rs) {
+        *moved_rs = false;
+    }
+
+    // the cell of each sequence that an earlier ubatch decoded with rollback snapshots, -1 if none did
+    std::vector<int32_t> tail_rs(moved_rs && n_rs_seq > 0 ? size : 0, -1);
+
     for (const auto & ubatch : ubatches) {
         if (!find_slot(ubatch)) {
             success = false;
             break;
+        }
+
+        if (tail_rs.empty()) {
+            continue;
+        }
+
+        std::vector<bool> in_ubatch(size, false);
+        for (uint32_t i = 0; i < ubatch.n_tokens; ++i) {
+            for (int32_t j = 0; j < ubatch.n_seq_id[i]; ++j) {
+                in_ubatch[ubatch.seq_id[i][j]] = true;
+            }
+        }
+
+        // the gather in find_slot() moves the sequences between the cells of the ubatch out of them
+        for (uint32_t seq_id = 0; seq_id < size; ++seq_id) {
+            if (in_ubatch[seq_id]) {
+                const int32_t tail = cells[seq_id].tail;
+                tail_rs[seq_id] = tail >= 0 && cells[tail].rs_max > 0 ? tail : -1;
+            } else if (tail_rs[seq_id] >= 0 && cells[seq_id].tail != tail_rs[seq_id]) {
+                *moved_rs = true;
+            }
         }
     }
 

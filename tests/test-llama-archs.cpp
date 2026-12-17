@@ -194,6 +194,7 @@ static void usage(char ** argv) {
     LOG("  --hrx-devices           Check automatic and explicit Inkling device placement\n");
     LOG("  --mtp-cache-only        Test Qwen4Exp MTP cache growth on CPU and on the first ROCm and Vulkan devices\n");
     LOG("  --qsa-streams           Test that a Qwen4Exp chat keeps the incremental QSA keys next to another chat in its own stream\n");
+    LOG("  --split-rollback        Test that each Qwen4Exp draft of a mixed batch in split streams rolls back\n");
     LOG("  --qwen4exp-merged       Test that a Qwen4Exp file with merged shared-input weights gives the logits of the separate weights\n");
     LOG("  --qwen35-merged         The same for a Qwen3.5 file\n");
     LOG("  --kv-shift               Check K-shift against a decode at the shifted positions (CPU only)\n");
@@ -1112,6 +1113,162 @@ static int test_qsa_streams(const size_t seed, const float stdev) {
             }
         }
     }
+    return 0;
+}
+
+// chats with speculative drafts of different lengths in one batch, split streams: after the batch, each chat can roll
+// back the end of its draft (a later ubatch of the same batch must not move the recurrent state of an earlier one)
+static int test_split_rollback(const size_t seed, const float stdev) {
+    gguf_context_ptr meta = get_gguf_ctx_qsa();
+    gguf_set_val_u32(meta.get(), "qwen4exp.nextn_predict_layers", 0);
+
+    llama_model_params mp = llama_model_default_params();
+    mp.n_gpu_layers = 0;
+    mp.use_extra_bufts = false;
+    tensor_data_params data = { seed, stdev };
+    llama_model_ptr model(llama_model_init_from_user(meta.get(), set_tensor_data, &data, mp));
+    GGML_ASSERT(model);
+    const int n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(model.get()));
+
+    llama_context_params cp = llama_context_default_params();
+    cp.n_ctx = 5*256;
+    cp.n_batch = cp.n_ubatch = 256;
+    cp.n_seq_max = 5;
+    cp.n_rs_seq = 3;
+    cp.kv_unified = false;
+    cp.n_threads = cp.n_threads_batch = 4;
+    cp.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
+
+    const auto token = [&](llama_seq_id seq_id, int pos) {
+        return (7*pos + 13*seq_id + 1) % n_vocab;
+    };
+
+    // seqs: { seq_id, first pos, number of tokens }; returns the logits of the last token of the last seq
+    const auto decode = [&](llama_context * ctx, const std::vector<std::array<int, 3>> & seqs) {
+        llama_batch_ext_ptr batch(llama_batch_ext_init(ctx));
+        for (const auto & [seq_id, p0, n] : seqs) {
+            for (int i = p0; i < p0 + n; ++i) {
+                const int idx = llama_batch_ext_add_token(batch.get(), seq_id, token(seq_id, i));
+                const llama_pos pos[] = { i, i, i, 0 };
+                GGML_ASSERT(idx >= 0);
+                GGML_ASSERT(llama_batch_ext_set_pos(batch.get(), idx, pos));
+                llama_batch_ext_set_output_logits(batch.get(), idx, i == p0 + n - 1);
+            }
+        }
+        GGML_ASSERT(llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch.get()) == 0);
+        const float * logits = llama_get_logits_ith(ctx, -1);
+        return std::vector<float>(logits, logits + n_vocab);
+    };
+
+    // prompts: the prompt length of each seq (0: the seq starts empty)
+    // batches: each a list of { seq_id, new tokens } in batch order, decoded one after the other
+    // after the last batch, a seq of that batch with up to n_rs_seq + 1 tokens is a draft and rolls back its last two
+    // tokens; every seq with tokens then continues with one token, compared with the same tokens in a context of their own
+    struct test_case {
+        std::vector<int> prompts;
+        std::vector<std::vector<std::array<int, 2>>> batches;
+        uint32_t n_rs_seq = 3; // a draft rolls back min(2, n_rs_seq) tokens
+        bool     unified  = false;
+    };
+    const std::vector<test_case> cases = {
+        // a draft between two prompts
+        { { 16, 16, 16 }, { { { 0, 40 }, { 1, 4 }, { 2, 40 } } } },
+        // the same, the draft first in the batch
+        { { 16, 16, 16 }, { { { 1, 4 }, { 0, 40 }, { 2, 40 } } } },
+        // two drafts in one ubatch, an idle chat between them
+        { { 16, 16, 16 }, { { { 0, 4 }, { 2, 4 } } } },
+        // two drafts in one ubatch, then a draft before two prompts, the chat in between idle or new
+        { { 16, 16, 16 }, { { { 0, 4 }, { 2, 4 } }, { { 2, 4 }, { 0, 20 }, { 1, 20 } } } },
+        { { 16,  0, 16 }, { { { 0, 4 }, { 2, 4 } }, { { 2, 4 }, { 0, 20 }, { 1, 20 } } } },
+        // a draft that stays in its cell while a later strided ubatch spans it, the chat before it new or idle
+        { { 16,  0, 16, 16 }, { { { 2, 4 }, { 0, 20 }, { 3, 20 } } } },
+        { { 16, 16, 16, 16 }, { { { 2, 4 }, { 0, 20 }, { 3, 20 } } } },
+        // found by a fuzzer: a strided step of 0 and 2, then a draft of 1 next to single tokens of 2 and 3
+        { { 0, 0, 0, 0 }, { { { 0, 1 }, { 2, 1 } }, { { 1, 2 }, { 2, 1 }, { 3, 1 } } }, 1 },
+        // a unified cache: a non-sequential split puts 0 and 2 in one ubatch after the draft of 1
+        { { 0, 0, 0 }, { { { 0, 16 }, { 1, 4 }, { 2, 16 } } }, 3, true },
+    };
+
+    int n_fail = 0;
+
+    for (const auto & tc : cases) {
+        cp.n_rs_seq   = tc.n_rs_seq;
+        cp.kv_unified = tc.unified;
+        llama_context_ptr ctx(llama_init_from_model(model.get(), cp));
+        GGML_ASSERT(ctx);
+        llama_memory_t mem = llama_get_memory(ctx.get());
+
+        const int n_seq = tc.prompts.size();
+
+        // the token ranges of each seq: { first pos, number of tokens }
+        std::vector<std::vector<std::array<int, 2>>> ranges(n_seq);
+        std::vector<int> pos(n_seq, 0);
+
+        for (int seq_id = 0; seq_id < n_seq; ++seq_id) {
+            if (tc.prompts[seq_id] > 0) {
+                decode(ctx.get(), { { seq_id, 0, tc.prompts[seq_id] } });
+                ranges[seq_id].push_back({ 0, tc.prompts[seq_id] });
+                pos[seq_id] = tc.prompts[seq_id];
+            }
+        }
+
+        std::string desc = string_format(" (n_rs_seq %u%s)", tc.n_rs_seq, tc.unified ? ", unified" : "");
+        for (const auto & bt : tc.batches) {
+            std::vector<std::array<int, 3>> step;
+            desc += " {";
+            for (const auto & [seq_id, n] : bt) {
+                step.push_back({ seq_id, pos[seq_id], n });
+                ranges[seq_id].push_back({ pos[seq_id], n });
+                pos[seq_id] += n;
+                desc += string_format(" %d:%d", seq_id, n);
+            }
+            desc += " }";
+            decode(ctx.get(), step);
+        }
+
+        for (int seq_id = 0; seq_id < n_seq; ++seq_id) {
+            if (ranges[seq_id].empty()) {
+                continue;
+            }
+            int n_last = 0;
+            for (const auto & [sid, n] : tc.batches.back()) {
+                if (sid == seq_id) {
+                    n_last = n;
+                }
+            }
+            const int  n_back = std::min<int>(2, cp.n_rs_seq);
+            const bool draft  = n_last > n_back && n_last <= (int) cp.n_rs_seq + 1;
+            const int  p0     = pos[seq_id] - (draft ? n_back : 0);
+            if (draft && !llama_memory_seq_rm(mem, seq_id, p0, -1)) {
+                LOG_ERR("FAIL: split rollback, batches%s: seq_rm(%d, %d, -1) failed\n", desc.c_str(), seq_id, p0);
+                n_fail++;
+                continue;
+            }
+            const auto logits = decode(ctx.get(), { { seq_id, p0, 1 } });
+
+            // the same tokens in a context of their own, in the same chunks
+            llama_context_ptr ref(llama_init_from_model(model.get(), cp));
+            GGML_ASSERT(ref);
+            for (const auto & [r0, n] : ranges[seq_id]) {
+                const int n_keep = std::min(n, p0 - r0);
+                if (n_keep > 0) {
+                    decode(ref.get(), { { seq_id, r0, n_keep } });
+                }
+            }
+            const auto logits_ref = decode(ref.get(), { { seq_id, p0, 1 } });
+
+            const double err = nmse(logits_ref, logits);
+            if (!(err <= 1e-4)) {
+                LOG_ERR("FAIL: split rollback, batches%s: seq %d continues with nmse %g\n", desc.c_str(), seq_id, err);
+                n_fail++;
+            }
+        }
+    }
+
+    if (n_fail > 0) {
+        return 1;
+    }
+    LOG("PASS: Qwen4Exp: each draft of a mixed batch rolls back\n");
     return 0;
 }
 
@@ -2543,6 +2700,7 @@ int main(int argc, char ** argv) {
     bool hrx_devices = false;
     bool mtp_cache_only = false;
     bool qsa_streams = false;
+    bool split_rollback = false;
     bool qwen4exp_merged = false;
     bool qwen35_merged = false;
     bool kv_shift = false;
@@ -2579,6 +2737,8 @@ int main(int argc, char ** argv) {
             mtp_cache_only = true;
         } else if (strcmp(argv[i], "--qsa-streams") == 0) {
             qsa_streams = true;
+        } else if (strcmp(argv[i], "--split-rollback") == 0) {
+            split_rollback = true;
         } else if (strcmp(argv[i], "--qwen4exp-merged") == 0) {
             qwen4exp_merged = true;
         } else if (strcmp(argv[i], "--qwen35-merged") == 0) {
@@ -2652,6 +2812,9 @@ int main(int argc, char ** argv) {
         }
         if (qsa_streams) {
             return test_qsa_streams(seed, stdev);
+        }
+        if (split_rollback) {
+            return test_split_rollback(seed, stdev);
         }
         if (qwen4exp_merged) {
             return test_merged_weights(LLM_ARCH_QWEN4EXP, "qwen4exp", seed, stdev);

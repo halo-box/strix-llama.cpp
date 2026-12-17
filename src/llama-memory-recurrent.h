@@ -55,7 +55,9 @@ public:
 
     std::map<ggml_backend_buffer_type_t, size_t> memory_breakdown() const override;
 
-    bool prepare(const std::vector<llama_ubatch> & ubatches);
+    // moved_rs: if not null, set to true if a ubatch would move the cell of a sequence that an earlier ubatch of the
+    //   list decoded, which loses the rollback snapshots of that sequence
+    bool prepare(const std::vector<llama_ubatch> & ubatches, bool * moved_rs = nullptr);
 
     // find a contiguous slot of memory cells and emplace the ubatch there
     bool find_slot(const llama_ubatch & ubatch);
