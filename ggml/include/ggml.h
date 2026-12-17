@@ -1363,6 +1363,12 @@ extern "C" {
             struct ggml_tensor * a,
             enum ggml_op_hint    hint);
 
+    // the same hint for an indirect matrix multiplication (op_params[1]; GGML_HINT_EXACT_BATCH: every token's result must
+    // equal the one-token result bit for bit; a backend that cannot promise it may ignore the hint)
+    GGML_API void ggml_mul_mat_id_set_hint(
+            struct ggml_tensor * a,
+            enum ggml_op_hint    hint);
+
     // indirect matrix multiplication
     // an id of -1 skips the slot and zeroes the matching row of the result
     //
@@ -2335,6 +2341,12 @@ extern "C" {
     GGML_API void ggml_flash_attn_ext_set_causal_prefix(
             struct ggml_tensor * a,
             bool                 causal_prefix);
+
+    // GGML_HINT_EXACT_BATCH (op_params[7]): every query row's result must equal the one-row result bit for bit
+    // (speculative verification); a backend that cannot promise it may ignore the hint
+    GGML_API void ggml_flash_attn_ext_set_hint(
+            struct ggml_tensor * a,
+            enum ggml_op_hint    hint);
 
     GGML_API bool ggml_flash_attn_ext_get_causal_prefix(
             const struct ggml_tensor * a);

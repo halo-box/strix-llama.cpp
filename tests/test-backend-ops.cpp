@@ -8971,6 +8971,149 @@ struct test_mul_mat_exact_batch : public test_case {
     bool run_whole_graph() override { return true; }
 };
 
+// The two halves are the hinted batch and independent single-token decodes.
+// Also compare both with the CPU reference so a shared arithmetic error cannot pass.
+struct test_verify_rows : public test_case {
+    const int64_t n;
+    const char * path;
+
+    test_verify_rows(int64_t n, const char * path) : n(n), path(path) {}
+
+    bool run_whole_graph() override { return true; }
+    bool checks_engagement() override { return true; }
+
+    bool verify_engagement(ggml_backend_t backend, std::string & msg) override {
+        if (std::string(ggml_backend_name(backend)).find("Vulkan") == 0 && dispatch_census_count(backend, path) <= 0) {
+            msg = std::string("missing dispatch ") + path;
+            return false;
+        }
+        return true;
+    }
+
+    double err(const float * a, const float * b, size_t size) override {
+        const double ref = nmse(a, b, size);
+        if (!(ref <= 5e-4)) {
+            printf("CPU reference NMSE = %g ", ref);
+            return 1.0;
+        }
+        return nmse(a, a + size/2, size/2);
+    }
+
+    double max_err(ggml_backend_t backend) override {
+        const auto reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(backend));
+        return strcmp(ggml_backend_reg_name(reg), "Vulkan") == 0 ? 0.0 : test_case::max_err(backend);
+    }
+};
+
+struct test_mmid_verify_rows : public test_verify_rows {
+    ggml_tensor * ids;
+
+    explicit test_mmid_verify_rows(int64_t n) : test_verify_rows(n, "path:MUL_MAT_ID_VEC_EXACT") {}
+    std::string vars() override { return VAR_TO_STR(n); }
+    std::string op_desc(ggml_tensor *) override { return "MMID_VERIFY_ROWS"; }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        for (auto * t = ggml_get_first_tensor(ctx); t; t = ggml_get_next_tensor(ctx, t)) {
+            if (t->op == GGML_OP_NONE && t != ids) {
+                init_tensor_uniform(t);
+            }
+        }
+        std::vector<int32_t> experts(4*n);
+        for (int64_t i = 0; i < 4*n; ++i) {
+            experts[i] = (i + i/4) % 8;
+        }
+        ggml_backend_tensor_set(ids, experts.data(), 0, ggml_nbytes(ids));
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        auto * w = ggml_new_tensor_3d(ctx, GGML_TYPE_Q4_K, 1024, 128, 8);
+        auto * x = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 1024, 1, n);
+        ids = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, 4, n);
+        auto * batch = ggml_mul_mat_id(ctx, w, x, ids);
+        ggml_mul_mat_id_set_hint(batch, GGML_HINT_EXACT_BATCH);
+        ggml_tensor * decoded = nullptr;
+        for (int64_t i = 0; i < n; ++i) {
+            auto * xi = ggml_view_3d(ctx, x, 1024, 1, 1, x->nb[1], x->nb[2], i*x->nb[2]);
+            auto * ii = ggml_view_2d(ctx, ids, 4, 1, ids->nb[1], i*ids->nb[1]);
+            auto * one = ggml_mul_mat_id(ctx, w, xi, ii);
+            decoded = decoded ? ggml_concat(ctx, decoded, one, 2) : one;
+        }
+        return ggml_concat(ctx, batch, decoded, 2);
+    }
+};
+
+struct test_fa_verify_rows : public test_verify_rows {
+    const bool cross;
+    const bool selected;
+    ggml_tensor * mask;
+    ggml_tensor * values;
+    std::vector<ggml_tensor *> singles;
+
+    test_fa_verify_rows(int64_t n, bool cross, bool selected = false) :
+        test_verify_rows(n, selected ? "path:FA_SEL_EXACT" : "path:FA_EXACT"), cross(cross), selected(selected) {}
+
+    std::string vars() override { return VARS_TO_STR3(n, cross, selected); }
+    std::string op_desc(ggml_tensor *) override { return "FA_VERIFY_ROWS"; }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        for (auto * t = ggml_get_first_tensor(ctx); t; t = ggml_get_next_tensor(ctx, t)) {
+            if (t->op == GGML_OP_NONE && !t->view_src && t != mask) {
+                init_tensor_uniform(t);
+            }
+        }
+        if (selected) {
+            std::vector<int32_t> picks(ggml_nelements(mask));
+            for (size_t i = 0; i < picks.size(); ++i) {
+                picks[i] = (i*37 + i/mask->ne[0]) % values->ne[2];
+            }
+            ggml_backend_tensor_set(mask, picks.data(), 0, ggml_nbytes(mask));
+            return;
+        }
+        std::vector<ggml_fp16_t> m(ggml_nelements(mask), ggml_fp32_to_fp16(-INFINITY));
+        std::vector<ggml_fp16_t> v(ggml_nelements(values));
+        ggml_backend_tensor_get(values, v.data(), 0, ggml_nbytes(values));
+        for (int64_t i = 0; i < n; ++i) {
+            const int64_t visible = (cross ? 256 : 96) + i;
+            std::fill_n(m.begin() + i*mask->ne[0], visible, ggml_fp32_to_fp16(0));
+            auto * one = singles[i];
+            ggml_backend_tensor_memset(one, 0, 0, ggml_nbytes(one));
+            ggml_backend_tensor_set(one, v.data(), 0, visible*values->nb[2]);
+        }
+        ggml_backend_tensor_set(mask, m.data(), 0, ggml_nbytes(mask));
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        singles.clear();
+        const int64_t kv = selected ? 4096 : (cross ? 512 : 256);
+        auto * q = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 256, 16, n);
+        auto * k = ggml_new_tensor_3d(ctx, GGML_TYPE_F16, 256, 2, kv);
+        values = ggml_dup_tensor(ctx, k);
+        mask = selected ? ggml_new_tensor_2d(ctx, GGML_TYPE_I32, 2048, n) : ggml_new_tensor_2d(ctx, GGML_TYPE_F16, kv, n);
+        auto attention = [&](ggml_tensor * query, ggml_tensor * keys, ggml_tensor * v, ggml_tensor * m) {
+            auto * fa = ggml_flash_attn_ext(ctx, ggml_permute(ctx, query, 0, 2, 1, 3), ggml_permute(ctx, keys, 0, 2, 1, 3),
+                                           ggml_permute(ctx, v, 0, 2, 1, 3), selected ? nullptr : m, 1.0f/16.0f, 0.0f, 0.0f);
+            if (selected) {
+                ggml_flash_attn_ext_add_top_k(fa, m, 0);
+            }
+            ggml_prec_set_acc(fa, GGML_PREC_F32);
+            ggml_flash_attn_ext_set_hint(fa, GGML_HINT_EXACT_BATCH);
+            return fa;
+        };
+        auto * batch = attention(q, k, values, mask);
+        ggml_tensor * decoded = nullptr;
+        for (int64_t i = 0; i < n; ++i) {
+            const int64_t len = !selected && i == 0 ? 256 : kv;
+            auto * qi = ggml_view_3d(ctx, q, 256, 16, 1, q->nb[1], q->nb[2], i*q->nb[2]);
+            auto * ki = ggml_view_3d(ctx, k, 256, 2, len, k->nb[1], k->nb[2], 0);
+            auto * mi = ggml_view_2d(ctx, mask, selected ? mask->ne[0] : len, 1, mask->nb[1], i*mask->nb[1]);
+            singles.push_back(selected ? values : ggml_new_tensor_3d(ctx, GGML_TYPE_F16, 256, 2, len));
+            auto * one = attention(qi, ki, singles.back(), mi);
+            decoded = decoded ? ggml_concat(ctx, decoded, one, 2) : one;
+        }
+        return ggml_concat(ctx, batch, decoded, 2);
+    }
+};
+
 struct test_mul_mat_pair : public test_case {
     std::string op_desc(ggml_tensor * t) override {
         GGML_UNUSED(t);
@@ -18629,6 +18772,12 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
 
     for (int64_t n : {127, 128, 129}) {
         test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 128, n, 5120, {1, 1}, {1, 1}));
+    }
+    for (int64_t n : {2, 4, 8}) {
+        test_cases.emplace_back(new test_fa_verify_rows(n, false));
+        test_cases.emplace_back(new test_fa_verify_rows(n, true));
+        test_cases.emplace_back(new test_fa_verify_rows(n, false, true));
+        test_cases.emplace_back(new test_mmid_verify_rows(n));
     }
     for (int64_t n : {2, 3, 4, 5, 8, 9, 16}) {
         test_cases.emplace_back(new test_mul_mat_exact_batch(GGML_TYPE_BF16, 128, n, 5120));
