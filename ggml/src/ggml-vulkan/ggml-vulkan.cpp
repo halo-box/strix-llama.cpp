@@ -10881,7 +10881,7 @@ static void ggml_vk_mmid_down_stream(ggml_backend_vk_context * ctx, vk_context& 
                                                   // launch never writes: row size and strides in 4-byte words
                                                   (uint32_t) (M * ggml_type_size(out->type) / 4), (uint32_t) (out->nb[1] / 4), (uint32_t) (out->nb[2] / 4) };
         init_pushconst_fastdiv(pc);
-        ggml_vk_dispatch_pipeline(ctx, subctx, count_experts, { ggml_vk_tensor_subbuffer(ctx, ids, true), expert_buf, ggml_vk_tensor_subbuffer(ctx, out, true) }, pc, { 1, 1, 1 });
+        ggml_vk_dispatch_pipeline(ctx, subctx, count_experts, { ggml_vk_tensor_subbuffer(ctx, ids, true), expert_buf, ggml_vk_tensor_subbuffer(ctx, out) }, pc, { 1, 1, 1 });
     }
     ggml_vk_sync_buffers(ctx, subctx);
 
