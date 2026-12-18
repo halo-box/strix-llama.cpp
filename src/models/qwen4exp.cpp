@@ -1158,6 +1158,24 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
     res->t_logits = cur;
 
     ggml_build_forward_expand(gf, cur);
+
+    // Verify with the same bf16 twins as decode (up to eight rows). Exclude parallel one-token decodes.
+    // The single-token step needs only the attention hint to zero hidden V rows.
+    if (cparams.embeddings_nextn && n_tokens <= 8 && ubatch.n_seqs_unq == 1 && (int64_t) n_outputs == n_tokens) {
+        for (int i = 0; i < ggml_graph_n_nodes(gf); ++i) {
+            ggml_tensor * node = ggml_graph_node(gf, i);
+            if (n_tokens == 1 && node->op != GGML_OP_FLASH_ATTN_EXT) {
+                continue;
+            }
+            switch (node->op) {
+                // a product that already carries a hint (the Hadamard rotation of a quantized KV cache) keeps its own kernel
+                case GGML_OP_MUL_MAT:        if (node->op_params[1] == GGML_HINT_NONE) { ggml_mul_mat_set_hint(node, GGML_HINT_EXACT_BATCH); } break;
+                case GGML_OP_MUL_MAT_ID:     if (node->op_params[1] == GGML_HINT_NONE) { ggml_mul_mat_id_set_hint(node, GGML_HINT_EXACT_BATCH); } break;
+                case GGML_OP_FLASH_ATTN_EXT: ggml_flash_attn_ext_set_hint(node, GGML_HINT_EXACT_BATCH); break;
+                default: break;
+            }
+        }
+    }
 }
 
 std::pair<ggml_tensor *, ggml_tensor *> llama_model_qwen4exp::graph::build_qkvz(
