@@ -17,6 +17,7 @@
 #include "common.h"
 #include "fit.h"
 #include "llama.h"
+#include "gguf.h"
 #include "log.h"
 #include "sampling.h"
 #include "speculative.h"
@@ -40,6 +41,8 @@
 #include <random>
 #include <utility>
 #include <fstream>
+#include <map>
+#include <sstream>
 
 // fix problem with std::min and std::max
 #if defined(_WIN32)
@@ -1067,6 +1070,135 @@ static bool add_mtmd_chunk(const server_slot & slot, const mtmd_input_chunk * ch
 // server_context_impl (private implementation)
 //
 
+// slot file key: a saved slot state is only valid with the model, the build and the KV cache types that wrote it.
+// The digest covers the size and the GGUF header (metadata + tensor infos) of every split file, plus 256 blocks of
+// 4 KiB spread evenly over the tensor data: a requant, a finetune or a merge changes it, a single-byte edit may not.
+static std::string slot_model_digest(const std::string & path) {
+    uint64_t h = 1469598103934665603ULL;
+    const auto mix = [&h](const void * p, size_t n) {
+        const uint8_t * b = (const uint8_t *) p;
+        for (size_t i = 0; i < n; i++) { h ^= b[i]; h *= 1099511628211ULL; }
+    };
+    std::vector<std::string> files = { path };
+    {
+        gguf_init_params gp = { /* no_alloc */ true, /* ctx */ nullptr };
+        gguf_context * g = gguf_init_from_file(path.c_str(), gp);
+        if (g == nullptr) {
+            return "";
+        }
+        const int64_t kid = gguf_find_key(g, "split.count");
+        const int n_split = kid >= 0 ? (int) gguf_get_val_u16(g, kid) : 1;
+        gguf_free(g);
+        if (n_split > 1) {
+            char prefix[4096] = {};
+            if (llama_split_prefix(prefix, sizeof(prefix), path.c_str(), 0, n_split) == 0) {
+                return "";
+            }
+            files.clear();
+            for (int i = 0; i < n_split; i++) {
+                char split[4096] = {};
+                llama_split_path(split, sizeof(split), prefix, i, n_split);
+                files.emplace_back(split);
+            }
+        }
+    }
+    std::vector<char> buf;
+    for (const auto & f : files) {
+        gguf_init_params gp = { /* no_alloc */ true, /* ctx */ nullptr };
+        gguf_context * g = gguf_init_from_file(f.c_str(), gp);
+        if (g == nullptr) {
+            return "";
+        }
+        const size_t data_off = gguf_get_data_offset(g);
+        gguf_free(g);
+        std::ifstream ifs(f, std::ios::binary | std::ios::ate);
+        if (!ifs) {
+            return "";
+        }
+        const uint64_t size = (uint64_t) ifs.tellg();
+        mix(&size, sizeof(size));
+        buf.resize(data_off);
+        if (!ifs.seekg(0) || !ifs.read(buf.data(), (std::streamsize) buf.size())) {
+            return "";
+        }
+        mix(buf.data(), buf.size());
+        constexpr size_t n_blk = 256;
+        constexpr size_t blk   = 4096;
+        if (size > data_off + blk) {
+            buf.resize(blk);
+            for (size_t i = 0; i < n_blk; i++) {
+                const uint64_t off = data_off + (size - data_off - blk) * i / (n_blk - 1);
+                if (!ifs.seekg((std::streamoff) off) || !ifs.read(buf.data(), (std::streamsize) blk)) {
+                    return "";
+                }
+                mix(buf.data(), blk);
+            }
+        }
+    }
+    char hex[17];
+    snprintf(hex, sizeof(hex), "%016llx", (unsigned long long) h);
+    return hex;
+}
+
+// key lines "name value", compared line by line; the footer at the very end of the file is
+// [key bytes][u32 key size][u32 version][u32 magic "SKEY"]
+static constexpr uint32_t SLOT_KEY_MAGIC   = 0x59454b53; // "SKEY"
+static constexpr uint32_t SLOT_KEY_VERSION = 1;
+
+static bool slot_key_append(const std::string & filepath, const std::string & key, size_t & n_written) {
+    std::ofstream ofs(filepath, std::ios::binary | std::ios::app);
+    const uint32_t n = (uint32_t) key.size();
+    ofs.write(key.data(), n);
+    ofs.write((const char *) &n, sizeof(n));
+    ofs.write((const char *) &SLOT_KEY_VERSION, sizeof(SLOT_KEY_VERSION));
+    ofs.write((const char *) &SLOT_KEY_MAGIC, sizeof(SLOT_KEY_MAGIC));
+    ofs.flush();
+    n_written = ofs ? n + 3 * sizeof(uint32_t) : 0;
+    return (bool) ofs;
+}
+
+// returns an empty string if the file carries this key, else why it does not
+static std::string slot_key_check(const std::string & filepath, const std::string & key) {
+    std::ifstream ifs(filepath, std::ios::binary | std::ios::ate);
+    const int64_t size = ifs ? (int64_t) ifs.tellg() : 0;
+    uint32_t tail[3] = {};
+    if (size < (int64_t) sizeof(tail) || !ifs.seekg(size - (int64_t) sizeof(tail)) || !ifs.read((char *) tail, sizeof(tail)) ||
+        tail[2] != SLOT_KEY_MAGIC) {
+        return "the file has no model key (saved by an older build or not a slot file)";
+    }
+    if (tail[1] != SLOT_KEY_VERSION || (int64_t) tail[0] > size - (int64_t) sizeof(tail)) {
+        return "the file has an unknown or damaged model key";
+    }
+    std::string saved(tail[0], '\0');
+    if (!ifs.seekg(size - (int64_t) sizeof(tail) - tail[0]) || !ifs.read(saved.data(), tail[0])) {
+        return "the file has a damaged model key";
+    }
+    if (saved == key) {
+        return "";
+    }
+    const auto lines = [](const std::string & s) {
+        std::map<std::string, std::string> m;
+        std::istringstream is(s);
+        std::string ln;
+        while (std::getline(is, ln)) {
+            const size_t sp = ln.find(' ');
+            m[ln.substr(0, sp)] = sp == std::string::npos ? "" : ln.substr(sp + 1);
+        }
+        return m;
+    };
+    const auto a = lines(saved);
+    const auto b = lines(key);
+    std::string why;
+    for (const auto & [name, val] : b) {
+        const auto it = a.find(name);
+        const std::string was = it == a.end() ? "(none)" : it->second;
+        if (was != val) {
+            why += (why.empty() ? "" : ", ") + name + " " + was + " in the file, " + val + " here";
+        }
+    }
+    return why.empty() ? "the file has a different model key" : why;
+}
+
 struct server_context_impl {
     friend struct server_context;
 
@@ -1145,6 +1277,9 @@ private:
 
     llama_model   * model_dft = nullptr;
     llama_context * ctx_dft   = nullptr;
+
+    // written with every slot file, checked before a restore (empty when --slot-save-path is not set)
+    std::string slot_key;
 
     common_speculative_init_result_ptr spec_init;
 
@@ -1490,6 +1625,19 @@ private:
         }
 
         n_ctx = llama_n_ctx(ctx_tgt);
+
+        if (!params_base.slot_save_path.empty()) {
+            const int64_t t0 = ggml_time_us();
+            const std::string digest = slot_model_digest(params_base.model.path);
+            if (digest.empty()) {
+                SRV_WRN("cannot compute the model digest of '%s': slot save and restore are refused\n", params_base.model.path.c_str());
+            } else {
+                slot_key = std::string("model ") + digest + "\nbuild " + llama_commit() +
+                           "\ncache_type_k " + ggml_type_name(params_base.cache_type_k) +
+                           "\ncache_type_v " + ggml_type_name(params_base.cache_type_v) + "\n";
+                SRV_INF("slot file key: model %s, build %s (%.1f ms)\n", digest.c_str(), llama_commit(), (ggml_time_us() - t0) / 1000.0);
+            }
+        }
 
         add_bos_token = llama_vocab_get_add_bos(vocab);
 
@@ -3595,6 +3743,11 @@ private:
                     std::string filename = task.slot_action.filename;
                     std::string filepath = task.slot_action.filepath;
 
+                    if (slot_key.empty()) {
+                        send_error(task, "Unable to save slot: no model key (see the server log)", ERROR_TYPE_SERVER);
+                        break;
+                    }
+
                     std::vector<char> packed;
                     try {
                         packed = slot->prompt.tokens.serialize();
@@ -3624,6 +3777,12 @@ private:
                         break;
                     }
 
+                    size_t nwrite_key = 0;
+                    if (!slot_key_append(filepath, slot_key, nwrite_key)) {
+                        send_error(task, "Unable to save slot: cannot write the model key", ERROR_TYPE_SERVER);
+                        break;
+                    }
+
                     const int64_t t_end = ggml_time_us();
                     const double t_save_ms = (t_end - t_start) / 1000.0;
 
@@ -3633,7 +3792,7 @@ private:
                     res->filename = filename;
                     res->is_save  = true;
                     res->n_tokens = slot->prompt.tokens.size();
-                    res->n_bytes  = nwrite + nwrite_ckpt + nwrite_dft;
+                    res->n_bytes  = nwrite + nwrite_ckpt + nwrite_dft + nwrite_key;
                     res->t_ms     = t_save_ms;
                     queue_results.send(std::move(res));
                 } break;
@@ -3656,6 +3815,17 @@ private:
 
                     std::string filename = task.slot_action.filename;
                     std::string filepath = task.slot_action.filepath;
+
+                    {
+                        const std::string why = slot_key.empty() ? "this server has no model key (see the server log)" :
+                                                                   slot_key_check(filepath, slot_key);
+                        if (!why.empty()) {
+                            SRV_WRN("slot restore of '%s' refused: %s\n", filename.c_str(), why.c_str());
+                            send_error(task, "Unable to restore slot: saved for another model, build or cache type: " + why,
+                                       ERROR_TYPE_INVALID_REQUEST);
+                            break;
+                        }
+                    }
 
                     size_t nread = 0;
                     try {
@@ -3702,7 +3872,7 @@ private:
                     res->filename = filename;
                     res->is_save  = false;
                     res->n_tokens = slot->prompt.tokens.size();
-                    res->n_bytes  = nread + nread_ckpt + nread_dft;
+                    res->n_bytes  = nread + nread_ckpt + nread_dft + (slot_key.size() + 3 * sizeof(uint32_t));
                     res->t_ms     = t_restore_ms;
                     queue_results.send(std::move(res));
                 } break;

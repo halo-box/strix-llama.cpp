@@ -739,6 +739,10 @@ def test_slot_restore_damaged_checkpoint_appendix(swa_server, damage):
     path = os.path.join(server.slot_save_path, "ckpt_damaged.bin")
     with open(path, "rb") as f:
         data = bytearray(f.read())
+    # damage the appendix only: the model key at the end of the file stays valid
+    key_start, _ = _slot_key(bytes(data))
+    footer = data[key_start:]
+    data = data[:key_start]
     off, ckpts = parse_ckpt_appendix(data)
 
     if damage == "oversized_blob":
@@ -760,14 +764,14 @@ def test_slot_restore_damaged_checkpoint_appendix(swa_server, damage):
         struct.pack_into("<I", data, off + 8, 1025)
 
     with open(path, "wb") as f:
-        f.write(data)
+        f.write(data + footer)
 
     res = server.make_request("POST", "/slots/1?action=restore", data={
         "filename": "ckpt_damaged.bin",
     })
     assert res.status_code == 200
     if damage in ("oversized_blob", "empty_target"):
-        assert res.body["n_read"] == off
+        assert res.body["n_read"] == off + len(footer)
 
     res = server.make_request("POST", "/completion", data={
         "prompt": base + "But the second ending was different and sad.",
@@ -1138,8 +1142,8 @@ def test_slot_save_restore_draft_state_bytes(swa_server):
         data = f.read()
     assert n_written == len(data)
 
-    # the appendix ends the file: read it at its offset and check that it stops exactly at EOF, so a stray
-    # "SDFT" inside the state payload cannot pass for it
+    # the appendix is the last section before the model key: read it at its offset and check that it stops exactly
+    # where the key starts, so a stray "SDFT" inside the state payload cannot pass for it
     offset = data.rfind(SLOT_DRAFT_MAGIC)
     assert offset > 0
     pos = offset + len(SLOT_DRAFT_MAGIC)
@@ -1149,7 +1153,8 @@ def test_slot_save_restore_draft_state_bytes(swa_server):
     for _ in range(2):  # the draft context state, then the speculative state
         n_buf, = struct.unpack_from("<Q", data, pos)
         pos += 8 + n_buf
-    assert pos == len(data)
+    key_start, _ = _slot_key(data)
+    assert pos == key_start
 
     res = server.make_request("POST", "/slots/1?action=erase")
     assert res.status_code == 200
@@ -1157,3 +1162,70 @@ def test_slot_save_restore_draft_state_bytes(swa_server):
     res = server.make_request("POST", "/slots/1?action=restore", data={"filename": filename})
     assert res.status_code == 200
     assert res.body["n_read"] == n_written
+
+
+# the slot file ends with [key][u32 key size][u32 version][u32 magic "SKEY"]
+def _slot_key(data: bytes):
+    n, version, magic = struct.unpack_from("=III", data, len(data) - 12)
+    assert magic == 0x59454b53 and version == 1
+    return len(data) - 12 - n, data[len(data) - 12 - n:len(data) - 12].decode()
+
+
+def _save_slot0(filename):
+    res = server.make_request("POST", "/completion", data={
+        "prompt": "What is the capital of France?",
+        "id_slot": 0,
+        "cache_prompt": True,
+    })
+    assert res.status_code == 200
+    res = server.make_request("POST", "/slots/0?action=save", data={"filename": filename})
+    assert res.status_code == 200
+    return os.path.join(server.slot_save_path, filename)
+
+
+def test_slot_file_key():
+    global server
+    server.start()
+    slot_file = _save_slot0("key.bin")
+    with open(slot_file, "rb") as f:
+        _, key = _slot_key(f.read())
+    names = [ln.split(" ")[0] for ln in key.splitlines()]
+    assert names == ["model", "build", "cache_type_k", "cache_type_v"]
+    assert "cache_type_k f16" in key.splitlines()
+    res = server.make_request("POST", "/slots/1?action=restore", data={"filename": "key.bin"})
+    assert res.status_code == 200
+    assert res.body["n_read"] == os.path.getsize(slot_file)
+
+
+def test_slot_restore_refuses_other_model():
+    global server
+    server.start()
+    slot_file = _save_slot0("other.bin")
+    with open(slot_file, "rb") as f:
+        data = bytearray(f.read())
+    start, key = _slot_key(bytes(data))
+    lines = key.splitlines()
+    assert lines[0].startswith("model ")
+    other = "model " + "0" * (len(lines[0]) - 6)
+    assert other != lines[0]
+    data[start:start + len(key)] = ("\n".join([other] + lines[1:]) + "\n").encode()
+    with open(os.path.join(server.slot_save_path, "other-model.bin"), "wb") as f:
+        f.write(data)
+    res = server.make_request("POST", "/slots/1?action=restore", data={"filename": "other-model.bin"})
+    assert res.status_code == 400
+    assert "another model" in res.body["error"]["message"]
+    assert "model 0000" in res.body["error"]["message"]
+
+
+def test_slot_restore_refuses_file_without_key():
+    global server
+    server.start()
+    slot_file = _save_slot0("nokey.bin")
+    with open(slot_file, "rb") as f:
+        data = f.read()
+    start, _ = _slot_key(data)
+    with open(os.path.join(server.slot_save_path, "stripped.bin"), "wb") as f:
+        f.write(data[:start])
+    res = server.make_request("POST", "/slots/1?action=restore", data={"filename": "stripped.bin"})
+    assert res.status_code == 400
+    assert "no model key" in res.body["error"]["message"]
