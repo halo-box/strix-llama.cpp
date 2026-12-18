@@ -205,7 +205,7 @@ public:
     explicit llama_memory_hybrid_idx_context(llama_memory_status status);
 
     // used to create a full-cache context
-    explicit llama_memory_hybrid_idx_context(llama_memory_hybrid_idx * mem);
+    explicit llama_memory_hybrid_idx_context(llama_memory_hybrid_idx * mem, bool single_stream = false);
 
     // used to create an update context
     llama_memory_hybrid_idx_context(
