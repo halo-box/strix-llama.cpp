@@ -8080,9 +8080,11 @@ struct ggml_cuda_prefetch_plan {
 
 static ggml_cuda_prefetch_plan ggml_cuda_prefetch_build(const ggml_cgraph * cgraph, const int device) {
     ggml_cuda_prefetch_plan plan;
+    // only large weight and expert matmuls show a batch: small ones can have more columns in decode too
+    // (with a quantized KV cache the 256x256 Hadamard rotation of Q multiplies all heads at once)
     for (int i = 0; i < cgraph->n_nodes; ++i) {
         const ggml_tensor * n = cgraph->nodes[i];
-        if ((n->op == GGML_OP_MUL_MAT    && ggml_nrows(n->src[1]) > 4) ||
+        if ((n->op == GGML_OP_MUL_MAT    && ggml_cuda_prefetch_weight_bytes(n) >= GGML_CUDA_PREFETCH_BIG && ggml_nrows(n->src[1]) > 4) ||
             (n->op == GGML_OP_MUL_MAT_ID && n->src[2]->ne[1] > 4)) {
             return plan;
         }
