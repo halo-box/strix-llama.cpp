@@ -8080,9 +8080,11 @@ struct ggml_cuda_prefetch_plan {
 
 static ggml_cuda_prefetch_plan ggml_cuda_prefetch_build(const ggml_cgraph * cgraph, const int device) {
     ggml_cuda_prefetch_plan plan;
+    // only large weight and expert matmuls show a batch: small ones can have more columns in decode too
+    // (with a quantized KV cache the 256x256 Hadamard rotation of Q multiplies all heads at once)
     for (int i = 0; i < cgraph->n_nodes; ++i) {
         const ggml_tensor * n = cgraph->nodes[i];
-        if ((n->op == GGML_OP_MUL_MAT    && ggml_nrows(n->src[1]) > 4) ||
+        if ((n->op == GGML_OP_MUL_MAT    && ggml_cuda_prefetch_weight_bytes(n) >= GGML_CUDA_PREFETCH_BIG && ggml_nrows(n->src[1]) > 4) ||
             (n->op == GGML_OP_MUL_MAT_ID && n->src[2]->ne[1] > 4)) {
             return plan;
         }
@@ -11058,8 +11060,22 @@ static void ggml_backend_cuda_set_weight_prefetch(ggml_backend_t backend, bool e
     ctx->weight_prefetch = enable;
 }
 
+// test hook (not a stable API): weight segments the decode prefetch would read for this graph, 0 = no prefetch
+static int ggml_backend_cuda_debug_weight_prefetch_segments(ggml_backend_t backend, const ggml_cgraph * cgraph) {
+    GGML_ASSERT(ggml_backend_is_cuda(backend));
+    const ggml_cuda_prefetch_plan plan = ggml_cuda_prefetch_build(cgraph, ((ggml_backend_cuda_context *) backend->context)->device);
+    int n = 0;
+    for (const ggml_cuda_prefetch_args & a : plan.args) {
+        n += a.nseg;
+    }
+    return n;
+}
+
 static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, const char * name) {
     GGML_UNUSED(reg);
+    if (strcmp(name, "ggml_backend_cuda_debug_weight_prefetch_segments") == 0) {
+        return (void *)ggml_backend_cuda_debug_weight_prefetch_segments;
+    }
     if (strcmp(name, "ggml_backend_cuda_set_weight_prefetch") == 0) {
         return (void *)ggml_backend_cuda_set_weight_prefetch;
     }

@@ -22444,6 +22444,84 @@ static bool run_mmb_context_test(ggml_backend_dev_t dev, const char * op_names_f
     return ok;
 }
 
+// The CUDA/HIP decode weight prefetch (on for qwen4exp contexts, RDNA3.5) plans nothing for a batch. Small matmuls must not
+// decide that: with a quantized KV cache a decode graph multiplies Q of all heads by a 256x256 rotation (16 columns).
+// Checks the plan through a test hook and that the prefetch leaves the outputs identical.
+static bool run_weight_prefetch_test(ggml_backend_dev_t dev, const char * op_names_filter, printer * output_printer, int & n_run) {
+    const char * reg_name = ggml_backend_reg_name(ggml_backend_dev_backend_reg(dev));
+    if (!op_names_filter_selects(op_names_filter, "WEIGHT_PREFETCH") || (strcmp(reg_name, "ROCm") != 0 && strcmp(reg_name, "CUDA") != 0)) {
+        return true;
+    }
+    ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(dev);
+    auto segments_fn = (int (*)(ggml_backend_t, const ggml_cgraph *)) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_debug_weight_prefetch_segments");
+    auto set_prefetch_fn = (void (*)(ggml_backend_t, bool)) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_set_weight_prefetch");
+    if (segments_fn == nullptr || set_prefetch_fn == nullptr) {
+        return true;
+    }
+
+    // one big weight matmul (4 MB, the planner's threshold) followed by a small one, as in a layer: tokens = columns of the
+    // big matmul, rot = columns of the small one
+    struct cfg { int tokens; int rot; bool want_plan; };
+    const cfg cfgs[] = { {1, 1, true}, {1, 16, true}, {4, 64, true}, {8, 16, false}, {8, 8, false} };
+
+    bool ok = true;
+    for (const cfg & c : cfgs) {
+        ggml_backend_ptr backend(ggml_backend_dev_init(dev, nullptr));
+        GGML_ASSERT(backend);
+        ggml_init_params params = { ggml_tensor_overhead()*16 + ggml_graph_overhead(), nullptr, true };
+        ggml_context_ptr ctx_w(ggml_init(params));
+        ggml_context_ptr ctx(ggml_init(params));
+        ggml_tensor * w_big = ggml_new_tensor_2d(ctx_w.get(), GGML_TYPE_F16, 2048, 1024);
+        ggml_tensor * w_rot = ggml_new_tensor_2d(ctx_w.get(), GGML_TYPE_F32, 256, 256);
+        ggml_tensor * x     = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F32, 2048, c.tokens);
+        ggml_tensor * q     = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F32, 256, c.rot);
+        ggml_tensor * y     = ggml_mul_mat(ctx.get(), w_big, x);
+        ggml_tensor * r     = ggml_mul_mat(ctx.get(), w_rot, q);
+        ggml_cgraph * gf = ggml_new_graph(ctx.get());
+        ggml_build_forward_expand(gf, y);
+        ggml_build_forward_expand(gf, r);
+        ggml_backend_buffer_ptr buf_w(ggml_backend_alloc_ctx_tensors(ctx_w.get(), backend.get()));
+        ggml_backend_buffer_set_usage(buf_w.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+        ggml_backend_buffer_ptr buf(ggml_backend_alloc_ctx_tensors(ctx.get(), backend.get()));
+        GGML_ASSERT(buf_w && buf);
+        for (ggml_tensor * t : { w_big, w_rot, x, q }) {
+            init_tensor_uniform(t);
+        }
+
+        const int n_seg = segments_fn(backend.get(), gf);
+        std::string error;
+        if ((n_seg > 0) != c.want_plan) {
+            error = "prefetch segments " + std::to_string(n_seg) + (c.want_plan ? ", want > 0" : ", want 0");
+        }
+
+        // the prefetch only reads weights: outputs with and without it must be identical
+        std::vector<uint8_t> ref_y(ggml_nbytes(y)), ref_r(ggml_nbytes(r)), out_y(ggml_nbytes(y)), out_r(ggml_nbytes(r));
+        set_prefetch_fn(backend.get(), false);
+        bool ran = ggml_backend_graph_compute(backend.get(), gf) == GGML_STATUS_SUCCESS;
+        ggml_backend_tensor_get(y, ref_y.data(), 0, ref_y.size());
+        ggml_backend_tensor_get(r, ref_r.data(), 0, ref_r.size());
+        set_prefetch_fn(backend.get(), true);
+        for (int i = 0; i < 3 && ran; ++i) {
+            ran = ggml_backend_graph_compute(backend.get(), gf) == GGML_STATUS_SUCCESS;
+            ggml_backend_tensor_get(y, out_y.data(), 0, out_y.size());
+            ggml_backend_tensor_get(r, out_r.data(), 0, out_r.size());
+            if (ran && error.empty() && (out_y != ref_y || out_r != ref_r)) {
+                error = "outputs differ with the prefetch on";
+            }
+        }
+        if (!ran) {
+            error = "graph compute failed";
+        }
+
+        const bool case_ok = error.empty();
+        ok &= case_ok;
+        n_run++;
+        const std::string vars = "tokens=" + std::to_string(c.tokens) + ",rot_cols=" + std::to_string(c.rot);
+        output_printer->print_test_result(test_result(ggml_backend_dev_name(dev), "WEIGHT_PREFETCH", vars, "test", true, case_ok, error));
+    }
+    return ok;
+}
+
 // Fusion census, over the dispatch census hooks: one minimal graph per fusion label a backend can emit, run through the
 // scheduler, and the exact set of fused dispatches it reports ("LABEL/n" = label and fused node count -> times). A missing,
 // extra or renamed label, a shorter or longer fusion, or a second dispatch fails; "path:NAME" keys are listed, not asserted.
@@ -22796,16 +22874,18 @@ static bool test_backend(ggml_backend_t backend, ggml_backend_dev_t dev, test_mo
         output_printer->print_summary(test_summary_info(n_ok, tests_run, false));
         output_printer->print_failed_tests(failed_tests);
 
+        const bool slice_ok = run_fa_vec_slice(backend, backend_cpu.get(), op_names_filter, params_filter, test_file_path);
+        const bool context_ok = run_mmb_context_test(dev, op_names_filter, output_printer);
+        int n_prefetch = 0;
+        const bool prefetch_ok = run_weight_prefetch_test(dev, op_names_filter, output_printer, n_prefetch);
+
         bool ran_any = true;
-        if (tests_run == 0 && must_run) {
+        if (tests_run == 0 && n_prefetch == 0 && must_run) {
             printf("  no test case ran: the selected test cases are not supported\n");
             ran_any = false;
         }
 
-        const bool slice_ok = run_fa_vec_slice(backend, backend_cpu.get(), op_names_filter, params_filter, test_file_path);
-        const bool context_ok = run_mmb_context_test(dev, op_names_filter, output_printer);
-
-        return n_ok == tests_run && slice_ok && context_ok && ran_any;
+        return n_ok == tests_run && slice_ok && context_ok && prefetch_ok && ran_any;
     }
 
     if (mode == MODE_GRAD) {
@@ -23080,7 +23160,7 @@ int main(int argc, char ** argv) {
         }
     }
 
-    if (mode != MODE_CENSUS && !(op_names_filter && op_names_filter_selects(op_names_filter, "MMB_CONTEXT")) && !test_case_selected(mode, op_names_filter, params_filter, test_file_path)) {
+    if (mode != MODE_CENSUS && !(op_names_filter && (op_names_filter_selects(op_names_filter, "MMB_CONTEXT") || op_names_filter_selects(op_names_filter, "WEIGHT_PREFETCH"))) && !test_case_selected(mode, op_names_filter, params_filter, test_file_path)) {
         fprintf(stderr, "error: no test case matches the filters\n");
         return 1;
     }
