@@ -1828,6 +1828,10 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
     std::vector<std::mt19937> dflash2_rng;
     std::vector<int64_t>      dflash2_seed;
 
+    size_t n_pcum_drafts = 0;
+    size_t n_pcum_stops  = 0;
+    size_t n_pcum_saved  = 0;
+
     common_speculative_impl_draft_dflash2(const common_params_speculative & params, uint32_t n_seq)
         : common_speculative_impl_draft_dflash(params, n_seq, COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2)
     {
@@ -1842,6 +1846,10 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
             /* .dev_features     = */ true,
             /* .nextn_masked     = */ false,
         });
+
+        if (this->params.dflash2_pcum > 0.0f) {
+            LOG_INF("%s: - dflash2_pcum=%.2f\n", __func__, (double) this->params.dflash2_pcum);
+        }
     }
 
     void begin(llama_seq_id seq_id, const llama_tokens & prompt) override {
@@ -1927,6 +1935,11 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
             std::vector<float>   probs;
             std::vector<int32_t> sorted_idx;
 
+            float pcum_acc = 1.0f;
+            if (params.dflash2_pcum > 0.0f) {
+                n_pcum_drafts++;
+            }
+
             int32_t predecessor = 0;
             for (int32_t i = 1; i < n_block_tokens; ++i) {
                 const float * row = lattice + (size_t) (beg + i) * n_embd_dec;
@@ -1935,7 +1948,7 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
 
                 predecessor = (int32_t) std::distance(scores,
                         std::max_element(scores, scores + top_k));
-                if (params.p_min > 0.0f || sample) {
+                if (params.p_min > 0.0f || params.dflash2_pcum > 0.0f || sample) {
                     // softmax(scores / temp) at the argmax, i.e. 1 / sum(exp((s_k - s_max) / temp))
                     probs.resize(top_k);
                     float sum = 0.0f;
@@ -1943,11 +1956,20 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
                         probs[k] = std::exp((scores[k] - scores[predecessor]) / temp);
                         sum += probs[k];
                     }
-                    if (1.0f / sum < params.p_min) {
+                    const float p_top1 = 1.0f / sum;
+                    if (params.p_min > 0.0f && p_top1 < params.p_min) {
                         break;
                     }
-                    for (int32_t k = 0; k < top_k; ++k) {
-                        probs[k] /= sum;
+                    if (!common_speculative_mtp_pcum_keep(params.dflash2_pcum, i, pcum_acc, p_top1)) {
+                        n_pcum_stops++;
+                        n_pcum_saved += (size_t) std::max<int32_t>(0, (n_block_tokens - 1) - (int32_t) result.size());
+                        break;
+                    }
+                    pcum_acc *= p_top1;
+                    if (sample) {
+                        for (int32_t k = 0; k < top_k; ++k) {
+                            probs[k] /= sum;
+                        }
                     }
                 }
                 if (sample) {
@@ -1982,6 +2004,10 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
                 if (sample) {
                     dp.result_q->clear();
                 }
+            }
+            if (params.dflash2_pcum > 0.0f) {
+                // record the trimmed width so adaptive EMA treats a full accept as censored
+                set_last_draft(seq_id, (int32_t) result.size());
             }
         }
     }
@@ -3772,6 +3798,15 @@ common_speculative * common_speculative_init(common_params_speculative & params,
         LOG_WRN("%s: --spec-draft-p-min %.2f stops sampled drafts early, consider setting it to 0 with --spec-draft-sampling probabilistic\n",
                 __func__, (double) params.draft.p_min);
     }
+    if (params.draft.dflash2_pcum > 0.0f) {
+        const bool has_dflash2 = std::any_of(impls.begin(), impls.end(), [](const auto & impl) {
+            return impl->type == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2;
+        });
+        if (!has_dflash2) {
+            LOG_WRN("%s: --spec-draft-dflash2-pcum %.2f has no effect without --spec-type draft-dflash2\n",
+                    __func__, (double) params.draft.dflash2_pcum);
+        }
+    }
 
     common_speculative_ptr result(new common_speculative {
         /* .dparams     = */ common_speculative_draft_params_vec(n_seq),
@@ -4042,6 +4077,13 @@ void common_speculative_print_stats(const common_speculative * spec) {
             if (mtp->params.mtp_pcum > 0.0f) {
                 SPC_INF("mtp pcum %.2f: chains cut = %zu of %zu drafts, draft steps saved = %zu\n",
                         (double) mtp->params.mtp_pcum, mtp->n_pcum_stops, impl->n_call_draft, mtp->n_pcum_saved);
+            }
+        }
+        if (impl->type == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2) {
+            const auto * df2 = static_cast<const common_speculative_impl_draft_dflash2 *>(impl.get());
+            if (df2->params.dflash2_pcum > 0.0f) {
+                SPC_INF("dflash2 pcum %.2f: chains cut = %zu of %zu drafts, verify rows saved = %zu\n",
+                        (double) df2->params.dflash2_pcum, df2->n_pcum_stops, df2->n_pcum_drafts, df2->n_pcum_saved);
             }
         }
         SPC_TRC("statistics %16s: #calls(b,g,a) = %4zu %6zu %6zu, #gen drafts = %6zu, #acc drafts = %5zu, #gen tokens = %6zu, #acc tokens = %5zu%s%s\n",

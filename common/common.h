@@ -405,6 +405,8 @@ struct common_params_speculative_draft {
     // probabilities below this (0 = off); the first draft token is always kept. Width-only: the emitted stream is unchanged
     // (hi5/ITEM7-DRAFT-POLICY.md section 1) when the verify batch computes each row as the one-row decode does.
     float mtp_pcum = 0.0f;
+    // DFlash2 only: stop the lattice walk before a token drops the product of kept drafts' top-1 probabilities below this (0 = off); pcum always keeps the first draft.
+    float dflash2_pcum = 0.0f;
 
     common_cpu_params cpuparams;
     common_cpu_params cpuparams_batch;

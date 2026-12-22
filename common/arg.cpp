@@ -4492,6 +4492,14 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_DRAFT_MTP_PCUM"));
     add_opt(common_arg(
+        {"--spec-draft-dflash2-pcum"}, "P",
+        string_format("DFlash2: stop the lattice walk before a token drops the product of kept drafts' top-1 probabilities below P; pcum always keeps the first draft (p_min may still stop it; 0 = off, default: %.2f)", (double)params.speculative.draft.dflash2_pcum),
+        [](common_params & params, const std::string & value) {
+            const float v = std::stof(value);
+            params.speculative.draft.dflash2_pcum = (v > 0.0f) ? std::min(1.0f, v) : 0.0f;
+        }
+    ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_DRAFT_DFLASH2_PCUM"));
+    add_opt(common_arg(
         {"--spec-draft-backend-sampling"},
         {"--no-spec-draft-backend-sampling"},
         string_format("offload draft sampling to the backend (default: %s)",
