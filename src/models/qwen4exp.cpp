@@ -875,15 +875,15 @@ static bool qwen4exp_dev_is_hrx(ggml_backend_dev_t dev) {
 // strided cont and the f16-to-f32 cast copies can be dropped from the graph.
 void llama_model_qwen4exp::load_ple_conv_f32() {
     std::map<ggml_backend_buffer_type_t, std::vector<ggml_tensor *>> by_buft;
-    for (const auto & layer : layers) {
-        ggml_tensor * t = layer.ple_conv1d;
+    for (size_t il = 0; il < layers.size(); ++il) {
+        ggml_tensor * t = layers[il].ple_conv1d;
         if (t == nullptr || t->buffer == nullptr || t->data == nullptr || t->ne[2] != 1 || t->ne[3] != 1 ||
             t->ne[0] <= 0 || t->ne[1] <= 0 || !ggml_is_contiguous(t) ||
             (t->type != GGML_TYPE_F16 && t->type != GGML_TYPE_F32)) {
             continue;
         }
-        auto * dev = ggml_backend_buft_get_device(ggml_backend_buffer_get_type(t->buffer));
-        if (!qwen4exp_dev_is_hrx(dev)) {
+        // the device of the layer: the weight itself can be in a CPU buffer
+        if (!qwen4exp_dev_is_hrx(dev_layer(il))) {
             continue;
         }
         by_buft[ggml_backend_buffer_get_type(t->buffer)].push_back(t);
