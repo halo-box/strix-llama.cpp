@@ -2739,6 +2739,42 @@ static void ggml_backend_sched_point_inputs(ggml_backend_sched_t sched) {
         input->data   = sched->graph_input_slots[i].data  [sched->cur_copy];
     }
 
+    // the copies of the split inputs (host weights, results of another backend) are per copy like the graph inputs:
+    // the nodes still read the copy of the index the graph was split with, point them to the copy of cur_copy
+    std::unordered_map<const ggml_tensor *, ggml_tensor *> retarget;
+    for (int i = 0; i < sched->n_splits; i++) {
+        struct ggml_backend_sched_split * split = &sched->splits[i];
+        for (int j = 0; j < split->n_inputs; j++) {
+            struct ggml_tensor * input = split->inputs[j];
+            const size_t input_id = hash_id(input);
+            struct ggml_tensor * copy = tensor_id_copy(input_id, split->backend_id, sched->cur_copy);
+            if (copy == NULL) {
+                continue;
+            }
+            for (int c = 0; c < sched->n_copies; c++) {
+                struct ggml_tensor * old = tensor_id_copy(input_id, split->backend_id, c);
+                if (old != NULL && old != copy) {
+                    retarget[old] = copy;
+                }
+            }
+        }
+    }
+    if (!retarget.empty()) {
+        for (int i = 0; i < sched->graph.n_nodes; i++) {
+            struct ggml_tensor * node = sched->graph.nodes[i];
+            for (int j = 0; j < GGML_MAX_SRC; j++) {
+                struct ggml_tensor * src = node->src[j];
+                if (src == NULL) {
+                    continue;
+                }
+                const auto it = retarget.find(src);
+                if (it != retarget.end()) {
+                    node->src[j] = it->second;
+                }
+            }
+        }
+    }
+
     for (int i = 0; i < sched->graph.n_nodes; i++) {
         struct ggml_tensor * node = sched->graph.nodes[i];
 
