@@ -82,6 +82,8 @@ The extra buffers are not free: one additional copy of every graph input per ext
 attention masks scales with context and batch size. The default depth is 2 - enough to remove the
 wait at the smallest cost that does.
 
+The copies made for split inputs are per slot too. The nodes of a split read one of them as an operand, so a rotation also repoints these operands to the copy of the current slot. Otherwise the scheduler writes one copy while the nodes read another, and the split computes with the data of an earlier iteration.
+
 **Rotation only happens when a compute may still be in flight.** Anything that waits for the
 backends clears that state, so a caller that synchronizes between iterations - reading logits in a
 sampling loop, say - keeps its inputs at fixed addresses and never pays for the ring. Callers that
