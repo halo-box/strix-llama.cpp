@@ -1497,7 +1497,8 @@ static int ggml_cuda_fakv_gqa(const ggml_backend_cuda_context & ctx, const ggml_
     const ggml_tensor * Q = dst->src[0], * K = dst->src[1], * V = dst->src[2], * mask = dst->src[3];
     if (!GGML_CUDA_CC_IS_RDNA3_5(ggml_cuda_info().devices[ctx.device].cc)) return 0;
     if (!K || !V || !mask || dst->src[4] || dst->src[5] || dst->src[6] || dst->src[7]) return 0;
-    const bool q8 = K->type == GGML_TYPE_Q8_0 && V->type == GGML_TYPE_Q8_0;
+    // q8_0 fa_kernel<8, true> gives wrong results (FLASH_ATTN_EXT ERR 0.02-0.06) or hangs the GPU when split, and unsplit ns=1 is 18-54% slower than general FA at d4096-d16384 (gfx1151, ROCm 7.2.4, 2026-12-25); re-enable when fixed
+    const bool q8 = false;
     if (Q->type != GGML_TYPE_F32 || mask->type != GGML_TYPE_F16 || dst->type != GGML_TYPE_F32) return 0;
     if (!q8 && (K->type != GGML_TYPE_F16 || V->type != GGML_TYPE_F16)) return 0;
     if (Q->ne[0] != fakv::D || K->ne[0] != fakv::D || V->ne[0] != fakv::D || K->ne[2] != V->ne[2] || K->ne[1] != V->ne[1]) return 0;
@@ -1554,8 +1555,7 @@ static void ggml_cuda_fakv(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     memcpy(&scale, (const float *) dst->op_params + 0, sizeof(float));
     const float scale_log2 = scale * 1.4426950408889634f;
     const bool q8 = K->type == GGML_TYPE_Q8_0;
-    // q8_0 fa_kernel<8, true> gives wrong results (FLASH_ATTN_EXT ERR 0.02-0.06) or hangs the GPU when the KV range is split (gfx1151, ROCm 7.2.4, seen on 2026-12-24); remove when the split is fixed
-    const int ns = q8 ? 1 : ggml_cuda_fakv_splits(blocks, n_kv / fakv::NK, ggml_cuda_fakv_resident<G, false>(ctx.device));
+    const int ns = ggml_cuda_fakv_splits(blocks, n_kv / fakv::NK, q8 ? ggml_cuda_fakv_resident<G, true>(ctx.device) : ggml_cuda_fakv_resident<G, false>(ctx.device));
     ggml_cuda_pool_alloc<int> kv_max(ctx.pool());
     if (n_kv % FATTN_KQ_STRIDE == 0 && mask->ne[1] >= (int64_t) ntb * BT) {
         kv_max.alloc(ntb);
