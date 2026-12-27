@@ -82,7 +82,7 @@ GGML_API void ggml_exl3_decode_embd_row(
         const int16_t * row, int64_t groups, int K, const ggml_fp16_t * signs, int64_t n_out, float * dst);
 
 // one n-gram row of 160: the ring plus its head's bias (F16 [160]), one f32 rounding
-GGML_API void ggml_exl3_decode_ngram_row(const int16_t * row, int K, const ggml_fp16_t * bias, float * dst);
+GGML_API void ggml_exl3_decode_ngram_row(const int16_t * row, int64_t dim, int K, const ggml_fp16_t * bias, float * dst);
 
 // head of n-gram row idx: the last h with head_offsets[h] <= idx, clamped to [0, n_heads)
 GGML_API int64_t ggml_exl3_ngram_head(const int64_t * head_offsets, int64_t n_heads, int64_t idx);

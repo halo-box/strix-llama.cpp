@@ -259,8 +259,8 @@ def write_exl3_rows(model: ModelBase, base: str, parts: dict[str, str]) -> None:
 
 
 def write_exl3_ngram_rows(model: ModelBase, prefix: str, shards: dict[int, str]) -> None:
-    """an n-gram row table (exllamav3 ngram_codec.py): rows of one ring of 160, plus the F16 bias of the row's hash head;
-    the shards are written back to back as one table, a shard at a time"""
+    """an n-gram row table (exllamav3 ngram_codec.py): rows of one ring (the checkpoint's n-gram head dim), plus
+    the F16 bias of the row's hash head; the shards are written back to back as one table, a shard at a time"""
     from .base import LazyTorchTensor
 
     ids = sorted(shards)
@@ -275,15 +275,20 @@ def write_exl3_ngram_rows(model: ModelBase, prefix: str, shards: dict[int, str])
     if len({s[0] for s in shapes[:-1]}) > 1 or shapes[-1][0] > shapes[0][0]:
         raise ValueError(f"{prefix}: row table shards of unequal sizes {sorted({s[0] for s in shapes})}")
     row_words = shapes[0][1]
-    K = (row_words - 1) * 16 // EXL3_ROW_DIM
-    if not 1 <= K <= 8 or 1 + EXL3_ROW_DIM * K // 16 != row_words:
-        raise ValueError(f"{prefix}: row width {row_words} does not hold one ring of {EXL3_ROW_DIM}")
 
     bias = model.model_tensors[prefix + ".head_bias"]()
-    if bias.dtype != torch.float16 or bias.dim() != 2 or bias.shape[1] != EXL3_ROW_DIM:
+    if bias.dtype != torch.float16 or bias.dim() != 2:
         raise ValueError(f"{prefix}: unexpected head bias {bias.dtype} {tuple(bias.shape)}")
+    # the ring width is the head-bias width: the checkpoint's n-gram head dim (exllamav3 declares
+    # row_dim in the file metadata; vendors differ, 128 for turboderp's Qwen4-35B-A3B releases)
+    row_dim = bias.shape[1]
+    if (row_words - 1) * 16 % row_dim:
+        raise ValueError(f"{prefix}: row width {row_words} does not hold one ring of {row_dim} at an integral K")
+    K = (row_words - 1) * 16 // row_dim
+    if not 1 <= K <= 8 or 1 + row_dim * K // 16 != row_words:
+        raise ValueError(f"{prefix}: row width {row_words} does not hold one ring of {row_dim} at K = {K}")
 
-    new_base = model.exl3_row_table_name(prefix, EXL3_ROW_DIM)
+    new_base = model.exl3_row_table_name(prefix, row_dim)
     n_rows = sum(s[0] for s in shapes)
 
     def load(gen: Callable[[], Any]):
@@ -291,7 +296,7 @@ def write_exl3_ngram_rows(model: ModelBase, prefix: str, shards: dict[int, str])
         return lambda: LazyTorchTensor.to_eager(gen()).numpy()
 
     table = gguf.LazyChunkedTensor([load(model.model_tensors[name]) for name in names], shape=(n_rows, row_words), dtype=np.int16)
-    logger.info(f"{new_base + '.exl3r_trellis,':<40} K = {K} mul1 rows, {n_rows} x {EXL3_ROW_DIM} in {len(names)} shard(s), "
+    logger.info(f"{new_base + '.exl3r_trellis,':<40} K = {K} mul1 rows, {n_rows} x {row_dim} in {len(names)} shard(s), "
                 f"{bias.shape[0]} hash heads")
     model.gguf_writer.add_tensor(new_base + ".exl3r_trellis", table, raw_dtype=gguf.GGMLQuantizationType.I16)
     model.gguf_writer.add_tensor(new_base + ".exl3r_bias",    LazyTorchTensor.to_eager(bias).numpy(), raw_dtype=gguf.GGMLQuantizationType.F16)
