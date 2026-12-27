@@ -220,7 +220,7 @@ static int test_rows(void) {
             bias[j] = rand_f16(&s);
         }
         for (int r = 0; r < R; r++) {
-            ggml_exl3_decode_ngram_row(&ng[r*words], K, &bias[r*GGML_EXL3_ROW_DIM], &o_ng[r*GGML_EXL3_ROW_DIM]);
+            ggml_exl3_decode_ngram_row(&ng[r*words], GGML_EXL3_ROW_DIM, K, &bias[r*GGML_EXL3_ROW_DIM], &o_ng[r*GGML_EXL3_ROW_DIM]);
         }
 
         const int64_t gw    = ggml_exl3_ring_words(GGML_EXL3_GROUP_DIM, K);

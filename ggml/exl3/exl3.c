@@ -271,9 +271,9 @@ void ggml_exl3_decode_embd_row(
     }
 }
 
-void ggml_exl3_decode_ngram_row(const int16_t * row, int K, const ggml_fp16_t * bias, float * dst) {
-    ggml_exl3_decode_ring(row, GGML_EXL3_ROW_DIM, K, dst);
-    for (int i = 0; i < GGML_EXL3_ROW_DIM; i++) {
+void ggml_exl3_decode_ngram_row(const int16_t * row, int64_t dim, int K, const ggml_fp16_t * bias, float * dst) {
+    ggml_exl3_decode_ring(row, dim, K, dst);
+    for (int i = 0; i < dim; i++) {
         dst[i] = dst[i] + ggml_fp16_to_fp32(bias[i]);
     }
 }

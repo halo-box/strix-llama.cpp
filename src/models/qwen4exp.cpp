@@ -286,8 +286,13 @@ void llama_model_qwen4exp::load_arch_tensors(llama_model_loader & ml) {
         const auto * ple_w = ple_quant ? ple_quant : ml.get_weight(ple_name.c_str());
         if (ple_quant) {
 #ifdef LLAMA_USE_EXL3
-            if (hparams.ple_head_dim != GGML_EXL3_ROW_DIM) {
-                throw std::runtime_error(format("EXL3 n-gram table '%s' has width %u, expected %d", ple_exl3.c_str(), hparams.ple_head_dim, GGML_EXL3_ROW_DIM));
+            // the trellis rows are 1 + ple_head_dim*K/16 int16 words at an integral K in 1..8;
+            // ple_head_dim comes from the GGUF: the converter writes the checkpoint's n-gram head dim
+            const int64_t ring_words = ple_w->tensor->ne[0] - 1;
+            const int64_t k_check = ring_words * 16 / hparams.ple_head_dim;
+            if (ring_words * 16 % hparams.ple_head_dim != 0 || k_check < 1 || k_check > 8) {
+                throw std::runtime_error(format("EXL3 n-gram table '%s' has width %" PRId64 ", which does not hold one ring of %u at an integral K in 1..8",
+                                                ple_exl3.c_str(), ring_words, hparams.ple_head_dim));
             }
 #endif
             ple_exl3_bias = create_tensor(tn(LLM_TENSOR_PER_LAYER_TOKEN_EMBD, "exl3r_bias"), { hparams.ple_head_dim, hparams.ple_n_heads }, 0);
@@ -2704,7 +2709,7 @@ static void qwen4exp_ple_gather_sync(const llama_model_qwen4exp & pmodel, const 
         ple_offsets.assign(hp.ple_head_offsets.begin(), hp.ple_head_offsets.begin() + hp.ple_n_heads);
         decode = [&](int32_t row, const uint8_t * src, float * out) {
             const int64_t h = ggml_exl3_ngram_head(ple_offsets.data(), hp.ple_n_heads, row);
-            ggml_exl3_decode_ngram_row((const int16_t *) src, pmodel.ple_exl3_k, ple_bias.data() + h*dim, out);
+            ggml_exl3_decode_ngram_row((const int16_t *) src, dim, pmodel.ple_exl3_k, ple_bias.data() + h*dim, out);
         };
 #else
         GGML_ABORT("EXL3 n-gram rows need a build with GGML_EXL3=ON");
