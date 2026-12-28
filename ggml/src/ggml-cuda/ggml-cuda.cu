@@ -2694,7 +2694,7 @@ static void ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
     }
     // an exact batch must give every column the bits of n == 1, which MMVQ does up to its batch limit
     const bool    exact_batch = ggml_get_op_params_i32(dst, 1) == GGML_HINT_EXACT_BATCH && ne11 <= MMVQ_MAX_BATCH_SIZE;
-    // from a per-type number of src1 columns up to 16, few-row MMQ is faster than MMVQ and MMQ
+    // Few-row limits are 24 columns for NVIDIA MMA and 16 for RDNA WMMA, or 32 for gfx1151 Q4_K.
     const bool    use_mmq_few = !(exact_batch && (GGML_CUDA_CC_IS_RDNA3(cc) || GGML_CUDA_CC_IS_RDNA4(cc))) &&
         ggml_cuda_should_use_mmq_few(src0, src1, nullptr, cc);
     const int64_t mmvq_ncols  = exact_batch ? 1 : ne11;

@@ -720,13 +720,13 @@ static __global__ void mul_mat_q_few(
 #endif // defined(CP_ASYNC_AVAILABLE)
 }
 
-// RDNA version with WMMA for up to 16 src1 columns. A WMMA multiplies 16x16 int8 matrices, see mma.cuh:
+// RDNA version with WMMA: 16 src1 columns per group (two groups for 17-32 columns on gfx1151 Q4_K). A WMMA multiplies 16x16 int8 matrices, see mma.cuh:
 //   A = src1, B = src0, C = A @ B.
 //   A and B: lane l holds the column resp. row l%16, the values [16k, 16k + 16) on RDNA3 and [8*(l/16), 8*(l/16) + 8) on RDNA4.
 //   C: lane l holds the src1 columns 2v + l/16 (RDNA3) resp. 8*(l/16) + v (RDNA4) of the src0 row l%16.
 // So the src0 scales of a row stay in the lane that decodes it, the src1 scales of the C columns come with the layout in quantize.cuh.
 // The lanes decode their rows straight from global memory. A ring as in mul_mat_q_few, filled through registers without cp.async, was slower.
-// A second group of 16 columns spills registers with ROCm 7.2.
+// Two column tiles per wave spilled registers with ROCm 7.2, so 17-32 columns pair two 4-wave groups in one workgroup instead.
 
 static constexpr __host__ __device__ bool mmq_few_wmma_supported(const ggml_type type) {
     return type == GGML_TYPE_IQ4_NL || type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K || type == GGML_TYPE_Q6_K;
@@ -1018,8 +1018,6 @@ static __device__ __forceinline__ void mmq_few_wmma_vec_dot(const char * x, cons
 
 #endif // defined(AMD_WMMA_AVAILABLE)
 
-#include "mmq-few-wmma-ahead.cuh"
-
 static constexpr int64_t mmq_few_wmma_dst_stride(const size_t nb) {
     return int64_t(nb / sizeof(float));
 }
@@ -1034,6 +1032,8 @@ static_assert(mmq_few_wmma_dst_stride(size_t(INT_MAX)*sizeof(float)) == int64_t(
 static_assert(mmq_few_wmma_dst_stride((size_t(INT_MAX) + 1)*sizeof(float)) == int64_t(INT_MAX) + 1);
 static_assert(mmq_few_wmma_dst_offset(1, 2, 0, 1, 16, 256, int64_t(INT_MAX)) == int64_t(INT_MAX) + 33);
 static_assert(mmq_few_wmma_dst_offset(1, 2, 0, 1, 16, 256, int64_t(INT_MAX) + 1) == int64_t(INT_MAX) + 34);
+
+#include "mmq-few-wmma-ahead.cuh"
 
 // The warps split K in units of 256 values, a block has 16 src0 rows. half: at most 8 src1 columns.
 // wide: see mmq-few-wmma-ahead.cuh
@@ -1189,7 +1189,7 @@ static void launch_mul_mat_q_few_switch_ncg(const ggml_tensor * src0, const ggml
     }
 }
 
-template <ggml_type type, bool half, bool wide = false>
+template <ggml_type type, bool half, bool wide = false, int ncg = 1>
 static void launch_mul_mat_q_few_wmma(const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst,
         const int4 * src1_q, cudaStream_t stream) {
     GGML_TENSOR_BINARY_OP_LOCALS;
@@ -1197,9 +1197,9 @@ static void launch_mul_mat_q_few_wmma(const ggml_tensor * src0, const ggml_tenso
     const int nunits = ne00 / QK_K;
 
     const dim3 block_nums((ne01 + MMQ_FEW_NROWS - 1) / MMQ_FEW_NROWS, ne12, ne13);
-    const dim3 block_dims(WARP_SIZE, MMQ_FEW_NWARPS, 1);
-    const ggml_cuda_kernel_launch_params params(block_nums, block_dims, MMQ_FEW_WMMA_NBYTES_SHARED, stream);
-    ggml_cuda_kernel_launch(mul_mat_q_few_wmma<type, half, wide>, params,
+    const dim3 block_dims(WARP_SIZE, ncg*MMQ_FEW_NWARPS, 1);
+    const ggml_cuda_kernel_launch_params params(block_nums, block_dims, ncg*MMQ_FEW_WMMA_NBYTES_SHARED, stream);
+    ggml_cuda_kernel_launch(ncg == 2 ? mul_mat_q_few_wmma_q4_K_2cg : mul_mat_q_few_wmma<type, half, wide>, params,
         (const char *) src0->data, src1_q, (float *) dst->data,
         nunits, (int) ne01, (int) ne1, (int64_t) nb01, mmq_few_wmma_dst_stride(nb1),
         (int) (ne12/ne02), (int64_t) nb02, mmq_few_wmma_dst_stride(nb2),
@@ -1248,11 +1248,11 @@ static int2 mmq_few_wmma_ncols_range(const ggml_type type, const int cc) {
         }
     }
     if (cc == GGML_CUDA_CC_OFFSET_AMD + 0x1151) {
-        // Radeon 8065S (gfx1151), ROCm 10.2.0, 2026-12-27: crossovers against this fork's MMVQ/MMQ
-        // (Q4_K from 4, Q6_K and IQ4_NL from 9; Q5_K off after Q5_K_M lost at 3..8).
+        // Radeon 8065S (gfx1151), ROCm 10.2.0, 2026-12-28: crossovers against this fork's MMVQ/MMQ
+        // (Q4_K 4-16 in one 16-column group and 17-32 in two groups; Q6_K/IQ4_NL 9-16; Q5_K off).
         // Remeasure if ROCm, MMVQ, MMQ, or this kernel changes.
         switch (type) {
-            case GGML_TYPE_Q4_K:   return make_int2(4, 16);
+            case GGML_TYPE_Q4_K:   return make_int2(4, 2*MMQ_FEW_WMMA_NCOLS);
             case GGML_TYPE_Q6_K:   return make_int2(9, 16);
             case GGML_TYPE_IQ4_NL: return make_int2(9, 16);
             default:               return make_int2(0,  0);
@@ -1274,16 +1274,23 @@ static bool mmq_few_use_wmma(const int cc) {
 static void ggml_cuda_mul_mat_q_few_wmma(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
     GGML_TENSOR_BINARY_OP_LOCALS;
 
-    GGML_ASSERT(ne11 <= MMQ_FEW_WMMA_NCOLS);
+    const int ncg = (ne11 + MMQ_FEW_WMMA_NCOLS - 1) / MMQ_FEW_WMMA_NCOLS;
+    GGML_ASSERT(ncg == 1 || (ncg == 2 && src0->type == GGML_TYPE_Q4_K &&
+        ggml_cuda_info().devices[ctx.device].cc == GGML_CUDA_CC_OFFSET_AMD + 0x1151));
 
     cudaStream_t stream = ctx.stream();
 
     const int nunits = ne00 / QK_K;
 
     const mmq_q8_1_ds_layout ds_layout = mmq_few_ds_layout(src0->type);
-    ggml_cuda_pool_alloc<int4> src1_q(ctx.pool(), int64_t(ne12)*ne13*nunits*mmq_few_wmma_q8_1_int4(ds_layout));
+    ggml_cuda_pool_alloc<int4> src1_q(ctx.pool(), int64_t(ne12)*ne13*nunits*ncg*mmq_few_wmma_q8_1_int4(ds_layout));
     quantize_mmq_few_wmma_q8_1_cuda((const float *) src1->data, src1_q.get(), ds_layout, ne10, nb11/sizeof(float), nb12/sizeof(float), nb13/sizeof(float),
         ne11, ne12, ne13, stream);
+
+    if (ncg == 2) {
+        launch_mul_mat_q_few_wmma<GGML_TYPE_Q4_K, false, true, 2>(src0, src1, dst, src1_q.get(), stream);
+        return;
+    }
 
     switch (src0->type) {
         case GGML_TYPE_Q4_K:

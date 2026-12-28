@@ -117,16 +117,17 @@ static __device__ __forceinline__ void mmq_few_wmma_vec_dot_q4_K_wide(
     }
 }
 
-template <bool half>
+template <bool half, int y_ncg = 1>
 static __device__ __forceinline__ void mmq_few_wmma_units_q4_K_wide(
-        const char * xr, const int4 * y0, const int nunits, const int nwarps, float (&sum)[8]) {
+        const char * xr, const int4 * y0, const int nunits, const int nwarps, float (&sum)[8], const int stripe = threadIdx.y) {
     constexpr int unit_size = mmq_few_unit_size(GGML_TYPE_Q4_K);
-    int iu = threadIdx.y;
+    constexpr int y_stride  = y_ncg*MMQ_FEW_WMMA_Q8_1_INT4_DS4;
+    int iu = stripe;
     if (iu >= nunits) {
         return;
     }
     const char * x = xr + int64_t(iu)*unit_size;
-    const int4 * y = y0 + int64_t(iu)*MMQ_FEW_WMMA_Q8_1_INT4_DS4;
+    const int4 * y = y0 + int64_t(iu)*y_stride;
 
     mmq_few_wmma_x xn = mmq_few_wmma_load_x(x);
     mmq_few_wmma_y_ds yn[2] = {mmq_few_wmma_load_y_ds<half>(y, 0), mmq_few_wmma_load_y_ds<half>(y, 1)};
@@ -140,13 +141,77 @@ static __device__ __forceinline__ void mmq_few_wmma_units_q4_K_wide(
         __builtin_amdgcn_sched_barrier(0);
         mmq_few_wmma_vec_dot_q4_K_wide<half>(xu, y, yn, sum);
         if (has_next) {
-            y += int64_t(nwarps)*MMQ_FEW_WMMA_Q8_1_INT4_DS4;
+            y += int64_t(nwarps)*y_stride;
             yn[0] = mmq_few_wmma_load_y_ds<half>(y, 0);
             yn[1] = mmq_few_wmma_load_y_ds<half>(y, 1);
         }
     }
 }
 #endif // defined(AMD_WMMA_256B_AVAILABLE)
+
+// Two 16-column Q4_K groups in one 8-wave workgroup; paired waves issue the same weight loads to encourage cache reuse.
+// gfx1151, ROCm 10.2.0, 2026-12-28: beats MMQ across 17-32 columns without register spills.
+__launch_bounds__(2*MMQ_FEW_NWARPS*WARP_SIZE, 1)
+static __global__ void mul_mat_q_few_wmma_q4_K_2cg(
+        const char * x, const int4 * y_ptr, float * dst,
+        const int nunits, const int nrows_x, const int ncols_dst, const int64_t stride_row_x, const int64_t stride_col_dst,
+        const int channel_ratio, const int64_t stride_channel_x, const int64_t stride_channel_dst,
+        const int sample_ratio, const int64_t stride_sample_x, const int64_t stride_sample_dst) {
+#if defined(AMD_WMMA_256B_AVAILABLE)
+    constexpr int nwarps    = MMQ_FEW_NWARPS;
+    constexpr int warp_size = WARP_SIZE;
+
+    extern __shared__ float buf_sum_mmq_few_wmma[];
+
+    const int row0        = blockIdx.x*MMQ_FEW_NROWS;
+    const int channel_dst = blockIdx.y;
+    const int sample_dst  = blockIdx.z;
+    const int nchannels   = gridDim.y;
+    const int g           = threadIdx.y / nwarps;
+    const int stripe      = threadIdx.y % nwarps;
+
+    x   += int64_t(sample_dst/sample_ratio)*stride_sample_x + int64_t(channel_dst/channel_ratio)*stride_channel_x;
+    dst += mmq_few_wmma_dst_offset(0, 0, channel_dst, sample_dst, stride_col_dst, stride_channel_dst, stride_sample_dst);
+    const int4 * GGML_CUDA_RESTRICT y = y_ptr + ((int64_t(sample_dst)*nchannels + channel_dst)*nunits*2 + g)*MMQ_FEW_WMMA_Q8_1_INT4_DS4;
+    const char * xr = x + int64_t(min(row0 + int(threadIdx.x) % 16, nrows_x - 1))*stride_row_x;
+
+    float sum[8] = {0.0f};
+    mmq_few_wmma_units_q4_K_wide<false, 2>(xr, y, nunits, nwarps, sum, stripe);
+
+    float * buf_sum = buf_sum_mmq_few_wmma + g*(nwarps - 1)*8*warp_size;
+    if (stripe > 0) {
+#pragma unroll
+        for (int v = 0; v < 8; ++v) {
+            buf_sum[((stripe - 1)*8 + v)*warp_size + threadIdx.x] = sum[v];
+        }
+    }
+    __syncthreads();
+    if (stripe > 0) {
+        return;
+    }
+#pragma unroll
+    for (int w = 0; w < nwarps - 1; ++w) {
+#pragma unroll
+        for (int v = 0; v < 8; ++v) {
+            sum[v] += buf_sum[(w*8 + v)*warp_size + threadIdx.x];
+        }
+    }
+
+    const int i = row0 + mmq_few_tile_c::get_j(0);
+#pragma unroll
+    for (int v = 0; v < mmq_few_wmma_nv<false>(); ++v) {
+        const int j = g*MMQ_FEW_WMMA_NCOLS + mmq_few_tile_c::get_i(v);
+        if (i < nrows_x && j < ncols_dst) {
+            dst[mmq_few_wmma_dst_offset(i, j, 0, 0, stride_col_dst, 0, 0)] = sum[v];
+        }
+    }
+#else
+    GGML_UNUSED_VARS(x, y_ptr, dst, nunits, nrows_x, ncols_dst, stride_row_x, stride_col_dst,
+        channel_ratio, stride_channel_x, stride_channel_dst,
+        sample_ratio, stride_sample_x, stride_sample_dst);
+    NO_DEVICE_CODE;
+#endif // defined(AMD_WMMA_256B_AVAILABLE)
+}
 
 // Only for what was tested: gfx1151, up to 16 columns of F32 src1, no batch dimensions, contiguous src0 and dst.
 static bool mmq_few_wmma_use_wide(const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * dst) {

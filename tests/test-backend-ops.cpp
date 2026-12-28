@@ -8854,11 +8854,11 @@ struct test_mul_mat_zero_edge : public test_mul_mat {
             if (t->type == GGML_TYPE_F32 && t->ne[0] == k && t->ne[1] == n && std::string(t->name) == "b") {
                 std::vector<float> data(ggml_nelements(t));
                 ggml_backend_tensor_get(t, data.data(), 0, ggml_nbytes(t));
-                // column 0 all zero, column 1 sub-block 0 all zero
+                // column 0 all zero, column 1 sub-block 0 all zero; repeat in second 16-column group when present
                 std::fill(data.begin(), data.begin() + k, 0.0f);
-                if (n > 1) {
-                    std::fill(data.begin() + k, data.begin() + k + 32, 0.0f);
-                }
+                if (n > 1) { std::fill(data.begin() + k, data.begin() + k + 32, 0.0f); }
+                if (n > 16) { std::fill(data.begin() + 16*k, data.begin() + 17*k, 0.0f); }
+                if (n > 17) { std::fill(data.begin() + 17*k, data.begin() + 17*k + 32, 0.0f); }
                 ggml_backend_tensor_set(t, data.data(), 0, ggml_nbytes(t));
             }
         }
@@ -8953,6 +8953,47 @@ struct test_mul_mat_wmma_wide_parity : public test_case {
     }
 
     double err(const float * a, const float * b, size_t len) override { return wmma_parity_err(a, b, len, strict_bits(), 5e-4); }
+};
+
+// Compare 17-32 column Q4_K few-row WMMA against two 16-column launches: bit parity on gfx1151, CPU NMSE elsewhere.
+struct test_mul_mat_wmma_2cg_parity : public test_case {
+    const int64_t m, n, k, k_v;
+    const std::array<int64_t, 2> bs, nr;
+    const size_t offset_a, offset_b;
+
+    test_mul_mat_wmma_2cg_parity(int64_t m, int64_t n, int64_t k, std::array<int64_t, 2> bs = {1, 1},
+            std::array<int64_t, 2> nr = {1, 1}, int64_t k_v = 0, size_t offset_a = 0, size_t offset_b = 0)
+        : m(m), n(n), k(k), k_v(k_v), bs(bs), nr(nr), offset_a(offset_a), offset_b(offset_b) {}
+
+    std::string vars() override {
+        std::string s = VARS_TO_STR3(m, n, k) + ",wmma_2cg=1";
+        if (bs[0] != 1 || bs[1] != 1 || nr[0] != 1 || nr[1] != 1) { s += "," + VARS_TO_STR2(bs, nr); }
+        if (k_v != 0 || offset_a != 0 || offset_b != 0) { s += "," + VARS_TO_STR3(k_v, offset_a, offset_b); }
+        return s;
+    }
+    std::string op_desc(ggml_tensor * t) override { GGML_UNUSED(t); return ggml_op_name(GGML_OP_MUL_MAT); }
+    bool run_whole_graph() override { return true; }
+    bool strict_bits() const { return rocm_wmma_tier(eval_backend) == 2; }
+    double max_nmse_err() override { return strict_bits() ? 0.0 : 5e-4; }
+    double err(const float * a, const float * b, size_t len) override { return wmma_parity_err(a, b, len, strict_bits(), 5e-4); }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        const int64_t kp = k_v ? k_v : k;
+        ggml_tensor * a = ggml_new_tensor_4d(ctx, GGML_TYPE_Q4_K, kp, m, bs[0], bs[1]);
+        ggml_tensor * b = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, kp, n, bs[0]*nr[0], bs[1]*nr[1]);
+        if (k_v != 0) {
+            a = ggml_view_4d(ctx, a, k, m, bs[0], bs[1], a->nb[1], a->nb[2], a->nb[3], offset_a);
+            b = ggml_view_4d(ctx, b, k, n, bs[0]*nr[0], bs[1]*nr[1], b->nb[1], b->nb[2], b->nb[3], offset_b);
+        }
+        ggml_tensor * full = ggml_mul_mat(ctx, a, b);
+        auto slice = [&](ggml_tensor * t, int64_t cols, size_t off) {
+            return ggml_view_4d(ctx, t, t->ne[0], cols, t->ne[2], t->ne[3], t->nb[1], t->nb[2], t->nb[3], off);
+        };
+        ggml_tensor * h0 = ggml_mul_mat(ctx, a, slice(b, 16, 0));
+        ggml_tensor * h1 = ggml_mul_mat(ctx, a, slice(b, 16, (n - 16)*b->nb[1]));
+        return ggml_concat(ctx, ggml_concat(ctx, slice(full, 16, 0), slice(full, 16, (n - 16)*full->nb[1]), 1),
+                           ggml_concat(ctx, h0, h1, 1), 3);
+    }
 };
 
 struct test_attention_gate : public test_case {
@@ -9067,15 +9108,12 @@ struct test_mul_mat_exact_batch : public test_case {
         ggml_tensor * batch = ggml_mul_mat(ctx, a, b);
         ggml_mul_mat_set_hint(batch, GGML_HINT_EXACT_BATCH);
 
-        ggml_tensor * diff = nullptr;
+        ggml_tensor * singles = nullptr;
         for (int64_t col = 0; col < n; ++col) {
-            ggml_tensor * b_col = ggml_view_2d(ctx, b, k, 1, b->nb[1], col*b->nb[1]);
-            ggml_tensor * single = ggml_mul_mat(ctx, a, b_col);
-            ggml_tensor * batch_col = ggml_view_2d(ctx, batch, m, 1, batch->nb[1], col*batch->nb[1]);
-            ggml_tensor * col_diff = ggml_sub(ctx, batch_col, single);
-            diff = diff == nullptr ? col_diff : ggml_concat(ctx, diff, col_diff, 1);
+            ggml_tensor * single = ggml_mul_mat(ctx, a, ggml_view_2d(ctx, b, k, 1, b->nb[1], col*b->nb[1]));
+            singles = singles ? ggml_concat(ctx, singles, single, 1) : single;
         }
-        return diff;
+        return ggml_sub(ctx, batch, singles);
     }
 
     std::string op_desc(ggml_tensor * t) override {
@@ -18786,28 +18824,34 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
 
     // few-row WMMA: column limits, K tails across 4 warps, M edges, views, broadcast batches, zero sub-blocks/columns, cutoffs
     for (ggml_type type_a : {GGML_TYPE_Q4_K, GGML_TYPE_Q6_K, GGML_TYPE_IQ4_NL}) {
-        for (int64_t n : {3, 4, 8, 9, 15, 16, 17}) {
-            test_cases.emplace_back(new test_mul_mat(type_a, GGML_TYPE_F32, 64, n, 2048, {1, 1}, {1, 1}));
-        }
-        for (int64_t k : {2304, 2560, 2816}) {
-            test_cases.emplace_back(new test_mul_mat(type_a, GGML_TYPE_F32, 64, 12, k, {1, 1}, {1, 1}));
-        }
-        for (int64_t m : {1, 15, 17, 4096}) {
-            test_cases.emplace_back(new test_mul_mat(type_a, GGML_TYPE_F32, m, 12, 2048, {1, 1}, {1, 1}));
-        }
+        for (int64_t n : {3, 4, 8, 9, 15, 16, 17}) { test_cases.emplace_back(new test_mul_mat(type_a, GGML_TYPE_F32, 64, n, 2048, {1, 1}, {1, 1})); }
+        for (int64_t k : {2304, 2560, 2816}) { test_cases.emplace_back(new test_mul_mat(type_a, GGML_TYPE_F32, 64, 12, k, {1, 1}, {1, 1})); }
+        for (int64_t m : {1, 15, 17, 4096}) { test_cases.emplace_back(new test_mul_mat(type_a, GGML_TYPE_F32, m, 12, 2048, {1, 1}, {1, 1})); }
         test_cases.emplace_back(new test_mul_mat(type_a, GGML_TYPE_F32, 33, 12, 2048, {2, 2}, {2, 3}));
         test_cases.emplace_back(new test_mul_mat_zero_edge(type_a, 33, 12, 2048));
     }
     test_cases.emplace_back(new test_mul_mat_zero_edge(GGML_TYPE_Q4_K, 34, 8, 2304));
-    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q4_K, GGML_TYPE_F32, 32, 12, 2048, {1, 1}, {1, 1}, {0, 1, 2, 3}, 2304, 1, false, 0, 0, 144));
-    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q4_K, GGML_TYPE_F32, 32, 12, 2048, {2, 1}, {1, 1}, {0, 1, 2, 3}, 0, 1, false, 40, 144, 144));
+    test_cases.emplace_back(new test_mul_mat_zero_edge(GGML_TYPE_Q4_K, 33, 24, 2304));
+    for (int64_t n : {18, 24, 31, 32, 33}) { test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q4_K, GGML_TYPE_F32, 64, n, 2048, {1, 1}, {1, 1})); }
+    for (int64_t m : {1, 15, 17, 4096}) { test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q4_K, GGML_TYPE_F32, m, 24, 2048, {1, 1}, {1, 1})); }
+    for (int64_t k : {2304, 2560, 2816}) {
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q4_K, GGML_TYPE_F32, 33, 24, k, {1, 1}, {1, 1}));
+        test_cases.emplace_back(new test_mul_mat_wmma_2cg_parity(1056, 24, k));
+    }
+    for (int64_t n : {12, 24}) {
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q4_K, GGML_TYPE_F32, 32, n, 2048, {1, 1}, {1, 1}, {0, 1, 2, 3}, 2304, 1, false, 0, 0, 144));
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q4_K, GGML_TYPE_F32, 32, n, 2048, {2, 1}, {1, 1}, {0, 1, 2, 3}, 0, 1, false, 40, 144, 144));
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q4_K, GGML_TYPE_F32, 64, n, 1792, {1, 1}, {1, 1}));
+    }
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q4_K, GGML_TYPE_F32, 33, 24, 2048, {2, 2}, {2, 3}));
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q6_K, GGML_TYPE_F32, 32, 12, 2048, {1, 1}, {1, 1}, {0, 1, 2, 3}, 2304, 1, false, 0, 0, 210));
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_IQ4_NL, GGML_TYPE_F32, 32, 12, 2048, {1, 1}, {1, 1}, {0, 1, 2, 3}, 2304, 1, false, 0, 0, 144));
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q5_K, GGML_TYPE_F32, 64, 8, 2048, {1, 1}, {1, 1}));
-    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q4_K, GGML_TYPE_F32, 64, 12, 1792, {1, 1}, {1, 1}));
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_IQ4_NL, GGML_TYPE_F32, 64, 12, 2080, {1, 1}, {1, 1}));
+    for (int64_t n : {17, 32}) { test_cases.emplace_back(new test_mul_mat_exact_batch(GGML_TYPE_Q4_K, 64, n, 2048)); }
     test_cases.emplace_back(new test_mul_mat_q4k_large_sum(1));
     test_cases.emplace_back(new test_mul_mat_q4k_large_sum(2));
+    test_cases.emplace_back(new test_mul_mat_q4k_large_sum(2, 24));
     for (int64_t k : {2048, 2304, 2560, 2816}) {
         test_cases.emplace_back(new test_mul_mat_wmma_wide_parity(34,  8, k));
         test_cases.emplace_back(new test_mul_mat_wmma_wide_parity(33, 16, k));
@@ -18816,6 +18860,12 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_mul_mat_wmma_wide_parity(17,  9, 2560));
     test_cases.emplace_back(new test_mul_mat_wmma_wide_parity(34,  8, 2048, 2304, 0));
     test_cases.emplace_back(new test_mul_mat_wmma_wide_parity(34,  4, 2048, 2052, 4));
+    for (int64_t n : {17, 18, 24, 31, 32}) { test_cases.emplace_back(new test_mul_mat_wmma_2cg_parity(1056, n, 2048)); }
+    test_cases.emplace_back(new test_mul_mat_wmma_2cg_parity(   1, 17, 2048, {1, 1}, {2, 1}));
+    test_cases.emplace_back(new test_mul_mat_wmma_2cg_parity(  15, 31, 2048, {1, 1}, {2, 1}));
+    test_cases.emplace_back(new test_mul_mat_wmma_2cg_parity(  17, 24, 2048, {2, 2}, {2, 3}));
+    test_cases.emplace_back(new test_mul_mat_wmma_2cg_parity(4096, 24, 2048));
+    test_cases.emplace_back(new test_mul_mat_wmma_2cg_parity(  33, 25, 2304, {1, 1}, {1, 1}, 2560, 144, 16));
 
     // m == 1, with n on both sides of MMVF_MAX_BATCH_SIZE (8): mmvf below, operand swap above
     for (int64_t n : {1, 7, 8, 9, 16, 127, 128, 511, 512}) {
