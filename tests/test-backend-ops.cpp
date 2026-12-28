@@ -8910,6 +8910,51 @@ struct test_mul_mat_q4k_large_sum : public test_mul_mat {
     }
 };
 
+static double wmma_parity_err(const float * a, const float * b, size_t len, bool strict_bits, double max_nmse) {
+    const size_t half = len / 2;
+    if (!strict_bits) { return nmse(a, b, len); }
+    if (nmse(a, b, half) > max_nmse) { return 1.0; }
+    double max_abs = 0.0;
+    for (size_t i = 0; i < half; ++i) {
+        if (memcmp(&a[i], &a[half + i], sizeof(float)) != 0) {
+            max_abs = std::max(max_abs, std::max(1e-30, std::abs((double) a[i] - (double) a[half + i])));
+        }
+    }
+    return max_abs;
+}
+
+// Compare 2D Q4_K load-ahead WMMA against ordinary WMMA (ne13 == 2): bit parity on gfx1151, CPU NMSE elsewhere.
+struct test_mul_mat_wmma_wide_parity : public test_case {
+    const int64_t m, n, k, k_vb;
+    const size_t offset_b;
+
+    test_mul_mat_wmma_wide_parity(int64_t m, int64_t n, int64_t k, int64_t k_vb = 0, size_t offset_b = 0)
+        : m(m), n(n), k(k), k_vb(k_vb), offset_b(offset_b) {}
+
+    std::string vars() override {
+        std::string s = VARS_TO_STR3(m, n, k) + ",wide_parity=1";
+        if (k_vb != 0 || offset_b != 0) { s += "," + VARS_TO_STR2(k_vb, offset_b); }
+        return s;
+    }
+    std::string op_desc(ggml_tensor * t) override { GGML_UNUSED(t); return ggml_op_name(GGML_OP_MUL_MAT); }
+    bool run_whole_graph() override { return true; }
+    bool strict_bits() const { return rocm_wmma_tier(eval_backend) == 2 && (k_vb == 0 || (k_vb % 4 == 0 && offset_b % 16 == 0)); }
+    double max_nmse_err() override { return strict_bits() ? 0.0 : 5e-4; }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * a = ggml_new_tensor_2d(ctx, GGML_TYPE_Q4_K, k, m);
+        ggml_tensor * b = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k_vb ? k_vb : k, n);
+        if (k_vb != 0) { b = ggml_view_2d(ctx, b, k, n, b->nb[1], (offset_b % 16 == 0 || rocm_wmma_tier(eval_backend) > 0) ? offset_b : 0); }
+        ggml_tensor * out_wide = ggml_mul_mat(ctx, a, b);
+        ggml_tensor * b_s2     = ggml_concat(ctx, b, b, 3);
+        ggml_tensor * out_s2   = ggml_mul_mat(ctx, a, b_s2);
+        ggml_tensor * out_base = ggml_view_2d(ctx, out_s2, m, n, out_s2->nb[1], 0);
+        return ggml_concat(ctx, out_wide, out_base, 1);
+    }
+
+    double err(const float * a, const float * b, size_t len) override { return wmma_parity_err(a, b, len, strict_bits(), 5e-4); }
+};
+
 struct test_attention_gate : public test_case {
     std::string op_desc(ggml_tensor *) override { return "ATTENTION_GATE"; }
     bool run_whole_graph() override { return true; }
@@ -18763,6 +18808,14 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_IQ4_NL, GGML_TYPE_F32, 64, 12, 2080, {1, 1}, {1, 1}));
     test_cases.emplace_back(new test_mul_mat_q4k_large_sum(1));
     test_cases.emplace_back(new test_mul_mat_q4k_large_sum(2));
+    for (int64_t k : {2048, 2304, 2560, 2816}) {
+        test_cases.emplace_back(new test_mul_mat_wmma_wide_parity(34,  8, k));
+        test_cases.emplace_back(new test_mul_mat_wmma_wide_parity(33, 16, k));
+    }
+    test_cases.emplace_back(new test_mul_mat_wmma_wide_parity(18,  4, 2048));
+    test_cases.emplace_back(new test_mul_mat_wmma_wide_parity(17,  9, 2560));
+    test_cases.emplace_back(new test_mul_mat_wmma_wide_parity(34,  8, 2048, 2304, 0));
+    test_cases.emplace_back(new test_mul_mat_wmma_wide_parity(34,  4, 2048, 2052, 4));
 
     // m == 1, with n on both sides of MMVF_MAX_BATCH_SIZE (8): mmvf below, operand swap above
     for (int64_t n : {1, 7, 8, 9, 16, 127, 128, 511, 512}) {
