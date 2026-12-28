@@ -48,10 +48,15 @@ void quantize_mmq_few_id_q8_1_cuda(
 
 // src1 of the few-row MMQ for RDNA3 WMMA, which multiplies 16 src1 columns and needs the same A and B data in both half-warps.
 // Per channel, 256 values and group of MMQ_FEW_WMMA_NCOLS columns:
-//   qs: int4[8][16][2], [s][m][k] holds the values [16k, 16k + 16) of sub-block s of column m, the A fragments of lanes m and m + 16.
-//   ds: int4[8][2][2], [s][h][k] holds d (D4, float) or (d, sum) (DS4, half2) of sub-block s of the columns 2v + h, v = 4k .. 4k + 3.
-static constexpr int MMQ_FEW_WMMA_NCOLS     = 16;
-static constexpr int MMQ_FEW_WMMA_Q8_1_INT4 = 8*16*2 + 8*2*2;
+//   qs:  int4[8][16][2], [s][m][k] holds the values [16k, 16k + 16) of sub-block s of column m, the A fragments of lanes m and m + 16.
+//   d:   int4[8][2][2], [s][h][k] holds float d of sub-block s of the columns 2v + h, v = 4k .. 4k + 3.
+//   sum: int4[8][2][2], (DS4 only) same layout, holds float d*sum(q) of sub-block s (avoids FP16 overflow of d*sum).
+static constexpr int MMQ_FEW_WMMA_NCOLS         = 16;
+static constexpr int MMQ_FEW_WMMA_Q8_1_INT4_D4  = 8*16*2 + 8*2*2;
+static constexpr int MMQ_FEW_WMMA_Q8_1_INT4_DS4 = 8*16*2 + 8*2*2*2;
+static constexpr __host__ __device__ int mmq_few_wmma_q8_1_int4(const mmq_q8_1_ds_layout ds_layout) {
+    return ds_layout == MMQ_Q8_1_DS_LAYOUT_D4 ? MMQ_FEW_WMMA_Q8_1_INT4_D4 : MMQ_FEW_WMMA_Q8_1_INT4_DS4;
+}
 
 void quantize_mmq_few_wmma_q8_1_cuda(
         const float * x, void * vy, mmq_q8_1_ds_layout ds_layout, int64_t ne00, int64_t s01, int64_t s02, int64_t s03,

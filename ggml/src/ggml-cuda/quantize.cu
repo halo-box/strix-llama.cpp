@@ -692,11 +692,10 @@ static __device__ __forceinline__ void quantize_mmq_few_store(const float4 xi, i
     if constexpr (wmma) {
         ((int *) yg)[(s*MMQ_FEW_WMMA_NCOLS + g)*8 + k/4] = *(const int *) &q;
         if (k == 0) {
-            int * ds = (int *) (yg + 8*MMQ_FEW_WMMA_NCOLS*2) + (s*2 + g % 2)*8 + g/2;
-            if constexpr (ds_layout == MMQ_Q8_1_DS_LAYOUT_D4) {
-                *(float *) ds = d;
-            } else {
-                *(half2 *) ds = make_half2(d, sum);
+            float * d_dst = (float *) (yg + 8*MMQ_FEW_WMMA_NCOLS*2) + (s*2 + g % 2)*8 + g/2;
+            *d_dst = d;
+            if constexpr (ds_layout != MMQ_Q8_1_DS_LAYOUT_D4) {
+                d_dst[8*MMQ_FEW_WMMA_NCOLS] = sum; // FP32 d*sum(q) avoids FP16 overflow (> 65504)
             }
         }
         return;
@@ -734,7 +733,8 @@ static __global__ void quantize_mmq_few_q8_1(
 
     if constexpr (wmma) {
         const int m = blockIdx.x % MMQ_FEW_WMMA_NCOLS; // column in group
-        int4 * yg = vy + ((blockIdx.z*(ne00/QK_K) + i0/QK_K)*(gridDim.x/MMQ_FEW_WMMA_NCOLS) + blockIdx.x/MMQ_FEW_WMMA_NCOLS)*MMQ_FEW_WMMA_Q8_1_INT4;
+        constexpr int unit_int4 = mmq_few_wmma_q8_1_int4(ds_layout);
+        int4 * yg = vy + ((blockIdx.z*(ne00/QK_K) + i0/QK_K)*(gridDim.x/MMQ_FEW_WMMA_NCOLS) + blockIdx.x/MMQ_FEW_WMMA_NCOLS)*unit_int4;
         quantize_mmq_few_store<ds_layout, true>(xi, yg, i0 % QK_K, m);
         return;
     }

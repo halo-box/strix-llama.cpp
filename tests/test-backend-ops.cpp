@@ -8865,6 +8865,51 @@ struct test_mul_mat_zero_edge : public test_mul_mat {
     }
 };
 
+// Regression test for FP16 sum overflow in Q4_K few-row WMMA (d * sum_q = 131072 > 65504); stimulus gated to WMMA routes.
+struct test_mul_mat_q4k_large_sum : public test_mul_mat {
+    test_mul_mat_q4k_large_sum(int64_t nr3, int64_t n = 4)
+        : test_mul_mat(GGML_TYPE_Q4_K, GGML_TYPE_F32, 64, n, 2048, {1, 1}, {1, nr3}) {}
+
+    std::string vars() override { return test_mul_mat::vars() + ",large_sum=1"; }
+    bool run_whole_graph() override { return true; }
+    bool active_wmma() const { const int t = rocm_wmma_tier(eval_backend); return n > 16 ? t == 2 : t >= 1; }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        test_mul_mat::initialize_tensors(ctx);
+        if (!active_wmma()) { return; }
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
+            if (std::string(t->name) == "a" && t->type == GGML_TYPE_Q4_K) {
+                std::vector<uint8_t> qa(ggml_nbytes(t), 0); // row 0 blk 0: d=0, dmin=1, scales[4]=1 -> first 32 weights = -1; rest 0
+                const ggml_fp16_t one = ggml_fp32_to_fp16(1.0f);
+                memcpy(qa.data() + 2, &one, sizeof(one));
+                qa[4 + 4] = 1;
+                ggml_backend_tensor_set(t, qa.data(), 0, qa.size());
+            } else if (std::string(t->name) == "b" && t->type == GGML_TYPE_F32) {
+                std::vector<float> fb(ggml_nelements(t), 0.0f); // col 0 (and col 16 when n>16) first 32 values = 4096 per sample
+                for (int64_t i3 = 0; i3 < t->ne[3]; ++i3) {
+                    float * base = fb.data() + i3*t->ne[0]*t->ne[1];
+                    std::fill_n(base, 32, 4096.0f);
+                    if (n > 16) { std::fill_n(base + 16*t->ne[0], 32, 4096.0f); }
+                }
+                ggml_backend_tensor_set(t, fb.data(), 0, ggml_nbytes(t));
+            }
+        }
+    }
+
+    double err(const float * a, const float * b, size_t len) override {
+        if (active_wmma()) {
+            auto bad_col = [&](size_t off) {
+                return !std::isfinite(a[off]) || std::abs(a[off] - (-131072.0f)) > 16.0f || a[off + 1] != 0.0f;
+            };
+            for (int64_t s = 0; s < nr[1]; ++s) {
+                const size_t base = (size_t) s*m*n;
+                if (bad_col(base) || (n > 16 && bad_col(base + 16*m))) { return 1.0; }
+            }
+        }
+        return test_mul_mat::err(a, b, len);
+    }
+};
+
 struct test_attention_gate : public test_case {
     std::string op_desc(ggml_tensor *) override { return "ATTENTION_GATE"; }
     bool run_whole_graph() override { return true; }
@@ -18716,6 +18761,8 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q5_K, GGML_TYPE_F32, 64, 8, 2048, {1, 1}, {1, 1}));
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q4_K, GGML_TYPE_F32, 64, 12, 1792, {1, 1}, {1, 1}));
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_IQ4_NL, GGML_TYPE_F32, 64, 12, 2080, {1, 1}, {1, 1}));
+    test_cases.emplace_back(new test_mul_mat_q4k_large_sum(1));
+    test_cases.emplace_back(new test_mul_mat_q4k_large_sum(2));
 
     // m == 1, with n on both sides of MMVF_MAX_BATCH_SIZE (8): mmvf below, operand swap above
     for (int64_t n : {1, 7, 8, 9, 16, 127, 128, 511, 512}) {

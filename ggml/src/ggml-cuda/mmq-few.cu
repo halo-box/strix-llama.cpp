@@ -748,10 +748,15 @@ using mmq_few_tile_c = tile<16, 16, int, DATA_LAYOUT_J_MAJOR>;
 // int32 per lane and WMMA, 4 on RDNA3 and 2 on RDNA4
 static constexpr int MMQ_FEW_WMMA_NE = mmq_few_tile_ab::ne;
 
+// The src1 int8 fragments of a lane for one sub-block, see quantize.cuh.
+struct mmq_few_wmma_y_qs {
+    int qs[2][MMQ_FEW_WMMA_NE]; // [hh] holds the values [16*hh, 16*hh + 16) of the WMMA
+};
+
 // The src1 fragments of a lane for one sub-block, see quantize.cuh.
 struct mmq_few_wmma_y {
-    int qs[2][MMQ_FEW_WMMA_NE]; // [hh] holds the values [16*hh, 16*hh + 16) of the WMMA
-    int ds[8];                  // d (D4) resp. (d, sum) (DS4) of the C columns, ds[v] of C.x[v]
+    int   qs[2][MMQ_FEW_WMMA_NE]; // [hh] holds the values [16*hh, 16*hh + 16) of the WMMA
+    float d[8];                   // d of the C columns, d[v] of C.x[v]
 };
 
 // The C registers of a lane, on RDNA3 the ones with v >= 4 hold only the columns >= 8.
@@ -762,55 +767,67 @@ static constexpr int mmq_few_wmma_nv() {
 
 // half: only the first 8 columns are used, the others are zero.
 template <bool half>
-static __device__ __forceinline__ mmq_few_wmma_y mmq_few_wmma_load_y(const int4 * y, const int s) {
+static __device__ __forceinline__ mmq_few_wmma_y_qs mmq_few_wmma_load_y_qs(const int4 * y, const int s) {
     const int m = threadIdx.x % 16;
     const int h = threadIdx.x / 16;
 
-    mmq_few_wmma_y yf;
+    mmq_few_wmma_y_qs yq;
     if constexpr (MMQ_FEW_WMMA_NE == 2) {
         // RDNA4: the lane holds the values [16*hh + 8*h, 16*hh + 8*h + 8) of column m.
         // The src1 quantize kernel zeroes the columns beyond ne1, a branch to skip the unused ones is more expensive than the loads.
         const int2 * y2 = (const int2 *) y;
         const int2 q0 = y2[(s*MMQ_FEW_WMMA_NCOLS + m)*4 + 0 + h];
         const int2 q1 = y2[(s*MMQ_FEW_WMMA_NCOLS + m)*4 + 2 + h];
-        yf.qs[0][0] = q0.x; yf.qs[0][1] = q0.y;
-        yf.qs[1][0] = q1.x; yf.qs[1][1] = q1.y;
+        yq.qs[0][0] = q0.x; yq.qs[0][1] = q0.y;
+        yq.qs[1][0] = q1.x; yq.qs[1][1] = q1.y;
     } else if (half && m >= MMQ_FEW_WMMA_NCOLS/2) {
-        yf.qs[0][0] = 0; yf.qs[0][1] = 0; yf.qs[0][2] = 0; yf.qs[0][3] = 0;
-        yf.qs[1][0] = 0; yf.qs[1][1] = 0; yf.qs[1][2] = 0; yf.qs[1][3] = 0;
+        yq.qs[0][0] = 0; yq.qs[0][1] = 0; yq.qs[0][2] = 0; yq.qs[0][3] = 0;
+        yq.qs[1][0] = 0; yq.qs[1][1] = 0; yq.qs[1][2] = 0; yq.qs[1][3] = 0;
     } else {
         const int4 q0 = y[(s*MMQ_FEW_WMMA_NCOLS + m)*2 + 0];
         const int4 q1 = y[(s*MMQ_FEW_WMMA_NCOLS + m)*2 + 1];
-        yf.qs[0][0] = q0.x; yf.qs[0][1] = q0.y; yf.qs[0][2] = q0.z; yf.qs[0][3] = q0.w;
-        yf.qs[1][0] = q1.x; yf.qs[1][1] = q1.y; yf.qs[1][2] = q1.z; yf.qs[1][3] = q1.w;
+        yq.qs[0][0] = q0.x; yq.qs[0][1] = q0.y; yq.qs[0][2] = q0.z; yq.qs[0][3] = q0.w;
+        yq.qs[1][0] = q1.x; yq.qs[1][1] = q1.y; yq.qs[1][2] = q1.z; yq.qs[1][3] = q1.w;
     }
+    return yq;
+}
 
+template <bool half>
+static __device__ __forceinline__ void mmq_few_wmma_load_f32(const int4 * ytab, const int s, float (&out)[8]) {
+    const int h = threadIdx.x / 16;
     if constexpr (MMQ_FEW_WMMA_NE == 2) {
         // RDNA4: C.x[v] is the column 8*h + v
-        const int4 d0 = y[8*MMQ_FEW_WMMA_NCOLS*2 + 4*s + 0 + h];
-        const int4 d1 = y[8*MMQ_FEW_WMMA_NCOLS*2 + 4*s + 2 + h];
-        yf.ds[0] = d0.x; yf.ds[1] = d1.x; yf.ds[2] = d0.y; yf.ds[3] = d1.y;
-        yf.ds[4] = d0.z; yf.ds[5] = d1.z; yf.ds[6] = d0.w; yf.ds[7] = d1.w;
+        const float4 s0 = *(const float4 *) &ytab[4*s + 0 + h];
+        const float4 s1 = *(const float4 *) &ytab[4*s + 2 + h];
+        out[0] = s0.x; out[1] = s1.x; out[2] = s0.y; out[3] = s1.y;
+        out[4] = s0.z; out[5] = s1.z; out[6] = s0.w; out[7] = s1.w;
     } else {
-        const int4 ds0 = y[8*MMQ_FEW_WMMA_NCOLS*2 + (s*2 + h)*2 + 0];
-        const int4 ds1 = half ? make_int4(0, 0, 0, 0) : y[8*MMQ_FEW_WMMA_NCOLS*2 + (s*2 + h)*2 + 1];
-        yf.ds[0] = ds0.x; yf.ds[1] = ds0.y; yf.ds[2] = ds0.z; yf.ds[3] = ds0.w;
-        yf.ds[4] = ds1.x; yf.ds[5] = ds1.y; yf.ds[6] = ds1.z; yf.ds[7] = ds1.w;
+        const float4 s0 = *(const float4 *) &ytab[(s*2 + h)*2 + 0];
+        const float4 s1 = half ? make_float4(0.0f, 0.0f, 0.0f, 0.0f) : *(const float4 *) &ytab[(s*2 + h)*2 + 1];
+        out[0] = s0.x; out[1] = s0.y; out[2] = s0.z; out[3] = s0.w;
+        out[4] = s1.x; out[5] = s1.y; out[6] = s1.z; out[7] = s1.w;
     }
+}
+
+template <bool half>
+static __device__ __forceinline__ mmq_few_wmma_y mmq_few_wmma_load_y(const int4 * y, const int s) {
+    const mmq_few_wmma_y_qs yq = mmq_few_wmma_load_y_qs<half>(y, s);
+    mmq_few_wmma_y yf;
+#pragma unroll
+    for (int hh = 0; hh < 2; ++hh) {
+#pragma unroll
+        for (int l = 0; l < MMQ_FEW_WMMA_NE; ++l) {
+            yf.qs[hh][l] = yq.qs[hh][l];
+        }
+    }
+    mmq_few_wmma_load_f32<half>(y + 8*MMQ_FEW_WMMA_NCOLS*2, s, yf.d);
     return yf;
 }
 
-template <mmq_q8_1_ds_layout ds_layout>
-static __device__ __forceinline__ float mmq_few_wmma_get_d(const mmq_few_wmma_y & yf, const int v) {
-    if constexpr (ds_layout == MMQ_Q8_1_DS_LAYOUT_D4) {
-        return __int_as_float(yf.ds[v]);
-    } else {
-        return __low2float(*(const half2 *) &yf.ds[v]);
-    }
-}
-
-static __device__ __forceinline__ float mmq_few_wmma_get_sum(const mmq_few_wmma_y & yf, const int v) {
-    return __high2float(*(const half2 *) &yf.ds[v]);
+template <bool half>
+static __device__ __forceinline__ void mmq_few_wmma_load_ds(const int4 * y, const int s, float (&yd)[8], float (&ys)[8]) {
+    mmq_few_wmma_load_f32<half>(y + 8*MMQ_FEW_WMMA_NCOLS*2,         s, yd);
+    mmq_few_wmma_load_f32<half>(y + 8*MMQ_FEW_WMMA_NCOLS*2 + 8*2*2, s, ys);
 }
 
 // n ints at the even byte offset o of the 4 byte aligned p, with whole 4 byte loads. In the unrolled decoders o is a constant.
@@ -890,14 +907,16 @@ static __device__ __forceinline__ void mmq_few_wmma_vec_dot_q45_K(const char * x
             const int   ls = (sc[s/4] >> (8*(s % 4))) & 0xFF;
             const float m  = (mn[s/4] >> (8*(s % 4))) & 0xFF;
 
-            const mmq_few_wmma_y yf = mmq_few_wmma_load_y<half>(y, s);
+            const mmq_few_wmma_y_qs yf = mmq_few_wmma_load_y_qs<half>(y, s);
+            float yd[8], ys[8];
+            mmq_few_wmma_load_ds<half>(y, s, yd, ys);
             mmq_few_tile_c C;
             mmq_few_wmma(C, yf.qs[0], b + i0 + 0);
             mmq_few_wmma(C, yf.qs[1], b + i0 + 4);
 #pragma unroll
             for (int v = 0; v < mmq_few_wmma_nv<half>(); ++v) {
-                sum_d[v] += mmq_few_wmma_get_d<MMQ_Q8_1_DS_LAYOUT_DS4>(yf, v) * float(C.x[v]*ls);
-                sum_m[v] += m * mmq_few_wmma_get_sum(yf, v);
+                sum_d[v] += yd[v] * float(C.x[v]*ls);
+                sum_m[v] += m * ys[v];
             }
         }
     }
@@ -944,7 +963,7 @@ static __device__ __forceinline__ void mmq_few_wmma_vec_dot_q6_K(const char * x,
             mmq_few_wmma(C_hi, yf.qs[1], b + i0 + 4);
 #pragma unroll
             for (int v = 0; v < mmq_few_wmma_nv<half>(); ++v) {
-                sum_d[v] += mmq_few_wmma_get_d<MMQ_Q8_1_DS_LAYOUT_D4>(yf, v) * float(C_lo.x[v]*sc_lo + C_hi.x[v]*sc_hi);
+                sum_d[v] += yf.d[v] * float(C_lo.x[v]*sc_lo + C_hi.x[v]*sc_hi);
             }
         }
     }
@@ -979,7 +998,7 @@ static __device__ __forceinline__ void mmq_few_wmma_vec_dot_iq4_nl(const char * 
         mmq_few_wmma(C, yf.qs[1], b + i0 + 4);
 #pragma unroll
         for (int v = 0; v < mmq_few_wmma_nv<half>(); ++v) {
-            sum[v] += d*mmq_few_wmma_get_d<MMQ_Q8_1_DS_LAYOUT_D4>(yf, v) * float(C.x[v]);
+            sum[v] += d*yf.d[v] * float(C.x[v]);
         }
     }
 }
@@ -1035,15 +1054,16 @@ static __global__ void mul_mat_q_few_wmma(
     const int sample_dst  = blockIdx.z;
     const int nchannels   = gridDim.y;
 
+    constexpr int y_unit_int4 = mmq_few_wmma_q8_1_int4(mmq_few_ds_layout(type));
     x   += int64_t(sample_dst/sample_ratio)*stride_sample_x + int64_t(channel_dst/channel_ratio)*stride_channel_x;
     dst += mmq_few_wmma_dst_offset(0, 0, channel_dst, sample_dst, stride_col_dst, stride_channel_dst, stride_sample_dst);
-    const int4 * GGML_CUDA_RESTRICT y = y_ptr + (int64_t(sample_dst)*nchannels + channel_dst)*nunits*MMQ_FEW_WMMA_Q8_1_INT4;
+    const int4 * GGML_CUDA_RESTRICT y = y_ptr + (int64_t(sample_dst)*nchannels + channel_dst)*nunits*y_unit_int4;
 
     const char * xr = x + int64_t(min(row0 + int(threadIdx.x) % 16, nrows_x - 1))*stride_row_x;
 
     float sum[8] = {0.0f};
     for (int iu = threadIdx.y; iu < nunits; iu += nwarps) {
-        mmq_few_wmma_vec_dot<type, half>(xr + int64_t(iu)*unit_size, y + int64_t(iu)*MMQ_FEW_WMMA_Q8_1_INT4, sum);
+        mmq_few_wmma_vec_dot<type, half>(xr + int64_t(iu)*unit_size, y + int64_t(iu)*y_unit_int4, sum);
     }
 
     // reduce the sums over the warps
@@ -1240,8 +1260,9 @@ static void ggml_cuda_mul_mat_q_few_wmma(ggml_backend_cuda_context & ctx, const 
 
     const int nunits = ne00 / QK_K;
 
-    ggml_cuda_pool_alloc<int4> src1_q(ctx.pool(), int64_t(ne12)*ne13*nunits*MMQ_FEW_WMMA_Q8_1_INT4);
-    quantize_mmq_few_wmma_q8_1_cuda((const float *) src1->data, src1_q.get(), mmq_few_ds_layout(src0->type), ne10, nb11/sizeof(float), nb12/sizeof(float), nb13/sizeof(float),
+    const mmq_q8_1_ds_layout ds_layout = mmq_few_ds_layout(src0->type);
+    ggml_cuda_pool_alloc<int4> src1_q(ctx.pool(), int64_t(ne12)*ne13*nunits*mmq_few_wmma_q8_1_int4(ds_layout));
+    quantize_mmq_few_wmma_q8_1_cuda((const float *) src1->data, src1_q.get(), ds_layout, ne10, nb11/sizeof(float), nb12/sizeof(float), nb13/sizeof(float),
         ne11, ne12, ne13, stream);
 
     switch (src0->type) {
