@@ -2692,10 +2692,11 @@ static void ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
         ggml_cuda_mul_mat_f(ctx, src0, src1, nullptr, dst);
         return;
     }
-    // from a per-type number of src1 columns up to 24, few-row MMQ is faster than MMVQ and MMQ
-    const bool use_mmq_few = ggml_cuda_should_use_mmq_few(src0, src1, nullptr, cc);
     // an exact batch must give every column the bits of n == 1, which MMVQ does up to its batch limit
     const bool    exact_batch = ggml_get_op_params_i32(dst, 1) == GGML_HINT_EXACT_BATCH && ne11 <= MMVQ_MAX_BATCH_SIZE;
+    // from a per-type number of src1 columns up to 16, few-row MMQ is faster than MMVQ and MMQ
+    const bool    use_mmq_few = !(exact_batch && (GGML_CUDA_CC_IS_RDNA3(cc) || GGML_CUDA_CC_IS_RDNA4(cc))) &&
+        ggml_cuda_should_use_mmq_few(src0, src1, nullptr, cc);
     const int64_t mmvq_ncols  = exact_batch ? 1 : ne11;
     if (!use_mmq_few && ggml_cuda_should_use_mmvq(src0->type, cc, mmvq_ncols, src0->ne[1], src0->ne[0])) {
         ggml_cuda_mul_mat_vec_q(ctx, src0, src1, nullptr, dst);
@@ -11058,8 +11059,16 @@ static void ggml_backend_cuda_set_weight_prefetch(ggml_backend_t backend, bool e
     ctx->weight_prefetch = enable;
 }
 
+static int ggml_backend_cuda_device_get_cc(ggml_backend_dev_t dev) {
+    const ggml_backend_cuda_device_context * ctx = (const ggml_backend_cuda_device_context *) dev->context;
+    return ggml_cuda_info().devices[ctx->device].cc;
+}
+
 static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, const char * name) {
     GGML_UNUSED(reg);
+    if (strcmp(name, "ggml_backend_cuda_device_get_cc") == 0) {
+        return (void *)ggml_backend_cuda_device_get_cc;
+    }
     if (strcmp(name, "ggml_backend_cuda_set_weight_prefetch") == 0) {
         return (void *)ggml_backend_cuda_set_weight_prefetch;
     }

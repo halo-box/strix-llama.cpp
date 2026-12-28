@@ -1443,6 +1443,7 @@ struct test_case {
 
     ggml_cgraph * gf = nullptr;
     ggml_cgraph * gb = nullptr;
+    ggml_backend_t eval_backend = nullptr;
 
     static const int sentinel_size = 1024;
 
@@ -1534,6 +1535,7 @@ struct test_case {
                        const char *   op_names_filter,
                        printer *      output_printer) {
         mode = MODE_TEST;
+        eval_backend = backend1;
 
         ggml_init_params params = {
             /* .mem_size = */ ggml_tensor_overhead()*128 + ggml_graph_overhead(),
@@ -8825,6 +8827,41 @@ struct test_mul_mat : public test_case {
     std::string op_desc(ggml_tensor * t) override {
         GGML_UNUSED(t);
         return ggml_op_name(GGML_OP_MUL_MAT);
+    }
+};
+
+// Returns 0 outside ROCm RDNA3/4 (or FORCE_CUBLAS), 1 on other RDNA3/4 GPUs, 2 on gfx1151.
+static int rocm_wmma_tier(ggml_backend_t backend) {
+    if (!backend || backend_has_feature(backend, "FORCE_CUBLAS")) { return 0; }
+    ggml_backend_dev_t dev = ggml_backend_get_device(backend);
+    ggml_backend_reg_t reg = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
+    if (!reg || strcmp(ggml_backend_reg_name(reg), "ROCm") != 0) { return 0; }
+    auto get_cc = (int (*)(ggml_backend_dev_t)) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_device_get_cc");
+    const int cc = get_cc ? get_cc(dev) : 0;
+    if (cc == 0x1000000 + 0x1151) { return 2; }
+    return ((cc >= 0x1000000 + 0x1100 && cc < 0x1000000 + 0x1170) || cc >= 0x1000000 + 0x1200) ? 1 : 0;
+}
+
+struct test_mul_mat_zero_edge : public test_mul_mat {
+    test_mul_mat_zero_edge(ggml_type type_a, int64_t m, int64_t n, int64_t k)
+        : test_mul_mat(type_a, GGML_TYPE_F32, m, n, k, {1, 1}, {1, 1}) {}
+
+    std::string vars() override { return test_mul_mat::vars() + ",zero_edge=1"; }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        test_mul_mat::initialize_tensors(ctx);
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
+            if (t->type == GGML_TYPE_F32 && t->ne[0] == k && t->ne[1] == n && std::string(t->name) == "b") {
+                std::vector<float> data(ggml_nelements(t));
+                ggml_backend_tensor_get(t, data.data(), 0, ggml_nbytes(t));
+                // column 0 all zero, column 1 sub-block 0 all zero
+                std::fill(data.begin(), data.begin() + k, 0.0f);
+                if (n > 1) {
+                    std::fill(data.begin() + k, data.begin() + k + 32, 0.0f);
+                }
+                ggml_backend_tensor_set(t, data.data(), 0, ggml_nbytes(t));
+            }
+        }
     }
 };
 
@@ -18656,6 +18693,29 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
             test_cases.emplace_back(new test_mul_mat_exact_batch(GGML_TYPE_Q8_0, m, n, k));
         }
     }
+
+    // few-row WMMA: column limits, K tails across 4 warps, M edges, views, broadcast batches, zero sub-blocks/columns, cutoffs
+    for (ggml_type type_a : {GGML_TYPE_Q4_K, GGML_TYPE_Q6_K, GGML_TYPE_IQ4_NL}) {
+        for (int64_t n : {3, 4, 8, 9, 15, 16, 17}) {
+            test_cases.emplace_back(new test_mul_mat(type_a, GGML_TYPE_F32, 64, n, 2048, {1, 1}, {1, 1}));
+        }
+        for (int64_t k : {2304, 2560, 2816}) {
+            test_cases.emplace_back(new test_mul_mat(type_a, GGML_TYPE_F32, 64, 12, k, {1, 1}, {1, 1}));
+        }
+        for (int64_t m : {1, 15, 17, 4096}) {
+            test_cases.emplace_back(new test_mul_mat(type_a, GGML_TYPE_F32, m, 12, 2048, {1, 1}, {1, 1}));
+        }
+        test_cases.emplace_back(new test_mul_mat(type_a, GGML_TYPE_F32, 33, 12, 2048, {2, 2}, {2, 3}));
+        test_cases.emplace_back(new test_mul_mat_zero_edge(type_a, 33, 12, 2048));
+    }
+    test_cases.emplace_back(new test_mul_mat_zero_edge(GGML_TYPE_Q4_K, 34, 8, 2304));
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q4_K, GGML_TYPE_F32, 32, 12, 2048, {1, 1}, {1, 1}, {0, 1, 2, 3}, 2304, 1, false, 0, 0, 144));
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q4_K, GGML_TYPE_F32, 32, 12, 2048, {2, 1}, {1, 1}, {0, 1, 2, 3}, 0, 1, false, 40, 144, 144));
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q6_K, GGML_TYPE_F32, 32, 12, 2048, {1, 1}, {1, 1}, {0, 1, 2, 3}, 2304, 1, false, 0, 0, 210));
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_IQ4_NL, GGML_TYPE_F32, 32, 12, 2048, {1, 1}, {1, 1}, {0, 1, 2, 3}, 2304, 1, false, 0, 0, 144));
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q5_K, GGML_TYPE_F32, 64, 8, 2048, {1, 1}, {1, 1}));
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q4_K, GGML_TYPE_F32, 64, 12, 1792, {1, 1}, {1, 1}));
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_IQ4_NL, GGML_TYPE_F32, 64, 12, 2080, {1, 1}, {1, 1}));
 
     // m == 1, with n on both sides of MMVF_MAX_BATCH_SIZE (8): mmvf below, operand swap above
     for (int64_t n : {1, 7, 8, 9, 16, 127, 128, 511, 512}) {
