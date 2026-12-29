@@ -4051,10 +4051,31 @@ struct g2_packed_record {
 // GLU R2 layout record (same lifetime rules as g_r2_packed): Q4_K / Q6_K expert tensors rewritten in place to G2 / G6
 static std::map<const char *, g2_packed_record> g_g2_packed;
 static std::set<const char *> g_g2_failed;
+struct q4k_tile_record {
+    size_t bytes;
+    int    M;
+    int    K;
+    int    device;
+    std::string name;
+};
+static std::map<const char *, q4k_tile_record> g_q4k_tile_packed;
+static std::set<const char *> g_q4k_tile_banned;
+static std::atomic<int> g_q4k_tile_count{0};
 static std::atomic<int> g_r2_records_count{0};
 static std::atomic<uint64_t> g_repack_epoch{0};
+static std::atomic<uint64_t> g_q4k_tile_verify_counters[5]{{0}, {0}, {0}, {0}, {0}}; // 0=pack_mm, 1=pack_rep, 2=pack_rb, 3=rest_mm, 4=rest_rep
+#ifdef GGML_CUDA_Q4K_TILE_TEST_HOOKS
+// Test-only fault injector state: 0=off, 1=pack dst, 2=restore dst, 3=pack stage, 4=restore stage, 5=pack fail + rollback dst
+static std::atomic<int>    g_q4k_tile_fault_mode{0};
+static std::atomic<size_t> g_q4k_tile_fault_off{0};
+static std::atomic<size_t> g_q4k_tile_fault_bytes{0};
+static std::atomic<int>    g_q4k_tile_fault_rem{0};
+#endif
+
 static void mmb_update_record_counts() {
-    const size_t total = g_r2_packed.size() + g_r2_failed.size() +
+    g_q4k_tile_count.store((int) g_q4k_tile_packed.size(), std::memory_order_release);
+    const size_t total = g_q4k_tile_packed.size() + g_q4k_tile_banned.size() +
+                         g_r2_packed.size() + g_r2_failed.size() +
                          g_g2_packed.size() + g_g2_failed.size();
     g_r2_records_count.store((int) total, std::memory_order_release);
 }
@@ -4095,6 +4116,162 @@ static void mmb_set_erase_range(std::set<const char *> & s, const char * lo, con
     while (it != s.end() && *it < hi) it = s.erase(it);
 }
 
+__global__ void mmb_q4k_tile_check_kernel(const uint8_t * __restrict__ W, const size_t n, int * __restrict__ bad) {
+    const size_t stride = (size_t) gridDim.x * blockDim.x;
+    for (size_t i = (size_t) blockIdx.x * blockDim.x + threadIdx.x; i < n; i += stride) {
+        const uint4 h = *(const uint4 *) (W + i * 144);
+        const float d  = (float) __builtin_bit_cast(_Float16, (uint16_t) (h.x & 0xffffu));
+        const float dm = (float) __builtin_bit_cast(_Float16, (uint16_t) (h.x >> 16));
+        bool ok = isfinite(d) && isfinite(dm);
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            uint32_t sc, mn; g2_scmn(h, j, sc, mn);
+            const float sh = (float) (_Float16) (d * (float) sc);
+            const float bh = (float) (_Float16) (-dm * (float) mn);
+            ok = ok && fabsf(sh * 262144.0f) <= 65504.0f && isfinite(bh);
+        }
+        if (!ok) atomicOr(bad, 1);
+    }
+}
+
+__global__ void mmb_q4k_tile_unpack_tiles_kernel(const uint8_t * __restrict__ R, uint8_t * __restrict__ W, const size_t n, const int NSB) {
+    const size_t i = (size_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    const int row = (int) (i / NSB), s = (int) (i % NSB);
+    const uint8_t * src = R + ((size_t) (row / 16) * NSB + s) * G2_TILE + (row % 16) * 16;
+    uint4 * dst = (uint4 *) (W + i * 144);
+    dst[0] = *(const uint4 *) src;
+#pragma unroll
+    for (int c = 0; c < 8; ++c) {
+        const uint4 q = *(const uint4 *) (src + 256 + c * 256);
+        dst[1 + c] = make_uint4(__builtin_amdgcn_perm(q.x, q.x, 0x03010200u), __builtin_amdgcn_perm(q.y, q.y, 0x03010200u),
+                                __builtin_amdgcn_perm(q.z, q.z, 0x03010200u), __builtin_amdgcn_perm(q.w, q.w, 0x03010200u));
+    }
+}
+
+// Verify every byte of a chunk between canonical Q4_K (q4k) and the tile-repacked layout (tiled); counts matching
+// 144-byte blocks into *good so the check passes only when all n blocks match.
+__global__ void mmb_q4k_tile_verify_kernel(const uint8_t * __restrict__ q4k, const uint8_t * __restrict__ tiled,
+        const size_t n, const int NSB, unsigned int * __restrict__ good) {
+    const size_t stride = (size_t) gridDim.x * blockDim.x;
+    unsigned int local_good = 0;
+    for (size_t i = (size_t) blockIdx.x * blockDim.x + threadIdx.x; i < n; i += stride) {
+        const int row = (int) (i / NSB), s = (int) (i % NSB);
+        const uint4 * src = (const uint4 *) (q4k + i * 144);
+        const uint8_t * gdst = tiled + ((size_t) (row / 16) * NSB + s) * G2_TILE + (row % 16) * 16;
+        const uint4 h0 = src[0];
+        const uint4 h1 = *(const uint4 *) gdst;
+        uint32_t diff = (h0.x ^ h1.x) | (h0.y ^ h1.y) | (h0.z ^ h1.z) | (h0.w ^ h1.w);
+#pragma unroll
+        for (int c = 0; c < 8; ++c) {
+            const uint4 q = src[1 + c];
+            const uint4 p = make_uint4(__builtin_amdgcn_perm(q.x, q.x, 0x03010200u), __builtin_amdgcn_perm(q.y, q.y, 0x03010200u),
+                                       __builtin_amdgcn_perm(q.z, q.z, 0x03010200u), __builtin_amdgcn_perm(q.w, q.w, 0x03010200u));
+            const uint4 g = *(const uint4 *) (gdst + 256 + c * 256);
+            diff |= (p.x ^ g.x) | (p.y ^ g.y) | (p.z ^ g.z) | (p.w ^ g.w);
+        }
+        if (diff == 0) ++local_good;
+    }
+    __shared__ unsigned int s_good[256];
+    s_good[threadIdx.x] = local_good;
+    __syncthreads();
+    for (unsigned int off = 128; off > 0; off >>= 1) {
+        if (threadIdx.x < off) s_good[threadIdx.x] += s_good[threadIdx.x + off];
+        __syncthreads();
+    }
+    if (threadIdx.x == 0 && s_good[0] != 0) atomicAdd(good, s_good[0]);
+}
+
+// Verify byte equality of two aligned 144-byte-block buffers (canonical or tile-repacked); counts matching blocks into *good.
+__global__ void mmb_q4k_tile_cmp_kernel(const uint8_t * __restrict__ a, const uint8_t * __restrict__ b,
+        const size_t n, unsigned int * __restrict__ good) {
+    const size_t stride = (size_t) gridDim.x * blockDim.x;
+    unsigned int local_good = 0;
+    for (size_t i = (size_t) blockIdx.x * blockDim.x + threadIdx.x; i < n; i += stride) {
+        const uint4 * pa = (const uint4 *) (a + i * 144);
+        const uint4 * pb = (const uint4 *) (b + i * 144);
+        uint32_t diff = 0;
+#pragma unroll
+        for (int j = 0; j < 9; ++j) {
+            const uint4 va = pa[j];
+            const uint4 vb = pb[j];
+            diff |= (va.x ^ vb.x) | (va.y ^ vb.y) | (va.z ^ vb.z) | (va.w ^ vb.w);
+        }
+        if (diff == 0) ++local_good;
+    }
+    __shared__ unsigned int s_good[256];
+    s_good[threadIdx.x] = local_good;
+    __syncthreads();
+    for (unsigned int off = 128; off > 0; off >>= 1) {
+        if (threadIdx.x < off) s_good[threadIdx.x] += s_good[threadIdx.x + off];
+        __syncthreads();
+    }
+    if (threadIdx.x == 0 && s_good[0] != 0) atomicAdd(good, s_good[0]);
+}
+
+#ifdef GGML_CUDA_Q4K_TILE_TEST_HOOKS
+// Test-only fault injector compiled only when GGML_CUDA_Q4K_TILE_FAULT_INJECT is enabled.
+__global__ void mmb_q4k_tile_corrupt_kernel(uint8_t * __restrict__ buf, const size_t off, const size_t nbytes) {
+    const size_t i = (size_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < nbytes) buf[off + i] ^= 0xffu;
+}
+#endif
+
+static void q4k_tile_maybe_inject_fault(const int mode, uint8_t * chunk_dst, const size_t chunk_lo,
+        const size_t chunk_bytes, cudaStream_t stream) {
+#ifdef GGML_CUDA_Q4K_TILE_TEST_HOOKS
+    const int cur = g_q4k_tile_fault_mode.load(std::memory_order_relaxed);
+    const bool match = (cur == mode) || (cur == 5 && (mode == 1 || mode == 5));
+    if (!match) return;
+    const size_t foff = g_q4k_tile_fault_off.load(std::memory_order_relaxed);
+    const size_t flen = g_q4k_tile_fault_bytes.load(std::memory_order_relaxed);
+    if (flen == 0 || foff < chunk_lo || foff >= chunk_lo + chunk_bytes) return;
+    int rem = g_q4k_tile_fault_rem.load(std::memory_order_relaxed);
+    if (cur == 5) {
+        if (mode == 1 && rem <= 1) return;
+        if (mode == 5 && rem != 1) return;
+    }
+    while (rem > 0 && !g_q4k_tile_fault_rem.compare_exchange_weak(rem, rem - 1, std::memory_order_relaxed)) {}
+    if (rem <= 0) return;
+    const size_t local_off = foff - chunk_lo;
+    const size_t len = std::min(flen, chunk_bytes - local_off);
+    mmb_q4k_tile_corrupt_kernel<<<(unsigned) ((len + 255) / 256), 256, 0, stream>>>(chunk_dst, local_off, len);
+    CUDA_CHECK(cudaGetLastError());
+#else
+    GGML_UNUSED(mode); GGML_UNUSED(chunk_dst); GGML_UNUSED(chunk_lo); GGML_UNUSED(chunk_bytes); GGML_UNUSED(stream);
+#endif
+}
+
+// Copy chunk_bytes from src to dst and verify byte equality against the intact src (up to 3 attempts).
+// A concurrent GPU workload can very rarely corrupt a load; checking the staging/rollback copy before proceeding
+// ensures a corrupted copy is never propagated into the weight.
+static bool q4k_tile_copy_and_verify_chunk(uint8_t * dst, const uint8_t * src, const size_t chunk_lo,
+        const size_t chunk_bytes, const size_t nb, unsigned int * good_dev, cudaStream_t stream,
+        const int fault_mode, const int mm_idx, const int rep_idx,
+        int & tensor_mismatches, int & tensor_retries) {
+    GGML_ASSERT(nb <= UINT_MAX);
+    const unsigned vblocks = (unsigned) std::min<size_t>((nb + 255) / 256, 65535);
+    for (int attempt = 0; attempt < 3; ++attempt) {
+        CUDA_CHECK(cudaMemcpyAsync(dst, src, chunk_bytes, cudaMemcpyDeviceToDevice, stream));
+        q4k_tile_maybe_inject_fault(fault_mode, dst, chunk_lo, chunk_bytes, stream);
+        CUDA_CHECK(cudaMemsetAsync(good_dev, 0, sizeof(unsigned int), stream));
+        mmb_q4k_tile_cmp_kernel<<<vblocks, 256, 0, stream>>>(src, dst, nb, good_dev);
+        CUDA_CHECK(cudaGetLastError());
+        unsigned int hgood = 0;
+        CUDA_CHECK(cudaMemcpyAsync(&hgood, good_dev, sizeof(unsigned int), cudaMemcpyDeviceToHost, stream));
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+        GGML_ASSERT(hgood <= nb);
+        if (hgood == nb) {
+            if (attempt > 0) g_q4k_tile_verify_counters[rep_idx].fetch_add(1, std::memory_order_relaxed);
+            return true;
+        }
+        g_q4k_tile_verify_counters[mm_idx].fetch_add(1, std::memory_order_relaxed);
+        tensor_mismatches += (int) (nb - hgood);
+        tensor_retries++;
+    }
+    return false;
+}
+
 static void mmb_host_unpack_q4k_tiles(const uint8_t * tiled_src, uint8_t * q4k_dst, const int nt, const int NSB) {
     auto unswap = [](const uint8_t * b, const int i) { return b[(i & ~3) | ((i & 3) == 1 ? 2 : (i & 3) == 2 ? 1 : (i & 3))]; };
     const int nrows = nt * 16;
@@ -4111,6 +4288,86 @@ static void mmb_host_unpack_q4k_tiles(const uint8_t * tiled_src, uint8_t * q4k_d
             }
         }
     }
+}
+
+static void q4k_tile_restore_tiles_verified(char * base, const int ntiles, const int NSB, const int device, const char * name) {
+    if (ntiles <= 0) return;
+    ggml_cuda_set_device(device);
+    CUDA_CHECK(cudaDeviceSynchronize());
+    const size_t tile_bytes = (size_t) NSB * G2_TILE;
+    int G = std::max(1, std::min(ntiles, (int) ((4u << 20) / tile_bytes)));
+    uint8_t * tmp = nullptr;
+    if (cudaMalloc((void **) &tmp, (size_t) G * tile_bytes + sizeof(unsigned int)) != cudaSuccess) {
+        (void) cudaGetLastError();
+        G = 1;
+        CUDA_CHECK(cudaMalloc((void **) &tmp, tile_bytes + sizeof(unsigned int)));
+    }
+    unsigned int * good_dev = (unsigned int *) (tmp + (size_t) G * tile_bytes);
+    int tensor_mismatches = 0;
+    int tensor_retries = 0;
+    bool used_host_fallback = false;
+    for (int t0 = 0; t0 < ntiles; t0 += G) {
+        const int nt = std::min(G, ntiles - t0);
+        const size_t chunk_lo = (size_t) t0 * tile_bytes;
+        const size_t chunk_bytes = (size_t) nt * tile_bytes;
+        uint8_t * dst = (uint8_t *) base + chunk_lo;
+        const size_t nb = (size_t) nt * 16 * NSB;
+        GGML_ASSERT(nb <= UINT_MAX);
+        // Verify the staging copy against the intact packed weight before overwriting dst.
+        if (!q4k_tile_copy_and_verify_chunk(tmp, dst, chunk_lo, chunk_bytes, nb, good_dev, cudaStreamPerThread,
+                4, 3, 4, tensor_mismatches, tensor_retries)) {
+            CUDA_CHECK(cudaFree(tmp));
+            GGML_ABORT("mmb_q4k_tile: staging copy before restore of %s failed verification after 3 attempts",
+                       (name && name[0]) ? name : "<unnamed>");
+        }
+        const unsigned vblocks = (unsigned) std::min<size_t>((nb + 255) / 256, 65535);
+        unsigned int hgood = 0;
+        for (int attempt = 0; attempt < 3; ++attempt) {
+            mmb_q4k_tile_unpack_tiles_kernel<<<(unsigned) ((nb + 255) / 256), 256, 0, cudaStreamPerThread>>>(tmp, dst, nb, NSB);
+            CUDA_CHECK(cudaGetLastError());
+            q4k_tile_maybe_inject_fault(2, dst, chunk_lo, chunk_bytes, cudaStreamPerThread);
+            CUDA_CHECK(cudaMemsetAsync(good_dev, 0, sizeof(unsigned int), cudaStreamPerThread));
+            mmb_q4k_tile_verify_kernel<<<vblocks, 256, 0, cudaStreamPerThread>>>(dst, tmp, nb, NSB, good_dev);
+            CUDA_CHECK(cudaGetLastError());
+            CUDA_CHECK(cudaMemcpyAsync(&hgood, good_dev, sizeof(unsigned int), cudaMemcpyDeviceToHost, cudaStreamPerThread));
+            CUDA_CHECK(cudaStreamSynchronize(cudaStreamPerThread));
+            GGML_ASSERT(hgood <= nb);
+            if (hgood == nb) {
+                if (attempt > 0) g_q4k_tile_verify_counters[4].fetch_add(1, std::memory_order_relaxed);
+                break;
+            }
+            g_q4k_tile_verify_counters[3].fetch_add(1, std::memory_order_relaxed);
+            tensor_mismatches += (int) (nb - hgood);
+            tensor_retries++;
+        }
+        if (hgood != nb) {
+            // A concurrent GPU workload can very rarely corrupt a load; if 3 GPU unpack tries fail while tmp still
+            // holds the verified tile-repacked chunk, convert deterministically on the host and re-verify.
+            std::vector<uint8_t> h_tiled(chunk_bytes), h_q4k(chunk_bytes);
+            CUDA_CHECK(cudaMemcpyAsync(h_tiled.data(), tmp, chunk_bytes, cudaMemcpyDeviceToHost, cudaStreamPerThread));
+            CUDA_CHECK(cudaStreamSynchronize(cudaStreamPerThread));
+            mmb_host_unpack_q4k_tiles(h_tiled.data(), h_q4k.data(), nt, NSB);
+            CUDA_CHECK(cudaMemcpyAsync(dst, h_q4k.data(), chunk_bytes, cudaMemcpyHostToDevice, cudaStreamPerThread));
+            CUDA_CHECK(cudaMemsetAsync(good_dev, 0, sizeof(unsigned int), cudaStreamPerThread));
+            mmb_q4k_tile_verify_kernel<<<vblocks, 256, 0, cudaStreamPerThread>>>(dst, tmp, nb, NSB, good_dev);
+            CUDA_CHECK(cudaGetLastError());
+            CUDA_CHECK(cudaMemcpyAsync(&hgood, good_dev, sizeof(unsigned int), cudaMemcpyDeviceToHost, cudaStreamPerThread));
+            CUDA_CHECK(cudaStreamSynchronize(cudaStreamPerThread));
+            GGML_ASSERT(hgood == nb);
+            g_q4k_tile_verify_counters[4].fetch_add(1, std::memory_order_relaxed);
+            used_host_fallback = true;
+        }
+    }
+    CUDA_CHECK(cudaFree(tmp));
+    if (tensor_mismatches > 0) {
+        GGML_LOG_WARN("mmb_q4k_tile: restore of %s caught %d block mismatch(es) across %d retry(s); recovered%s\n",
+                      (name && name[0]) ? name : "<unnamed>", tensor_mismatches, tensor_retries,
+                      used_host_fallback ? " via host fallback" : " via retry");
+    }
+}
+
+static void q4k_tile_restore_device_bytes(char * base, const q4k_tile_record & rec) {
+    q4k_tile_restore_tiles_verified(base, rec.M / 16, rec.K / 256, rec.device, rec.name.c_str());
 }
 
 static bool mmb_g2_eligible(const ggml_tensor * w) {
@@ -4147,6 +4404,38 @@ void ggml_cuda_mmb_r2_forget_locked(const void * base, const size_t size) {
     const char * lo = (const char *) base, * hi = lo + size;
     bool changed = mmb_dq_forget(base, size);   // dense R2 records share the buffer hooks
     {
+        std::vector<std::pair<const char *, q4k_tile_record>> partial;
+        std::vector<const char *> full;
+        {
+            std::lock_guard<std::mutex> lock(g_r2_mutex);
+            mmb_range_for_each_overlap(g_q4k_tile_packed, lo, hi, [](const q4k_tile_record & r) { return r.bytes; },
+                [&](const std::pair<const char * const, q4k_tile_record> & p) {
+                    if (p.first < lo || p.first + p.second.bytes > hi) {
+                        partial.push_back(p);
+                    } else {
+                        full.push_back(p.first);
+                    }
+                });
+        }
+        // Restore partially overwritten tensors before dropping their records so no reader observes half-packed bytes.
+        for (const auto & p : partial) {
+            q4k_tile_restore_device_bytes(const_cast<char *>(p.first), p.second);
+        }
+        {
+            std::lock_guard<std::mutex> lock(g_r2_mutex);
+            for (const auto & p : partial) {
+                g_q4k_tile_packed.erase(p.first);
+                changed = true;
+            }
+            for (const char * k : full) {
+                g_q4k_tile_packed.erase(k);
+                changed = true;
+            }
+            mmb_set_erase_range(g_q4k_tile_banned, lo, hi);
+            mmb_update_record_counts();
+        }
+    }
+    {
         std::lock_guard<std::mutex> lock(g_r2_mutex);
         auto forget_routed = [&](auto & packed, auto get_bytes, const char * label) {
             auto it = packed.lower_bound(lo);
@@ -4178,7 +4467,9 @@ bool ggml_cuda_mmb_range_has_record_locked(const void * base, const size_t size)
     if (g_r2_records_count.load(std::memory_order_acquire) == 0) return false;
     const char * lo = (const char *) base, * hi = lo + size;
     std::lock_guard<std::mutex> lock(g_r2_mutex);
-    return mmb_range_overlaps_map(g_r2_packed, lo, hi, [](size_t b) { return b; }) ||
+    return mmb_range_overlaps_map(g_q4k_tile_packed, lo, hi, [](const q4k_tile_record & r) { return r.bytes; }) ||
+           mmb_set_has_in_range(g_q4k_tile_banned, lo, hi) ||
+           mmb_range_overlaps_map(g_r2_packed, lo, hi, [](size_t b) { return b; }) ||
            mmb_range_overlaps_map(g_g2_packed, lo, hi, [](const g2_packed_record & r) { return r.bytes; }) ||
            mmb_set_has_in_range(g_r2_failed, lo, hi) ||
            mmb_set_has_in_range(g_g2_failed, lo, hi);
@@ -4208,10 +4499,19 @@ bool ggml_cuda_mmb_g2_read(const ggml_tensor * t, void * data, const size_t offs
     {
         std::lock_guard<std::mutex> lock(g_r2_mutex);
         const char * key = (const char *) t->data;
-        auto it = g_g2_packed.find(key);
-        if (it != g_g2_packed.end()) {
-            rec = it->second;
-            found = true;
+        if (t->type == GGML_TYPE_Q4_K) {
+            auto it = g_q4k_tile_packed.find(key);
+            if (it != g_q4k_tile_packed.end()) {
+                rec = g2_packed_record{it->second.bytes, it->second.M, it->second.K, 1, false};
+                found = true;
+            }
+        }
+        if (!found) {
+            auto it = g_g2_packed.find(key);
+            if (it != g_g2_packed.end()) {
+                rec = it->second;
+                found = true;
+            }
         }
     }
     if (!found) return false;
@@ -4268,6 +4568,7 @@ const char * ggml_cuda_mmb_r2_layout(const void * base, const size_t size) {
     const char * lo = (const char *) base, * hi = lo + size;
     if (mmb_range_overlaps_map(g_r2_packed, lo, hi, [](size_t b) { return b; })) return "down R2";
     if (mmb_range_overlaps_map(g_g2_packed, lo, hi, [](const g2_packed_record & r) { return r.bytes; })) return "GLU R2";
+    if (mmb_range_overlaps_map(g_q4k_tile_packed, lo, hi, [](const q4k_tile_record & r) { return r.bytes; })) return "tile-repacked Q4_K";
     return nullptr;
 }
 
@@ -4421,6 +4722,8 @@ void ggml_cuda_mmb_glu_r2_prepare(ggml_backend_cuda_context & ctx, const ggml_te
         const size_t bytes = (size_t) gw->ne[2] * gw->nb[2];
         if (g_g2_failed.count(kg) || g_g2_failed.count(ku)) return;
         if (g_g2_packed.count(kg) && g_g2_packed.count(ku)) return;
+        if (mmb_range_overlaps_map(g_q4k_tile_packed, kg, kg + bytes, [](const q4k_tile_record & r) { return r.bytes; }) ||
+            mmb_range_overlaps_map(g_q4k_tile_packed, ku, ku + bytes, [](const q4k_tile_record & r) { return r.bytes; })) return;
         GGML_ASSERT(!g_g2_packed.count(kg) && !g_g2_packed.count(ku));   // a pair is packed together
     }
     mmb_g2_repack(ctx, {gw, uw});
@@ -4440,6 +4743,7 @@ void ggml_cuda_mmb_down_g2_prepare(ggml_backend_cuda_context & ctx, const ggml_t
         const char * k = (const char *) w->data;
         const size_t bytes = (size_t) w->ne[2] * w->nb[2];
         if (g_g2_failed.count(k) || g_g2_packed.count(k)) return;
+        if (mmb_range_overlaps_map(g_q4k_tile_packed, k, k + bytes, [](const q4k_tile_record & r) { return r.bytes; })) return;
     }
     mmb_g2_repack(ctx, {w});
 }
@@ -4822,6 +5126,252 @@ void ggml_cuda_mmb_dense_r2_prepare(ggml_backend_cuda_context & ctx, const ggml_
     g_repack_epoch.fetch_add(1, std::memory_order_acq_rel);
 }
 
+// ---------------------------------------------------------------------------------------------------------------------
+// Tile-repacked Q4_K: aligned 2D Q4_K weights repacked in place on RDNA 3.5 using the same 144-byte tile layout
+// as the routed MoE path (G2_TILE / mmb_g2_repack_kernel).
+// 1-2 rows: column-scaled F16 GEMV (wave32 v_dot2_f32_f16, 512 B coalesced loads, grouped Q/K/V and fused SwiGLU/GeGLU).
+// 3-511 rows: column-scaled F16 LDS-buffered WMMA (lds256, split-K when M/256 < 40 and N <= 32, fused SwiGLU/GeGLU for
+// N >= 33). 512+ rows: chunked in pieces of 512 rows.
+namespace {
+
+constexpr int64_t Q4K_TILE_MAX_K = 262144;  // 1 tile = 9*K <= 2.25 MiB (fits 4 MiB staging cap), NSB <= 1024
+constexpr int64_t Q4K_TILE_MAX_M = 4194304; // M/128 <= 32768 <= 65535 grid.y limit; 4-seg GEMV threads < 2^28
+
+static bool q4k_tile_env_enabled() {
+    static const bool on = [] {
+        const char * env = getenv("GGML_CUDA_DISABLE_Q4K_TILE");
+        return env == nullptr || atoi(env) == 0;
+    }();
+    return on;
+}
+
+static bool q4k_tile_shape_eligible_impl(const ggml_tensor * w) {
+    if (!w || w->type != GGML_TYPE_Q4_K || w->op != GGML_OP_NONE || w->view_src != nullptr) return false;
+    if (strstr(w->name, "token_embd") != nullptr || strcmp(w->name, "output.weight") == 0) return false;
+    if (!ggml_is_contiguous(w) || w->ne[2] != 1 || w->ne[3] != 1) return false;
+    const int64_t K = w->ne[0], M = w->ne[1];
+    if (K < 256 || K % 256 != 0 || K > Q4K_TILE_MAX_K) return false;
+    if (M < 256 || M % 256 != 0 || M > Q4K_TILE_MAX_M) return false;
+    return w->nb[0] == 144 && w->nb[1] == (size_t) (K / 256) * 144;
+}
+
+static bool q4k_tile_eligible(const ggml_tensor * w) {
+    if (!q4k_tile_shape_eligible_impl(w) || !w->data || !w->buffer) return false;
+    if ((((uintptr_t) w->data) & 15u) != 0) return false;
+    return ggml_backend_buffer_get_usage(w->buffer) == GGML_BACKEND_BUFFER_USAGE_WEIGHTS;
+}
+
+} // namespace
+
+std::shared_mutex & ggml_cuda_mmb_repack_mutex() {
+    return g_repack_rwlock;
+}
+
 uint64_t ggml_cuda_mmb_repack_epoch() {
     return g_repack_epoch.load(std::memory_order_acquire);
 }
+
+bool ggml_cuda_mmb_q4k_tile_enabled(const ggml_backend_cuda_context & ctx) {
+    return ctx.q4k_tile_opt_in && q4k_tile_env_enabled() &&
+           GGML_CUDA_CC_IS_RDNA3_5(ggml_cuda_info().devices[ctx.device].cc);
+}
+
+bool ggml_cuda_mmb_q4k_tile_shape_eligible(const ggml_tensor * w) {
+    return q4k_tile_shape_eligible_impl(w);
+}
+
+bool ggml_cuda_mmb_q4k_tile_packed(const ggml_tensor * w) {
+    if (g_q4k_tile_count.load(std::memory_order_acquire) == 0 || !w || w->type != GGML_TYPE_Q4_K || !w->data) return false;
+    std::lock_guard<std::mutex> lock(g_r2_mutex);
+    return g_q4k_tile_packed.count((const char *) w->data) > 0;
+}
+
+bool ggml_cuda_mmb_q4k_tile_any_packed() {
+    return g_q4k_tile_count.load(std::memory_order_acquire) > 0;
+}
+
+bool ggml_cuda_mmb_q4k_tile_overlaps_range(const void * base, const size_t size) {
+    if (!base || size == 0 || g_q4k_tile_count.load(std::memory_order_acquire) == 0) return false;
+    std::lock_guard<std::mutex> lock(g_r2_mutex);
+    const char * lo = (const char *) base, * hi = lo + size;
+    return mmb_range_overlaps_map(g_q4k_tile_packed, lo, hi, [](const q4k_tile_record & r) { return r.bytes; });
+}
+
+uint64_t ggml_cuda_mmb_q4k_tile_verify_stats(const int kind) {
+    if (kind >= 0 && kind < 5) return g_q4k_tile_verify_counters[kind].load(std::memory_order_relaxed);
+    return 0;
+}
+
+#ifdef GGML_CUDA_Q4K_TILE_TEST_HOOKS
+void ggml_cuda_mmb_q4k_tile_set_fault_inject(const int mode, const size_t byte_off, const size_t nbytes, const int count) {
+    g_q4k_tile_fault_mode.store(0, std::memory_order_relaxed);
+    g_q4k_tile_fault_off.store(byte_off, std::memory_order_relaxed);
+    g_q4k_tile_fault_bytes.store(nbytes, std::memory_order_relaxed);
+    g_q4k_tile_fault_rem.store(count, std::memory_order_relaxed);
+    g_q4k_tile_fault_mode.store(mode, std::memory_order_release);
+}
+#endif
+
+void ggml_cuda_mmb_q4k_tile_prepare(ggml_backend_cuda_context & ctx, const ggml_tensor * w) {
+    if (!ggml_cuda_mmb_q4k_tile_enabled(ctx) || !q4k_tile_eligible(w)) return;
+    const char * key = (const char *) w->data;
+    {
+        std::lock_guard<std::mutex> lock(g_r2_mutex);
+        if (g_q4k_tile_packed.count(key) || g_q4k_tile_banned.count(key)) return;
+    }
+    std::unique_lock<std::shared_mutex> repack_lock(g_repack_rwlock);
+    const size_t bytes = ggml_nbytes(w);
+    const char * lo = key, * hi = key + bytes;
+    if (mmb_dq_overlaps(key, bytes)) return;
+    {
+        std::lock_guard<std::mutex> lock(g_r2_mutex);
+        if (g_q4k_tile_packed.count(key) || g_q4k_tile_banned.count(key)) return;
+        if (mmb_range_overlaps_map(g_q4k_tile_packed, lo, hi, [](const q4k_tile_record & r) { return r.bytes; })) return;
+        if (mmb_range_overlaps_map(g_g2_packed, lo, hi, [](const g2_packed_record & r) { return r.bytes; })) return;
+        if (mmb_range_overlaps_map(g_r2_packed, lo, hi, [](size_t b) { return b; })) return;
+    }
+    const int K = (int) w->ne[0], M = (int) w->ne[1], NSB = K / 256, ntiles = M / 16;
+    const size_t tile_bytes = (size_t) NSB * G2_TILE, nblk = (size_t) M * NSB;
+    GGML_ASSERT(bytes == (size_t) ntiles * tile_bytes);
+    // Synchronize the device before the check kernel so any queued async upload or copy has finished.
+    ggml_cuda_set_device(ctx.device);
+    CUDA_CHECK(cudaDeviceSynchronize());
+    cudaStream_t stream = ctx.stream();
+    ggml_cuda_pool_alloc<int> bad(ctx.pool(), 1);
+    CUDA_CHECK(cudaMemsetAsync(bad.get(), 0, sizeof(int), stream));
+    const unsigned check_blocks = (unsigned) std::min<size_t>((nblk + 255) / 256, 65535);
+    mmb_q4k_tile_check_kernel<<<check_blocks, 256, 0, stream>>>((const uint8_t *) w->data, nblk, bad.get());
+    CUDA_CHECK(cudaGetLastError());
+    int hbad = 0;
+    CUDA_CHECK(cudaMemcpyAsync(&hbad, bad.get(), sizeof(int), cudaMemcpyDeviceToHost, stream));
+    CUDA_CHECK(cudaStreamSynchronize(stream));
+    if (hbad) {
+        std::lock_guard<std::mutex> lock(g_r2_mutex);
+        g_q4k_tile_banned.insert(key);
+        mmb_update_record_counts();
+        return;
+    }
+    const int G = std::max(1, std::min(ntiles, (int) ((4u << 20) / tile_bytes)));   // <= 4 MiB staging (K <= Q4K_TILE_MAX_K)
+    int tensor_mismatches = 0;
+    int tensor_retries = 0;
+    int failed_t0 = -1;
+    {
+        ggml_cuda_pool_alloc<uint8_t> tmp(ctx.pool(), (size_t) G * tile_bytes);
+        ggml_cuda_pool_alloc<unsigned int> good_dev(ctx.pool(), 1);
+        for (int t0 = 0; t0 < ntiles; t0 += G) {
+            const int nt = std::min(G, ntiles - t0);
+            const size_t chunk_lo = (size_t) t0 * tile_bytes;
+            const size_t chunk_bytes = (size_t) nt * tile_bytes;
+            uint8_t * dst = (uint8_t *) w->data + chunk_lo;
+            const size_t nb = (size_t) nt * 16 * NSB;
+            GGML_ASSERT(nb <= UINT_MAX);
+            // Verify the staging copy against the still-intact Q4_K weight before converting in place.
+            if (!q4k_tile_copy_and_verify_chunk(tmp.get(), dst, chunk_lo, chunk_bytes, nb, good_dev.get(), stream,
+                    3, 0, 1, tensor_mismatches, tensor_retries)) {
+                failed_t0 = t0;
+                break;
+            }
+            const unsigned vblocks = (unsigned) std::min<size_t>((nb + 255) / 256, 65535);
+            unsigned int hgood = 0;
+            for (int attempt = 0; attempt < 3; ++attempt) {
+                mmb_g2_repack_kernel<<<(unsigned) ((nb + 255) / 256), 256, 0, stream>>>(tmp.get(), dst, nb, nt * 16, NSB);
+                CUDA_CHECK(cudaGetLastError());
+                q4k_tile_maybe_inject_fault(1, dst, chunk_lo, chunk_bytes, stream);
+                CUDA_CHECK(cudaMemsetAsync(good_dev.get(), 0, sizeof(unsigned int), stream));
+                mmb_q4k_tile_verify_kernel<<<vblocks, 256, 0, stream>>>(tmp.get(), dst, nb, NSB, good_dev.get());
+                CUDA_CHECK(cudaGetLastError());
+                CUDA_CHECK(cudaMemcpyAsync(&hgood, good_dev.get(), sizeof(unsigned int), cudaMemcpyDeviceToHost, stream));
+                CUDA_CHECK(cudaStreamSynchronize(stream));
+                GGML_ASSERT(hgood <= nb);
+                if (hgood == nb) {
+                    if (attempt > 0) g_q4k_tile_verify_counters[1].fetch_add(1, std::memory_order_relaxed);
+                    break;
+                }
+                g_q4k_tile_verify_counters[0].fetch_add(1, std::memory_order_relaxed);
+                tensor_mismatches += (int) (nb - hgood);
+                tensor_retries++;
+            }
+            if (hgood != nb) {
+                // Give this chunk its exact original bytes back from verified staging and verify the copy back,
+                // then roll back any earlier chunks.
+                if (!q4k_tile_copy_and_verify_chunk(dst, tmp.get(), chunk_lo, chunk_bytes, nb, good_dev.get(), stream,
+                        5, 0, 1, tensor_mismatches, tensor_retries)) {
+                    std::vector<uint8_t> h_orig(chunk_bytes);
+                    CUDA_CHECK(cudaMemcpyAsync(h_orig.data(), tmp.get(), chunk_bytes, cudaMemcpyDeviceToHost, stream));
+                    CUDA_CHECK(cudaStreamSynchronize(stream));
+                    CUDA_CHECK(cudaMemcpyAsync(dst, h_orig.data(), chunk_bytes, cudaMemcpyHostToDevice, stream));
+                    CUDA_CHECK(cudaMemsetAsync(good_dev.get(), 0, sizeof(unsigned int), stream));
+                    mmb_q4k_tile_cmp_kernel<<<vblocks, 256, 0, stream>>>(tmp.get(), dst, nb, good_dev.get());
+                    CUDA_CHECK(cudaGetLastError());
+                    CUDA_CHECK(cudaMemcpyAsync(&hgood, good_dev.get(), sizeof(unsigned int), cudaMemcpyDeviceToHost, stream));
+                    CUDA_CHECK(cudaStreamSynchronize(stream));
+                    GGML_ASSERT(hgood == nb);
+                    g_q4k_tile_verify_counters[1].fetch_add(1, std::memory_order_relaxed);
+                }
+                failed_t0 = t0;
+                break;
+            }
+        }
+    }
+    if (failed_t0 >= 0) {
+        if (failed_t0 > 0) {
+            q4k_tile_restore_tiles_verified((char *) w->data, failed_t0, NSB, ctx.device, w->name);
+        }
+        {
+            std::lock_guard<std::mutex> lock(g_r2_mutex);
+            g_q4k_tile_banned.insert(key);
+            mmb_update_record_counts();
+        }
+        g_q4k_tile_verify_counters[2].fetch_add(1, std::memory_order_relaxed);
+        GGML_LOG_WARN("mmb_q4k_tile: pack of %s failed verification after 3 attempts (%d block mismatch(es)); restored Q4_K and disabled tile repacking for this tensor\n",
+                      w->name[0] ? w->name : "<unnamed>", tensor_mismatches);
+        return;
+    }
+    if (tensor_mismatches > 0) {
+        GGML_LOG_WARN("mmb_q4k_tile: pack of %s caught and repaired %d block mismatch(es) across %d retry(s)\n",
+                      w->name[0] ? w->name : "<unnamed>", tensor_mismatches, tensor_retries);
+    }
+    {
+        std::lock_guard<std::mutex> lock(g_r2_mutex);
+        g_q4k_tile_packed[key] = q4k_tile_record{bytes, M, K, ctx.device, std::string(w->name)};
+        mmb_update_record_counts();
+    }
+    g_repack_epoch.fetch_add(1, std::memory_order_acq_rel);
+}
+
+void ggml_cuda_mmb_q4k_tile_restore_range_locked(const void * base, const size_t size, const bool ban) {
+    if (!base || size == 0 || g_q4k_tile_count.load(std::memory_order_acquire) == 0) return;
+    const char * lo = (const char *) base, * hi = lo + size;
+    std::vector<std::pair<const char *, q4k_tile_record>> to_restore;
+    {
+        std::lock_guard<std::mutex> lock(g_r2_mutex);
+        mmb_range_for_each_overlap(g_q4k_tile_packed, lo, hi, [](const q4k_tile_record & r) { return r.bytes; },
+            [&](const std::pair<const char * const, q4k_tile_record> & p) { to_restore.push_back(p); });
+    }
+    if (to_restore.empty()) return;
+    for (const auto & p : to_restore) {
+        q4k_tile_restore_device_bytes(const_cast<char *>(p.first), p.second);
+    }
+    {
+        std::lock_guard<std::mutex> lock(g_r2_mutex);
+        for (const auto & p : to_restore) {
+            g_q4k_tile_packed.erase(p.first);
+            if (ban) g_q4k_tile_banned.insert(p.first);
+        }
+        mmb_update_record_counts();
+    }
+    g_repack_epoch.fetch_add(1, std::memory_order_acq_rel);
+}
+
+void ggml_cuda_mmb_q4k_tile_restore_range(const void * base, const size_t size, const bool ban) {
+    if (!base || size == 0 || g_q4k_tile_count.load(std::memory_order_acquire) == 0) return;
+    const char * lo = (const char *) base, * hi = lo + size;
+    {
+        std::shared_lock<std::shared_mutex> slock(g_repack_rwlock);
+        std::lock_guard<std::mutex> lock(g_r2_mutex);
+        if (!mmb_range_overlaps_map(g_q4k_tile_packed, lo, hi, [](const q4k_tile_record & r) { return r.bytes; })) return;
+    }
+    std::unique_lock<std::shared_mutex> repack_lock(g_repack_rwlock);
+    ggml_cuda_mmb_q4k_tile_restore_range_locked(base, size, ban);
+}
+

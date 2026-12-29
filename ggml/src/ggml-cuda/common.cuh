@@ -1543,7 +1543,9 @@ struct ggml_backend_cuda_context {
     ggml_cuda_mmb_context * mmb = nullptr;
     bool mmb_opt_in = false; // set by ggml_backend_cuda_set_mmb_enabled, before the first graph
     bool mmb_small_batch = false; // set by ggml_backend_cuda_set_mmb_small_batch, before the first graph
+    bool q4k_tile_opt_in = false; // set by ggml_backend_cuda_set_q4k_tile_enabled, before the first graph
     uint64_t repack_epoch = 0; // last observed in-place repack epoch; mismatch invalidates captured graphs
+    std::vector<uint64_t> q4k_tile_scanned_uids; // graph uids already verified clean at repack_epoch
     bool mmb_after_compute = true;
     const void * mmb_first_split = nullptr;
     std::vector<uint64_t> mmb_graph_sigs;

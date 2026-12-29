@@ -94,7 +94,20 @@ void ggml_cuda_mul_mat_id_g2_gemv_glu(ggml_backend_cuda_context & ctx, const ggm
 bool ggml_cuda_mmb_dq_packed(const ggml_tensor * w);
 void ggml_cuda_mmb_dense_r2_prepare(ggml_backend_cuda_context & ctx, const ggml_tensor * w);
 void ggml_cuda_mul_mat_dq(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst);
-// Shared lock and epoch for in-place weight repacking across computing contexts and buffer hooks.
+// Tile-repacked Q4_K: aligned 2D Q4_K weights repacked in place on RDNA 3.5 (same 144-byte tile layout as the routed MoE path).
+// Controlled by per-context opt-in (ggml_backend_cuda_set_q4k_tile_enabled) and env GGML_CUDA_DISABLE_Q4K_TILE=1.
 std::shared_mutex & ggml_cuda_mmb_repack_mutex();
 uint64_t ggml_cuda_mmb_repack_epoch();
+bool ggml_cuda_mmb_q4k_tile_enabled(const ggml_backend_cuda_context & ctx);
+bool ggml_cuda_mmb_q4k_tile_shape_eligible(const ggml_tensor * w);
+bool ggml_cuda_mmb_q4k_tile_packed(const ggml_tensor * w);
+bool ggml_cuda_mmb_q4k_tile_any_packed();
+bool ggml_cuda_mmb_q4k_tile_overlaps_range(const void * base, size_t size);
+uint64_t ggml_cuda_mmb_q4k_tile_verify_stats(int kind);
+#ifdef GGML_CUDA_Q4K_TILE_TEST_HOOKS
+void ggml_cuda_mmb_q4k_tile_set_fault_inject(int mode, size_t byte_off, size_t nbytes, int count);
+#endif
+void ggml_cuda_mmb_q4k_tile_prepare(ggml_backend_cuda_context & ctx, const ggml_tensor * w);
+void ggml_cuda_mmb_q4k_tile_restore_range(const void * base, size_t size, bool ban);
+void ggml_cuda_mmb_q4k_tile_restore_range_locked(const void * base, size_t size, bool ban);
 void ggml_cuda_mmb_release_all(ggml_backend_cuda_context & ctx);

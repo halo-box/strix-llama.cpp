@@ -1101,12 +1101,19 @@ static ggml_backend_buffer_t ggml_cuda_tensor_root_buffer(const ggml_tensor * t)
     return t->buffer;
 }
 
-// Acquire a shared repack lock with [base, base + size) verified readable so concurrent packing cannot race the copy.
+// Acquire a shared repack lock with [base, base + size) guaranteed unpacked from tile-repacked Q4_K and readable,
+// so concurrent graph_optimize packing cannot repack the range before the copy finishes.
 static std::shared_lock<std::shared_mutex> ggml_cuda_mmb_lock_readable(
         const ggml_tensor * tensor, const void * base, size_t size, const char * func) {
-    std::shared_lock<std::shared_mutex> slock(ggml_cuda_mmb_repack_mutex());
-    ggml_cuda_mmb_check_readable(tensor, base, size, func);
-    return slock;
+    for (;;) {
+        std::shared_lock<std::shared_mutex> slock(ggml_cuda_mmb_repack_mutex());
+        if (!ggml_cuda_mmb_q4k_tile_overlaps_range(base, size)) {
+            ggml_cuda_mmb_check_readable(tensor, base, size, func);
+            return slock;
+        }
+        slock.unlock();
+        ggml_cuda_mmb_q4k_tile_restore_range(base, size, /*ban=*/false);
+    }
 }
 
 static void ggml_backend_cuda_buffer_memset_tensor(ggml_backend_buffer_t buffer, ggml_tensor * tensor, uint8_t value, size_t offset, size_t size) {
@@ -1179,6 +1186,9 @@ static void ggml_backend_cuda_buffer_set_tensor_2d(ggml_backend_buffer_t buffer,
         }
     }
     std::unique_lock<std::shared_mutex> ulock(ggml_cuda_mmb_repack_mutex());
+    if (n_copies > 1 && stride_tensor != size && size > 0) {
+        ggml_cuda_mmb_q4k_tile_restore_range_locked(ptr, span, /*ban=*/false);
+    }
     ggml_cuda_mmb_r2_forget_locked(ptr, span);
     CUDA_CHECK(cudaMemcpy2DAsync(
         ptr, stride_tensor, data, stride_data, size, n_copies, cudaMemcpyHostToDevice, cudaStreamPerThread));
@@ -1273,6 +1283,30 @@ static void ggml_backend_cuda_buffer_get_tensor_n(ggml_backend_buffer_t buffer, 
     }
 
     std::shared_lock<std::shared_mutex> slock(ggml_cuda_mmb_repack_mutex());
+    for (;;) {
+        bool need_restore = false;
+        for (size_t i = 0; i < n_tensors; i++) {
+            if (sizes[i] == 0 || (!read_done.empty() && read_done[i])) {
+                continue;
+            }
+            if (ggml_cuda_mmb_q4k_tile_overlaps_range((const char *) tensors[i]->data + offsets[i], sizes[i])) {
+                need_restore = true;
+                break;
+            }
+        }
+        if (!need_restore) {
+            break;
+        }
+        slock.unlock();
+        for (size_t i = 0; i < n_tensors; i++) {
+            if (sizes[i] == 0 || (!read_done.empty() && read_done[i])) {
+                continue;
+            }
+            ggml_cuda_mmb_q4k_tile_restore_range((const char *) tensors[i]->data + offsets[i], sizes[i], /*ban=*/false);
+        }
+        slock.lock();
+    }
+
     for (size_t i = 0; i < n_tensors; i++) {
         if (sizes[i] == 0 || (!read_done.empty() && read_done[i])) {
             continue;
@@ -1338,6 +1372,7 @@ static bool ggml_backend_cuda_buffer_cpy_tensor(ggml_backend_buffer_t buffer, co
         if (ggml_cuda_mmb_range_has_record_locked(dst->data, ggml_nbytes(dst))) {
             slock.unlock();
             std::unique_lock<std::shared_mutex> ulock(ggml_cuda_mmb_repack_mutex());
+            ggml_cuda_mmb_q4k_tile_restore_range_locked(src->data, ggml_nbytes(src), /*ban=*/false);
             ggml_cuda_mmb_check_readable(src, src->data, ggml_nbytes(src), __func__);
             ggml_cuda_mmb_r2_forget_locked(dst->data, ggml_nbytes(dst));
             do_copy();
@@ -1398,6 +1433,23 @@ static bool ggml_backend_cuda_buffer_cpy_tensor_n(ggml_backend_buffer_t buffer, 
     };
 
     std::shared_lock<std::shared_mutex> slock(ggml_cuda_mmb_repack_mutex());
+    for (;;) {
+        bool need_restore = false;
+        for (size_t i = 0; i < n_tensors; i++) {
+            if (ggml_cuda_mmb_q4k_tile_overlaps_range(srcs[i]->data, ggml_nbytes(srcs[i]))) {
+                need_restore = true;
+                break;
+            }
+        }
+        if (!need_restore) {
+            break;
+        }
+        slock.unlock();
+        for (size_t i = 0; i < n_tensors; i++) {
+            ggml_cuda_mmb_q4k_tile_restore_range(srcs[i]->data, ggml_nbytes(srcs[i]), /*ban=*/false);
+        }
+        slock.lock();
+    }
     bool any_dst_record = false;
     for (size_t i = 0; i < n_tensors; i++) {
         if (ggml_cuda_mmb_range_has_record_locked(dsts[i]->data, ggml_nbytes(dsts[i]))) {
@@ -1409,6 +1461,7 @@ static bool ggml_backend_cuda_buffer_cpy_tensor_n(ggml_backend_buffer_t buffer, 
         slock.unlock();
         std::unique_lock<std::shared_mutex> ulock(ggml_cuda_mmb_repack_mutex());
         for (size_t i = 0; i < n_tensors; i++) {
+            ggml_cuda_mmb_q4k_tile_restore_range_locked(srcs[i]->data, ggml_nbytes(srcs[i]), /*ban=*/false);
             ggml_cuda_mmb_check_readable(srcs[i], srcs[i]->data, ggml_nbytes(srcs[i]), __func__);
             ggml_cuda_mmb_r2_forget_locked(dsts[i]->data, ggml_nbytes(dsts[i]));
         }
@@ -3580,7 +3633,7 @@ static void ggml_backend_cuda_get_tensor_async(ggml_backend_t backend, const ggm
 
     GGML_ASSERT(buf->buft == ggml_backend_cuda_buffer_type(cuda_ctx->device) && "unsupported buffer type");
     if (ggml_backend_buffer_get_usage(buf) == GGML_BACKEND_BUFFER_USAGE_WEIGHTS) {
-        if (ggml_cuda_mmb_g2_packed(tensor)) {
+        if (ggml_cuda_mmb_g2_packed(tensor) || ggml_cuda_mmb_q4k_tile_packed(tensor)) {
             CUDA_CHECK(cudaStreamSynchronize(cuda_ctx->stream()));
             if (ggml_cuda_mmb_g2_read(tensor, data, offset, size)) {
                 return;
@@ -3609,6 +3662,9 @@ static void ggml_backend_cuda_set_tensor_2d_async(ggml_backend_t backend, struct
             }
         }
         std::unique_lock<std::shared_mutex> ulock(ggml_cuda_mmb_repack_mutex());
+        if (n_copies > 1 && stride_tensor != size && size > 0) {
+            ggml_cuda_mmb_q4k_tile_restore_range_locked(ptr, span, /*ban=*/false);
+        }
         ggml_cuda_mmb_r2_forget_locked(ptr, span);
         CUDA_CHECK(cudaMemcpy2DAsync(
             ptr, stride_tensor, data, stride_data, size, n_copies, cudaMemcpyHostToDevice, cuda_ctx->stream()));
@@ -3697,6 +3753,7 @@ static bool ggml_backend_cuda_cpy_tensor_async(ggml_backend_t backend_src, ggml_
     if (ggml_cuda_mmb_range_has_record_locked(dst->data, ggml_nbytes(dst))) {
         slock.unlock();
         std::unique_lock<std::shared_mutex> ulock(ggml_cuda_mmb_repack_mutex());
+        ggml_cuda_mmb_q4k_tile_restore_range_locked(src->data, ggml_nbytes(src), /*ban=*/false);
         ggml_cuda_mmb_check_readable(src, src->data, ggml_nbytes(src), __func__);
         ggml_cuda_mmb_r2_forget_locked(dst->data, ggml_nbytes(dst));
         do_copy(/*sync_src=*/peer_sync);
@@ -11269,6 +11326,32 @@ static void ggml_backend_cuda_set_mmb_small_batch(ggml_backend_t backend, bool e
     ((ggml_backend_cuda_context *) backend->context)->mmb_small_batch = enable;
 }
 
+static void ggml_backend_cuda_set_q4k_tile_enabled(ggml_backend_t backend, bool enable) {
+    GGML_ASSERT(ggml_backend_is_cuda(backend));
+    ggml_backend_cuda_context * ctx = (ggml_backend_cuda_context *) backend->context;
+    ctx->q4k_tile_opt_in = enable;
+    ctx->q4k_tile_scanned_uids.clear();
+}
+
+static bool ggml_backend_debug_q4k_tile_supported(ggml_backend_dev_t dev) {
+    const ggml_backend_cuda_device_context * ctx = (const ggml_backend_cuda_device_context *) dev->context;
+    return GGML_CUDA_CC_IS_RDNA3_5(ggml_cuda_info().devices[ctx->device].cc);
+}
+
+static bool ggml_backend_debug_q4k_tile_is_packed(const ggml_tensor * tensor) {
+    return ggml_cuda_mmb_q4k_tile_packed(tensor);
+}
+
+static uint64_t ggml_backend_debug_q4k_tile_verify_stats(int kind) {
+    return ggml_cuda_mmb_q4k_tile_verify_stats(kind);
+}
+
+#ifdef GGML_CUDA_Q4K_TILE_TEST_HOOKS
+static void ggml_backend_debug_q4k_tile_set_fault_inject(int mode, size_t byte_off, size_t nbytes, int count) {
+    ggml_cuda_mmb_q4k_tile_set_fault_inject(mode, byte_off, nbytes, count);
+}
+#endif
+
 static void ggml_backend_cuda_set_weight_prefetch(ggml_backend_t backend, bool enable) {
     GGML_ASSERT(ggml_backend_is_cuda(backend));
     ggml_backend_cuda_context * ctx = (ggml_backend_cuda_context *) backend->context;
@@ -11300,6 +11383,23 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
     if (strcmp(name, "ggml_backend_cuda_set_mmb_small_batch") == 0) {
         return (void *)ggml_backend_cuda_set_mmb_small_batch;
     }
+    if (strcmp(name, "ggml_backend_cuda_set_q4k_tile_enabled") == 0) {
+        return (void *)ggml_backend_cuda_set_q4k_tile_enabled;
+    }
+    if (strcmp(name, "ggml_backend_debug_q4k_tile_supported") == 0) {
+        return (void *)ggml_backend_debug_q4k_tile_supported;
+    }
+    if (strcmp(name, "ggml_backend_debug_q4k_tile_is_packed") == 0) {
+        return (void *)ggml_backend_debug_q4k_tile_is_packed;
+    }
+    if (strcmp(name, "ggml_backend_debug_q4k_tile_verify_stats") == 0) {
+        return (void *)ggml_backend_debug_q4k_tile_verify_stats;
+    }
+#ifdef GGML_CUDA_Q4K_TILE_TEST_HOOKS
+    if (strcmp(name, "ggml_backend_debug_q4k_tile_set_fault_inject") == 0) {
+        return (void *)ggml_backend_debug_q4k_tile_set_fault_inject;
+    }
+#endif
     if (strcmp(name, "ggml_backend_comm_init") == 0) {
         return (void *)ggml_backend_cuda_comm_init;
     }
