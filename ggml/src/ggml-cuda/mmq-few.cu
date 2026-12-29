@@ -1,5 +1,6 @@
 #include "mmq-few.cuh"
 #include "cp-async.cuh"
+#include "mmb.cuh"
 #include "mma.cuh"
 #include "mmvq.cuh"
 #include "quantize.cuh"
@@ -1315,6 +1316,7 @@ void ggml_cuda_mul_mat_q_few(ggml_backend_cuda_context & ctx, const ggml_tensor 
 
     GGML_ASSERT(src1->type == GGML_TYPE_F32);
     GGML_ASSERT( dst->type == GGML_TYPE_F32);
+    GGML_ASSERT(!ggml_cuda_mmb_q4k_tile_packed(src0));
     GGML_ASSERT(nb00 == ggml_type_size(src0->type));
     GGML_ASSERT(nb10 == sizeof(float));
     GGML_ASSERT(nb0  == sizeof(float));

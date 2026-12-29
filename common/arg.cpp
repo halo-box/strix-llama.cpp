@@ -2460,7 +2460,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
     add_opt(common_arg(
         {"--repack"},
         {"-nr", "--no-repack"},
-        string_format("whether to enable weight repacking (default: %s)", params.no_extra_bufts ? "disabled" : "enabled"),
+        string_format("whether to enable weight repacking, including in-place GPU Q4_K tile repacking (default: %s)", params.no_extra_bufts ? "disabled" : "enabled"),
         [](common_params & params, bool value) {
             params.no_extra_bufts = !value;
         }

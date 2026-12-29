@@ -2398,6 +2398,7 @@ static void ggml_cuda_mul_mat_cublas_impl(ggml_backend_cuda_context & ctx, const
 }
 
 static void ggml_cuda_mul_mat_cublas(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
+    GGML_ASSERT(!ggml_cuda_mmb_q4k_tile_packed(src0));
     const int cc = ggml_cuda_info().devices[ctx.device].cc;
     const ggml_prec prec = ggml_prec_get_acc(dst);
     ggml_type compute_type = src0->type;
@@ -2496,7 +2497,14 @@ static bool ggml_cuda_should_fuse_mul_mat(const ggml_tensor * ffn_up,
     }
 
     if (ggml_cuda_mmb_dq_packed(ffn_up->src[0]) || ggml_cuda_mmb_dq_packed(ffn_gate->src[0])) {
-        return false;   // MMB_DENSE_R2 in-place layout: no fused gate/up kernel reads it
+        return false;   // in-place packed layout: stock fused gate/up kernels cannot read it
+    }
+    if (ggml_cuda_mmb_q4k_tile_packed(ffn_up->src[0]) || ggml_cuda_mmb_q4k_tile_packed(ffn_gate->src[0])) {
+        const int64_t nrows = ggml_nrows(ffn_up->src[1]);
+        if (has_bias || has_scale || (nrows > 2 && nrows <= 32) ||
+                !ggml_cuda_mmb_q4k_tile_glu_ok(ffn_gate->src[0], ffn_up->src[0], ffn_up->src[1], glu)) {
+            return false;
+        }
     }
 
     const bool is_mul_mat     = ffn_up->op == GGML_OP_MUL_MAT     && ffn_gate->op == GGML_OP_MUL_MAT     && glu->op == GGML_OP_GLU;
@@ -2618,8 +2626,8 @@ static bool ggml_cuda_should_fuse_mul_mat_vec_q(const ggml_tensor * tensor) {
                                    ggml_nbytes(src0) != ggml_backend_buffer_get_alloc_size(src0->buffer, src0) &&
                                    src0->view_src;
 
-    if (ggml_cuda_mmb_dq_packed(src0)) {
-        return false;   // MMB_DENSE_R2 in-place layout
+    if (ggml_cuda_mmb_dq_packed(src0) || ggml_cuda_mmb_q4k_tile_packed(src0)) {
+        return false;   // in-place packed layout
     }
 
     const int cc = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
@@ -2676,6 +2684,7 @@ static bool ggml_cuda_match_shared_expert(const ggml_cgraph * graph, int routed_
     // size, otherwise ggml-alloc has to re-reserve (and the scheduler to synchronize) at runtime.
     // the MMVQ batch size check is done in ggml_cuda_try_fuse
     if (!is_pair(gate, up, routed_idx) || !is_pair(shared_gate, shared_up, shared_idx) ||
+            ggml_cuda_mmb_q4k_tile_packed(shared_up->src[0]) || ggml_cuda_mmb_q4k_tile_packed(shared_gate->src[0]) ||
             !ggml_cuda_should_fuse_mul_mat(up, gate, routed) ||
             !ggml_cuda_should_fuse_mul_mat(shared_up, shared_gate, shared) ||
             !up->src[0]->buffer ||
@@ -2758,6 +2767,10 @@ static bool ggml_cuda_mul_mat_q_fusion_matches(const ggml_tensor * up, const ggm
         return false;
     }
 
+    if (ggml_cuda_mmb_q4k_tile_packed(up->src[0]) || ggml_cuda_mmb_q4k_tile_packed(gate->src[0])) {
+        return false;
+    }
+
     if (!ggml_cuda_should_fuse_mul_mat(up, gate, glu, nullptr, nullptr, up_scale, gate_scale)) {
         return false;
     }
@@ -2822,9 +2835,11 @@ static void ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
         return;
     }
 
-    // If src0 is a temporary compute buffer it may have some padding that needs to be cleared for mul_mat_vec_q or mul_mat_q.
-    // But if src0 is also a view of another tensor then this cannot be done safely because it may overwrite valid tensor data.
-    // Therefore, in such cases use cuBLAS.
+    if (ggml_cuda_mmb_q4k_tile_packed(src0)) {   // tile-repacked Q4_K layout: use only tile-aware kernels
+        ggml_cuda_mmb_q4k_tile_mul_mat(ctx, src0, src1, dst);
+        return;
+    }
+
     if (ggml_cuda_mmb_dq_packed(src0)) {   // MMB_DENSE_R2: use only packed-aware kernels
         // gfx1151 (2026-10-30): rows 2-4 gained 10-18%; row 8 regressed. Recheck before raising the cutoff.
         static const int dq_mmvq_max = [] {
@@ -2851,6 +2866,9 @@ static void ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
         return;
     }
 
+    // If src0 is a temporary compute buffer it may have some padding that needs to be cleared for mul_mat_vec_q or mul_mat_q.
+    // But if src0 is also a view of another tensor then this cannot be done safely because it may overwrite valid tensor data.
+    // Therefore, in such cases use cuBLAS.
     const bool bad_padding_clear = ggml_backend_buffer_get_usage(src0->buffer) == GGML_BACKEND_BUFFER_USAGE_COMPUTE
         && ggml_nbytes(src0) != ggml_backend_buffer_get_alloc_size(src0->buffer, src0) && src0->view_src;
     if (bad_padding_clear || src1->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32) {
@@ -6138,7 +6156,7 @@ static bool ggml_cuda_mmb_claims(ggml_backend_cuda_context & ctx, const ggml_ten
         if (ggml_cuda_mmb_r2_packed(t->src[0])) return true;   // R2 layout: only the R2 kernels can read it
         return t->src[2] && ggml_cuda_mmb_supported_mmid(ctx, t->src[0], t->src[1], t->src[2], t);
     }
-    if (t->op == GGML_OP_MUL_MAT && ggml_cuda_mmb_dq_packed(t->src[0])) return true;   // MMB_DENSE_R2 layout
+    if (t->op == GGML_OP_MUL_MAT && (ggml_cuda_mmb_dq_packed(t->src[0]) || ggml_cuda_mmb_q4k_tile_packed(t->src[0]))) return true;   // in-place packed layout
     return t->op == GGML_OP_MUL_MAT && ggml_cuda_mmb_supported_mm(ctx, t->src[0], t->src[1], t);
 }
 
@@ -6695,6 +6713,55 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
         const int r = try_kq_group(i, i, nullptr);
         if (r >= 0) {
             return r;
+        }
+    }
+    // Group 2..4 consecutive tile-repacked Q4_K matmuls sharing the same activation (e.g. attention Q/K/V/gate, or unfused
+    // FFN gate/up at 3..32 rows) to run one column-scale conversion (and one grouped GEMV launch at 1..2 rows).
+    // Skip GLU pairs at 1..2 rows so fused SwiGLU/GeGLU wins.
+    if (node->op == GGML_OP_MUL_MAT && node->src[2] == nullptr && (node->flags & GGML_TENSOR_FLAG_COMPUTE) != 0 &&
+            ggml_cuda_mmb_q4k_tile_packed(node->src[0]) &&
+            node->src[1]->type == GGML_TYPE_F32 && ggml_is_contiguous(node->src[1]) &&
+            ggml_nrows(node->src[1]) >= 1 && ggml_nrows(node->src[1]) <= 32 &&
+            node->type == GGML_TYPE_F32 && ggml_is_contiguous(node) &&
+            ggml_get_op_params_i32(node, 1) != GGML_HINT_EXACT_BATCH) {
+        const ggml_tensor * y = node->src[1];
+        const int64_t nrows = ggml_nrows(y);
+        const ggml_tensor * src0s[4] = { node->src[0] };
+        ggml_tensor * dsts[4] = { node };
+        int out_nodes[4] = { i };
+        int nseg = 1;
+        int j_end = i;
+        for (int j = i + 1; j < cgraph->n_nodes && nseg < 4; ++j) {
+            ggml_tensor * t = cgraph->nodes[j];
+            if (ggml_cuda_is_view_or_noop(t)) {
+                continue;
+            }
+            if (t->op != GGML_OP_MUL_MAT || t->src[2] != nullptr || t->src[1] != y ||
+                    (t->flags & GGML_TENSOR_FLAG_COMPUTE) == 0 ||
+                    !ggml_cuda_mmb_q4k_tile_packed(t->src[0]) || t->type != GGML_TYPE_F32 || !ggml_is_contiguous(t) ||
+                    ggml_get_op_params_i32(t, 1) == GGML_HINT_EXACT_BATCH) {
+                break;
+            }
+            src0s[nseg] = t->src[0];
+            dsts[nseg]  = t;
+            out_nodes[nseg++] = j;
+            j_end = j;
+        }
+        int j_next = j_end + 1;
+        while (j_next < cgraph->n_nodes && ggml_cuda_is_view_or_noop(cgraph->nodes[j_next])) {
+            j_next++;
+        }
+        if (nrows <= 2 && j_next < cgraph->n_nodes && cgraph->nodes[j_next]->op == GGML_OP_GLU) {
+            for (int m = 0; m < nseg; ++m) {
+                if (cgraph->nodes[j_next]->src[0] == dsts[m] || cgraph->nodes[j_next]->src[1] == dsts[m]) {
+                    nseg = 0;
+                    break;
+                }
+            }
+        }
+        if (nseg >= 2 && ggml_cuda_check_fusion_memory_ranges(cgraph, i, j_end - i + 1, out_nodes, nseg)) {
+            ggml_cuda_mmb_q4k_tile_mul_mat_group(*cuda_ctx, y, src0s, dsts, nseg);
+            return j_end - i;
         }
     }
     if (node->op == GGML_OP_RMS_NORM && i + 2 < cgraph->n_nodes && cgraph->nodes[i + 1]->op == GGML_OP_MUL &&
@@ -7621,6 +7688,21 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
                 fused_mul_mat_vec = true;
                 fused_node_count  = 3;
                 break;
+            }
+
+            if (op == GGML_OP_MUL_MAT && (ggml_cuda_mmb_q4k_tile_packed(gate->src[0]) || ggml_cuda_mmb_q4k_tile_packed(up->src[0]))) {
+                const int64_t nrows = ggml_nrows(src1);
+                if ((nrows <= 2 || nrows > 32) &&
+                        ggml_cuda_mmb_q4k_tile_glu_ok(gate->src[0], up->src[0], src1, glu) &&
+                        gate->src[1] == src1 && up->src[1] == src1 &&
+                        ggml_get_op_params_i32(gate, 1) != GGML_HINT_EXACT_BATCH &&
+                        ggml_get_op_params_i32(up, 1) != GGML_HINT_EXACT_BATCH) {
+                    ggml_cuda_mmb_q4k_tile_mul_mat_glu(*cuda_ctx, gate->src[0], up->src[0], src1, glu);
+                    fused_mul_mat_vec = true;
+                    fused_node_count  = 3;
+                    break;
+                }
+                continue;   // stock fused kernels cannot read a tile-repacked Q4_K weight
             }
 
             if (ggml_cuda_mmb_r2_packed(gate->src[0]) || ggml_cuda_mmb_r2_packed(up->src[0])) {   // MMB_GLU_R2 G2 layout
@@ -8981,19 +9063,159 @@ static uint64_t ggml_cuda_graph_sig(const ggml_cgraph * cgraph) {
     return h;
 }
 
+static const ggml_tensor * ggml_cuda_q4k_tile_root(const ggml_tensor * x) {
+    const ggml_tensor * root = x;
+    while (root->view_src != nullptr) {
+        root = root->view_src;
+    }
+    return root;
+}
+
+static bool ggml_cuda_q4k_tile_valid_reader(const bool enabled, const ggml_tensor * t, const int s, const ggml_tensor * x) {
+    return enabled && s == 0 && t->op == GGML_OP_MUL_MAT &&
+           x->type == GGML_TYPE_Q4_K && x->view_src == nullptr &&
+           t->src[1] && t->src[1]->type == GGML_TYPE_F32 && t->type == GGML_TYPE_F32 &&
+           ggml_is_contiguous(t->src[1]) && ggml_is_contiguous(t) &&
+           ggml_get_op_params_i32(t, 1) != GGML_HINT_EXACT_BATCH &&
+           ggml_prec_get_src(t, 1) != GGML_PREC_F32 && ggml_prec_get_src(t, 1) != GGML_PREC_BF16;
+}
+
+// Read-only scan called under the shared repack lock in graph_compute: collect packed ranges touched by ineligible readers.
+static void ggml_cuda_q4k_tile_scan_compute(const ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph,
+        std::vector<std::pair<const void *, size_t>> & bad_ranges) {
+    const bool enabled = ggml_cuda_mmb_q4k_tile_enabled(ctx);
+    for (int i = 0; i < cgraph->n_nodes; ++i) {
+        const ggml_tensor * t = cgraph->nodes[i];
+        for (int s = 0; s < GGML_MAX_SRC && t->src[s]; ++s) {
+            const ggml_tensor * x = t->src[s];
+            const ggml_tensor * root = ggml_cuda_q4k_tile_root(x);
+            if (!root->buffer || !ggml_backend_buffer_is_cuda(root->buffer) ||
+                    ggml_backend_buffer_get_usage(root->buffer) != GGML_BACKEND_BUFFER_USAGE_WEIGHTS) {
+                continue;
+            }
+            if (x->type != GGML_TYPE_Q4_K && root->type != GGML_TYPE_Q4_K) {
+                continue;
+            }
+            if (x == root && !ggml_cuda_mmb_q4k_tile_shape_eligible(root)) {
+                continue;
+            }
+            if (ggml_cuda_q4k_tile_valid_reader(enabled, t, s, x)) {
+                continue;
+            }
+            const void * rptr = x->data ? x->data : root->data;
+            const size_t rbytes = x->data ? ggml_nbytes(x) : ggml_nbytes(root);
+            if (rptr && rbytes > 0 && ggml_cuda_mmb_q4k_tile_overlaps_range(rptr, rbytes)) {
+                bad_ranges.emplace_back(rptr, rbytes);
+            }
+        }
+    }
+}
+
+// Scan cgraph during graph_optimize: restore and ban packed weights touched by ineligible readers (non-MUL_MAT,
+// view/overlap, exact batch, F32/BF16 src1 prec, or a context with tile-repacked Q4_K off), and pack eligible aligned 2D Q4_K weights.
+static void ggml_cuda_q4k_tile_scan_optimize(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph) {
+    const bool enabled = ggml_cuda_mmb_q4k_tile_enabled(ctx);
+    const bool any_packed = ggml_cuda_mmb_q4k_tile_any_packed();
+    if (!enabled && !any_packed) {
+        return;
+    }
+
+    std::unordered_set<const ggml_tensor *> other_use;
+    std::unordered_set<const void *> other_use_data;
+    std::vector<std::pair<const char *, const char *>> bad_ranges;
+    for (int i = 0; i < cgraph->n_nodes; ++i) {
+        const ggml_tensor * t = cgraph->nodes[i];
+        for (int s = 0; s < GGML_MAX_SRC && t->src[s]; ++s) {
+            const ggml_tensor * x = t->src[s];
+            const ggml_tensor * root = ggml_cuda_q4k_tile_root(x);
+            if (!root->buffer || !ggml_backend_buffer_is_cuda(root->buffer) ||
+                    ggml_backend_buffer_get_usage(root->buffer) != GGML_BACKEND_BUFFER_USAGE_WEIGHTS) {
+                continue;
+            }
+            if (x->type != GGML_TYPE_Q4_K && root->type != GGML_TYPE_Q4_K) {
+                continue;
+            }
+            if (x == root && !ggml_cuda_mmb_q4k_tile_shape_eligible(root)) {
+                continue;
+            }
+            if (ggml_cuda_q4k_tile_valid_reader(enabled, t, s, x)) {
+                continue;
+            }
+            other_use.insert(root);
+            if (root->data) other_use_data.insert(root->data);
+            const void * rptr = x->data ? x->data : root->data;
+            const size_t rbytes = x->data ? ggml_nbytes(x) : ggml_nbytes(root);
+            if (rptr && rbytes > 0) {
+                const char * lo = (const char *) rptr;
+                bad_ranges.emplace_back(lo, lo + rbytes);
+                if (any_packed) {
+                    ggml_cuda_mmb_q4k_tile_restore_range(rptr, rbytes, /*ban=*/true);
+                }
+            }
+        }
+    }
+
+    if (!enabled) {
+        return;
+    }
+
+    for (int i = 0; i < cgraph->n_nodes; ++i) {
+        const ggml_tensor * t = cgraph->nodes[i];
+        if (t->op != GGML_OP_MUL_MAT || !t->src[0] || t->src[0]->type != GGML_TYPE_Q4_K || t->src[0]->view_src != nullptr) continue;
+        const ggml_tensor * w = t->src[0];
+        if (!w->data || !w->buffer || !ggml_backend_buffer_is_cuda(w->buffer)) continue;
+        if (other_use.count(w) > 0 || other_use_data.count(w->data) > 0) continue;
+        const char * lo = (const char *) w->data;
+        const char * hi = lo + ggml_nbytes(w);
+        bool overlaps_bad = false;
+        for (const auto & r : bad_ranges) {
+            if (r.first < hi && r.second > lo) { overlaps_bad = true; break; }
+        }
+        if (overlaps_bad) continue;
+        ggml_cuda_mmb_q4k_tile_prepare(ctx, w);
+    }
+}
+
 static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, ggml_cgraph * cgraph) {
     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
     std::shared_lock<std::shared_mutex> repack_lock(ggml_cuda_mmb_repack_mutex());
-    const uint64_t epoch = ggml_cuda_mmb_repack_epoch();
-    if (cuda_ctx->repack_epoch != epoch) {
+    auto sync_repack_epoch = [&]() {
+        const uint64_t epoch = ggml_cuda_mmb_repack_epoch();
+        if (cuda_ctx->repack_epoch != epoch) {
 #ifdef USE_CUDA_GRAPH
-        if (!cuda_ctx->cuda_graphs.empty()) {
-            ggml_cuda_set_device(cuda_ctx->device);
-            CUDA_CHECK(cudaStreamSynchronize(cuda_ctx->stream()));
-            cuda_ctx->cuda_graphs.clear();
-        }
+            if (!cuda_ctx->cuda_graphs.empty()) {
+                ggml_cuda_set_device(cuda_ctx->device);
+                CUDA_CHECK(cudaStreamSynchronize(cuda_ctx->stream()));
+                cuda_ctx->cuda_graphs.clear();
+            }
 #endif
-        cuda_ctx->repack_epoch = epoch;
+            cuda_ctx->q4k_tile_scanned_uids.clear();
+            cuda_ctx->repack_epoch = epoch;
+        }
+    };
+    sync_repack_epoch();
+    while (ggml_cuda_mmb_q4k_tile_any_packed()) {
+        if (cgraph->uid != 0 &&
+                std::find(cuda_ctx->q4k_tile_scanned_uids.begin(), cuda_ctx->q4k_tile_scanned_uids.end(), cgraph->uid) != cuda_ctx->q4k_tile_scanned_uids.end()) {
+            break;
+        }
+        std::vector<std::pair<const void *, size_t>> to_restore;
+        ggml_cuda_q4k_tile_scan_compute(*cuda_ctx, cgraph, to_restore);
+        if (to_restore.empty()) {
+            if (cgraph->uid != 0) {
+                if (cuda_ctx->q4k_tile_scanned_uids.size() >= 32) {
+                    cuda_ctx->q4k_tile_scanned_uids.clear();
+                }
+                cuda_ctx->q4k_tile_scanned_uids.push_back(cgraph->uid);
+            }
+            break;
+        }
+        repack_lock.unlock();
+        for (const auto & r : to_restore) {
+            ggml_cuda_mmb_q4k_tile_restore_range(r.first, r.second, /*ban=*/true);
+        }
+        repack_lock.lock();
+        sync_repack_epoch();
     }
     if (ggml_cuda_mmb_marks_count(*cuda_ctx) > 0 || !cuda_ctx->ovl_regions.empty()) {
         const uint64_t sig = ggml_cuda_graph_sig(cgraph);
@@ -9240,11 +9462,15 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
         }
     }
     // K-quant matmuls of the same activation (attention Q/K/V) are moved next to the first one, so decode runs them as one
-    // grouped matvec (ggml_cuda_mmvq_kq_group). Only single-column activations, only matmuls whose next node does not read
-    // them directly (no bias ADD, scale or GLU fusion to lose), and only across nodes that do not write the activation;
-    // runs before allocation.
+    // grouped matvec (ggml_cuda_mmvq_kq_group / tile-repacked Q4_K group) and small batches (<= 32 rows) share one tile-repacked Q4_K
+    // column-scale conversion. Only matmuls whose next node does not read them directly (no bias ADD, scale or GLU fusion
+    // to lose), and only across nodes that do not write the activation; runs before allocation.
     if (GGML_CUDA_CC_IS_RDNA3_5(ggml_cuda_info().devices[cuda_ctx->device].cc) && !ggml_cuda_fusion_disabled()) {
-        auto root = [](const ggml_tensor * t) { return t->view_src ? t->view_src : t; };
+        const bool q4k_tile = ggml_cuda_mmb_q4k_tile_enabled(*cuda_ctx);
+        auto root = [](const ggml_tensor * t) {
+            while (t->view_src) t = t->view_src;
+            return t;
+        };
         auto next_reads = [&](const int j) {
             int k = j + 1;
             while (k < cgraph->n_nodes && ggml_cuda_is_view_or_noop(cgraph->nodes[k])) {
@@ -9257,13 +9483,24 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
             }
             return false;
         };
-        auto movable = [&](const ggml_tensor * t, const ggml_tensor * y) {
-            return t->op == GGML_OP_MUL_MAT && t->src[1] == y && t->src[2] == nullptr && t->src[0]->op == GGML_OP_NONE &&
-                t->src[0]->view_src == nullptr && ggml_cuda_mmvq_kq_group_type_ok(t->src[0]->type) && t->type == GGML_TYPE_F32;
+        auto movable = [&](const ggml_tensor * t, const ggml_tensor * y, const bool multi_row) {
+            if (t->op != GGML_OP_MUL_MAT || t->src[1] != y || t->src[2] != nullptr || t->src[0]->op != GGML_OP_NONE ||
+                    t->src[0]->view_src != nullptr || t->type != GGML_TYPE_F32) {
+                return false;
+            }
+            if (multi_row) {
+                return q4k_tile && ggml_cuda_mmb_q4k_tile_shape_eligible(t->src[0]);
+            }
+            return ggml_cuda_mmvq_kq_group_type_ok(t->src[0]->type);
         };
         for (int i = 0; i < cgraph->n_nodes; ++i) {
             ggml_tensor * a = cgraph->nodes[i];
-            if (!movable(a, a->src[1]) || a->src[1]->type != GGML_TYPE_F32 || ggml_nrows(a->src[1]) != 1 || next_reads(i)) {
+            if (a->op != GGML_OP_MUL_MAT || !a->src[1] || a->src[1]->type != GGML_TYPE_F32) {
+                continue;
+            }
+            const int64_t nrows = ggml_nrows(a->src[1]);
+            const bool multi_row = nrows > 1 && nrows <= 32;
+            if ((nrows != 1 && !multi_row) || !movable(a, a->src[1], multi_row) || next_reads(i)) {
                 continue;
             }
             const ggml_tensor * y = a->src[1];
@@ -9273,7 +9510,7 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
                 if (!ggml_cuda_is_view_or_noop(t) && root(t) == root(y)) {
                     break;
                 }
-                if (!movable(t, y) || next_reads(j)) {
+                if (!movable(t, y, multi_row) || next_reads(j)) {
                     continue;
                 }
                 std::rotate(cgraph->nodes + pos, cgraph->nodes + j, cgraph->nodes + j + 1);
@@ -9711,6 +9948,7 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
                         other_use.count(t->src[0]) == 0) ggml_cuda_mmb_dense_r2_prepare(*cuda_ctx, t->src[0]);
             }
         }
+        ggml_cuda_q4k_tile_scan_optimize(*cuda_ctx, cgraph);
         {   // dense F16 (after the repack above): mark the tensors a dense-r2 GEMM reads, so their producers write the F16
             // copy. ONLY: no reader may want the BF16 copy (the readers are dense-r2 GEMMs and F32 readers: F32-weight
             // MUL_MATs, which read the F32 data, and non-GEMM ops), so the producer
@@ -9969,7 +10207,8 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
                 ggml_tensor * gate = glu->src[0];
                 ggml_tensor * up   = glu->src[1];
                 const bool ok = (gate == cgraph->nodes[i] && up == cgraph->nodes[i + 1]) || (gate == cgraph->nodes[i + 1] && up == cgraph->nodes[i]);
-                if (ok && ggml_cuda_mul_mat_q_fusion_matches(up, gate, glu, cuda_ctx->device)) {
+                if (ok && (ggml_cuda_mul_mat_q_fusion_matches(up, gate, glu, cuda_ctx->device) ||
+                        ggml_cuda_mmb_q4k_tile_glu_ok(gate->src[0], up->src[0], up->src[1], glu))) {
                     add_alloc_deps(i, i + 2);
                     i += 2;
                     continue;
@@ -11326,6 +11565,7 @@ static void ggml_backend_cuda_set_mmb_small_batch(ggml_backend_t backend, bool e
     ((ggml_backend_cuda_context *) backend->context)->mmb_small_batch = enable;
 }
 
+// opt this backend context in to dense Q4_K in-place tile repacking; call before the first graph
 static void ggml_backend_cuda_set_q4k_tile_enabled(ggml_backend_t backend, bool enable) {
     GGML_ASSERT(ggml_backend_is_cuda(backend));
     ggml_backend_cuda_context * ctx = (ggml_backend_cuda_context *) backend->context;
@@ -11340,6 +11580,10 @@ static bool ggml_backend_debug_q4k_tile_supported(ggml_backend_dev_t dev) {
 
 static bool ggml_backend_debug_q4k_tile_is_packed(const ggml_tensor * tensor) {
     return ggml_cuda_mmb_q4k_tile_packed(tensor);
+}
+
+static uint64_t ggml_backend_debug_q4k_tile_dispatch_count(int kind) {
+    return ggml_cuda_mmb_q4k_tile_dispatch_count(kind);
 }
 
 static uint64_t ggml_backend_debug_q4k_tile_verify_stats(int kind) {
@@ -11391,6 +11635,9 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
     }
     if (strcmp(name, "ggml_backend_debug_q4k_tile_is_packed") == 0) {
         return (void *)ggml_backend_debug_q4k_tile_is_packed;
+    }
+    if (strcmp(name, "ggml_backend_debug_q4k_tile_dispatch_count") == 0) {
+        return (void *)ggml_backend_debug_q4k_tile_dispatch_count;
     }
     if (strcmp(name, "ggml_backend_debug_q4k_tile_verify_stats") == 0) {
         return (void *)ggml_backend_debug_q4k_tile_verify_stats;

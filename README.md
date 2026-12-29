@@ -93,6 +93,7 @@ Everything else is upstream `llama.cpp`. The additions currently carried here:
 | Multi-point reasoning budget | `--reasoning-budget-*` (upstream has the hard budget only) | Intro message, two soft warnings, a grace period to finish a paragraph after the budget runs out, and reasoning-token usage telemetry |
 | Vulkan batched mat-vec chunking | | Dispatches batched mat-vec at the column counts that actually scale on RDNA 3.5, instead of the slow NUM_COLS shader variants |
 | ROCm/HIP quantized matmul on RDNA 3.5 | | MMQ/MMVQ tile configurations and register prefetching, compact `MUL_MAT_ID` with quant- and shape-specific tiles for 256-expert MoE prefill, fused activation quantization for Q8_0 and Q6_K decode |
+| ROCm/HIP tile-repacked dense Q4_K | `GGML_CUDA_DISABLE_Q4K_TILE=1`, `--no-repack` | Repacks aligned 2D Q4_K weights in place on RDNA 3.5 for dense models (no experts) using column-scaled F16 GEMV and WMMA kernels; restores canonical Q4_K automatically for views, partial host access, or ineligible readers |
 | ROCm/HIP MoE decode fusion | | Fused routing, weighted expert reduction and shared-expert gate for Qwen3.5/3.6 and Ling style MoE |
 | ROCm/HIP Gated DeltaNet | | DPP reductions and a tiled multi-column kernel for prefill; the whole conv -> norm -> gate -> recurrence -> state copy decode chain as one kernel |
 | ROCm/HIP grouped decode matvecs | | Consecutive single-column matvecs that read the same activation (gate/up pairs, hyper-connection projections) launch as one kernel |
