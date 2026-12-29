@@ -1,5 +1,6 @@
 #pragma once
 #include "common.cuh"
+#include <shared_mutex>
 // Quantized-weight BF16 WMMA GEMM on gfx1151, from 512 GEMM rows up, or 32 with the small-batch opt-in (see mmb_min_t).
 // Off unless the backend context opts in (ggml_backend_cuda_set_mmb_enabled).
 bool ggml_cuda_mmb_supported_mm  (ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * dst);
@@ -65,6 +66,8 @@ void ggml_cuda_mmb_down_r2_prepare(ggml_backend_cuda_context & ctx, const ggml_t
 // through ggml_cuda_mul_mat_id_mmb (R2 WMMA kernel) or ggml_cuda_mul_mat_id_r2_gemv.
 bool ggml_cuda_mmb_r2_packed(const ggml_tensor * w);
 void ggml_cuda_mmb_r2_forget(const void * base, size_t size);
+void ggml_cuda_mmb_r2_forget_locked(const void * base, size_t size);
+bool ggml_cuda_mmb_range_has_record_locked(const void * base, size_t size);
 // the in-place layout ("dense R2", "down R2", "GLU R2") of a repacked weight overlapping the range, nullptr if none
 const char * ggml_cuda_mmb_r2_layout(const void * base, size_t size);
 // a whole-tensor read of a G2 / G6 tensor in its ggml layout (false: not such a tensor or not the whole of it)
@@ -91,4 +94,7 @@ void ggml_cuda_mul_mat_id_g2_gemv_glu(ggml_backend_cuda_context & ctx, const ggm
 bool ggml_cuda_mmb_dq_packed(const ggml_tensor * w);
 void ggml_cuda_mmb_dense_r2_prepare(ggml_backend_cuda_context & ctx, const ggml_tensor * w);
 void ggml_cuda_mul_mat_dq(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst);
+// Shared lock and epoch for in-place weight repacking across computing contexts and buffer hooks.
+std::shared_mutex & ggml_cuda_mmb_repack_mutex();
+uint64_t ggml_cuda_mmb_repack_epoch();
 void ggml_cuda_mmb_release_all(ggml_backend_cuda_context & ctx);

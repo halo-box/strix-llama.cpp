@@ -8,6 +8,7 @@
 #include <utility>
 #include "mmid.cuh"
 #include <cstdlib>
+#include <climits>
 #include <vector>
 #include <unordered_set>
 #include <mutex>
@@ -2237,37 +2238,47 @@ static const uint16_t * mmb_f16sat_activation(ggml_backend_cuda_context & ctx, c
 }
 // Layout record, process-wide like the routed R2 one: data pointer -> bytes for dense Q8_0 tensors rewritten in place.
 static std::mutex g_dq_mutex;
-// serializes the in-place repacks (check, rewrite, record) across backend contexts sharing the weights; the device is
-// synchronized before a rewrite so no other context's kernel still reads the old layout
-static std::mutex g_repack_mutex;
+// Process-wide shared/exclusive lock: graph_compute holds it shared from the layout scan through submission and HIP
+// graph capture; in-place pack, restore and partial-overwrite hooks take it exclusively before synchronizing the device.
+static std::shared_mutex g_repack_rwlock;
 static std::map<const char *, size_t> g_dq_packed;
 static std::atomic<int> g_dq_count{0};
 bool ggml_cuda_mmb_dq_packed(const ggml_tensor * w) {
-    if (g_dq_count.load(std::memory_order_relaxed) == 0 || !w || w->type != GGML_TYPE_Q8_0 || !w->data) return false;
+    if (g_dq_count.load(std::memory_order_acquire) == 0 || !w || w->type != GGML_TYPE_Q8_0 || !w->data) return false;
     std::lock_guard<std::mutex> lock(g_dq_mutex);
     return g_dq_packed.count((const char *) w->data) > 0;
 }
-static void mmb_dq_forget(const void * base, const size_t size) {
-    if (g_dq_count.load() == 0) return;
-    std::lock_guard<std::mutex> lock(g_dq_mutex);
-    const char * lo = (const char *) base, * hi = lo + size;
-    for (auto it = g_dq_packed.begin(); it != g_dq_packed.end();) {
-        if (it->first < hi && it->first + it->second > lo) {
-            // the bytes outside the write would stay in the tile layout while the record says plain Q8_0
-            if (it->first < lo || it->first + it->second > hi) {
-                GGML_ABORT("a %zu-byte write covers part of a weight repacked in place (dense R2): partial writes to it are not supported", size);
-            }
-            it = g_dq_packed.erase(it);
-        } else ++it;
-    }
-    g_dq_count.store((int) g_dq_packed.size());
-}
 static bool mmb_dq_overlaps(const void * base, const size_t size) {
-    if (g_dq_count.load() == 0) return false;
+    if (g_dq_count.load(std::memory_order_acquire) == 0 || !base || size == 0) return false;
     std::lock_guard<std::mutex> lock(g_dq_mutex);
     const char * lo = (const char *) base, * hi = lo + size;
-    for (const auto & p : g_dq_packed) if (p.first < hi && p.first + p.second > lo) return true;
-    return false;
+    auto it = g_dq_packed.lower_bound(lo);
+    if (it != g_dq_packed.begin()) {
+        auto prev = std::prev(it);
+        if (prev->first + prev->second > lo) return true;
+    }
+    return it != g_dq_packed.end() && it->first < hi;
+}
+static bool mmb_dq_forget(const void * base, const size_t size) {
+    if (g_dq_count.load(std::memory_order_acquire) == 0 || !base || size == 0) return false;
+    std::lock_guard<std::mutex> lock(g_dq_mutex);
+    const char * lo = (const char *) base, * hi = lo + size;
+    bool changed = false;
+    auto it = g_dq_packed.lower_bound(lo);
+    if (it != g_dq_packed.begin()) {
+        auto prev = std::prev(it);
+        if (prev->first + prev->second > lo) it = prev;
+    }
+    while (it != g_dq_packed.end() && it->first < hi) {
+        // the bytes outside the write would stay in the tile layout while the record says plain Q8_0
+        if (it->first < lo || it->first + it->second > hi) {
+            GGML_ABORT("a %zu-byte write covers part of a weight repacked in place (dense R2): partial writes to it are not supported", size);
+        }
+        it = g_dq_packed.erase(it);
+        changed = true;
+    }
+    g_dq_count.store((int) g_dq_packed.size(), std::memory_order_release);
+    return changed;
 }
 static void mmb_tq8_launch(const uint8_t * wt, const uint16_t * xhp, float * D, uint16_t * Dh, const bool store_f32,
         const int M, const int K, const int T, const bool k7, const bool f16, cudaStream_t stream) {
@@ -4030,9 +4041,78 @@ static bool mmb_r2_eligible(const ggml_tensor * w) {
 static std::mutex g_r2_mutex;
 static std::map<const char *, size_t> g_r2_packed;
 static std::set<const char *> g_r2_failed;
-// GLU R2 layout record (same lifetime rules as g_r2_packed): Q4_K gate/up expert tensors rewritten in place to G2
-static std::map<const char *, size_t> g_g2_packed;
+struct g2_packed_record {
+    size_t bytes;
+    int    M;
+    int    K;
+    int    E;
+    bool   q6;
+};
+// GLU R2 layout record (same lifetime rules as g_r2_packed): Q4_K / Q6_K expert tensors rewritten in place to G2 / G6
+static std::map<const char *, g2_packed_record> g_g2_packed;
 static std::set<const char *> g_g2_failed;
+static std::atomic<int> g_r2_records_count{0};
+static std::atomic<uint64_t> g_repack_epoch{0};
+static void mmb_update_record_counts() {
+    const size_t total = g_r2_packed.size() + g_r2_failed.size() +
+                         g_g2_packed.size() + g_g2_failed.size();
+    g_r2_records_count.store((int) total, std::memory_order_release);
+}
+
+template <typename Map, typename BytesFn>
+static bool mmb_range_overlaps_map(const Map & m, const char * lo, const char * hi, BytesFn get_bytes) {
+    if (m.empty() || lo >= hi) return false;
+    auto it = m.lower_bound(lo);
+    if (it != m.begin()) {
+        auto prev = std::prev(it);
+        if (prev->first + get_bytes(prev->second) > lo) return true;
+    }
+    return it != m.end() && it->first < hi;
+}
+
+template <typename Map, typename BytesFn, typename Fn>
+static void mmb_range_for_each_overlap(const Map & m, const char * lo, const char * hi, BytesFn get_bytes, Fn && fn) {
+    if (m.empty() || lo >= hi) return;
+    auto it = m.lower_bound(lo);
+    if (it != m.begin()) {
+        auto prev = std::prev(it);
+        if (prev->first + get_bytes(prev->second) > lo) it = prev;
+    }
+    for (; it != m.end() && it->first < hi; ++it) {
+        fn(*it);
+    }
+}
+
+static bool mmb_set_has_in_range(const std::set<const char *> & s, const char * lo, const char * hi) {
+    if (s.empty() || lo >= hi) return false;
+    auto it = s.lower_bound(lo);
+    return it != s.end() && *it < hi;
+}
+
+static void mmb_set_erase_range(std::set<const char *> & s, const char * lo, const char * hi) {
+    if (s.empty() || lo >= hi) return;
+    auto it = s.lower_bound(lo);
+    while (it != s.end() && *it < hi) it = s.erase(it);
+}
+
+static void mmb_host_unpack_q4k_tiles(const uint8_t * tiled_src, uint8_t * q4k_dst, const int nt, const int NSB) {
+    auto unswap = [](const uint8_t * b, const int i) { return b[(i & ~3) | ((i & 3) == 1 ? 2 : (i & 3) == 2 ? 1 : (i & 3))]; };
+    const int nrows = nt * 16;
+    for (int row = 0; row < nrows; ++row) {
+        for (int sb = 0; sb < NSB; ++sb) {
+            const uint8_t * ti = tiled_src + ((size_t) (row / 16) * NSB + sb) * G2_TILE;
+            uint8_t * o = q4k_dst + ((size_t) row * NSB + sb) * 144;
+            const int r = row % 16;
+            memcpy(o, ti + r * 16, 16);
+            for (int c = 0; c < 8; ++c) {
+                for (int i = 0; i < 16; ++i) {
+                    o[16 + c * 16 + i] = unswap(ti + 256 + c * 256 + r * 16, i);
+                }
+            }
+        }
+    }
+}
+
 static bool mmb_g2_eligible(const ggml_tensor * w) {
     return w && w->type == GGML_TYPE_Q4_K && w->op == GGML_OP_NONE && w->view_src == nullptr && w->data && w->buffer &&
            ggml_backend_buffer_get_usage(w->buffer) == GGML_BACKEND_BUFFER_USAGE_WEIGHTS && ggml_is_contiguous(w) && w->ne[3] == 1 &&
@@ -4052,8 +4132,8 @@ static bool mmb_g2_down_eligible(const ggml_tensor * w) {
 bool ggml_cuda_mmb_r2_packed(const ggml_tensor * w) {   // any routed repacked layout (R2 Q5_1 down, G2 Q4_K, G6 Q6_K)
     if (!w || !w->data || (w->type != GGML_TYPE_Q5_1 && w->type != GGML_TYPE_Q4_K && w->type != GGML_TYPE_Q6_K)) return false;
     std::lock_guard<std::mutex> lock(g_r2_mutex);
-    const auto & m = w->type == GGML_TYPE_Q5_1 ? g_r2_packed : g_g2_packed;
-    return !m.empty() && m.count((const char *) w->data) > 0;
+    if (w->type == GGML_TYPE_Q5_1) return !g_r2_packed.empty() && g_r2_packed.count((const char *) w->data) > 0;
+    return !g_g2_packed.empty() && g_g2_packed.count((const char *) w->data) > 0;
 }
 
 bool ggml_cuda_mmb_g2_packed(const ggml_tensor * w) {
@@ -4062,47 +4142,102 @@ bool ggml_cuda_mmb_g2_packed(const ggml_tensor * w) {
     return !g_g2_packed.empty() && g_g2_packed.count((const char *) w->data) > 0;
 }
 
-void ggml_cuda_mmb_r2_forget(const void * base, const size_t size) {
-    mmb_dq_forget(base, size);   // dense R2 records share the buffer hooks
-    std::lock_guard<std::mutex> lock(g_r2_mutex);
+void ggml_cuda_mmb_r2_forget_locked(const void * base, const size_t size) {
+    if (!base || size == 0) return;
     const char * lo = (const char *) base, * hi = lo + size;
-    for (auto * packed : {&g_r2_packed, &g_g2_packed}) {
-        for (auto it = packed->begin(); it != packed->end();) {
-            if (it->first < hi && it->first + it->second > lo) {
-                if (it->first < lo || it->first + it->second > hi) {
+    bool changed = mmb_dq_forget(base, size);   // dense R2 records share the buffer hooks
+    {
+        std::lock_guard<std::mutex> lock(g_r2_mutex);
+        auto forget_routed = [&](auto & packed, auto get_bytes, const char * label) {
+            auto it = packed.lower_bound(lo);
+            if (it != packed.begin()) {
+                auto prev = std::prev(it);
+                if (prev->first + get_bytes(prev->second) > lo) it = prev;
+            }
+            while (it != packed.end() && it->first < hi) {
+                if (it->first < lo || it->first + get_bytes(it->second) > hi) {
                     GGML_ABORT("a %zu-byte write covers part of a weight repacked in place (%s): partial writes to it are not supported",
-                               size, packed == &g_r2_packed ? "down R2" : "GLU R2");
+                               size, label);
                 }
-                it = packed->erase(it);
-            } else ++it;
-        }
+                it = packed.erase(it);
+                changed = true;
+            }
+        };
+        forget_routed(g_r2_packed, [](size_t b) { return b; }, "down R2");
+        forget_routed(g_g2_packed, [](const g2_packed_record & r) { return r.bytes; }, "GLU R2");
+        mmb_set_erase_range(g_r2_failed, lo, hi);
+        mmb_set_erase_range(g_g2_failed, lo, hi);
+        mmb_update_record_counts();
     }
-    for (auto * failed : {&g_r2_failed, &g_g2_failed}) {
-        for (auto it = failed->begin(); it != failed->end();) {
-            if (*it >= lo && *it < hi) it = failed->erase(it); else ++it;
-        }
-    }
+    if (changed) g_repack_epoch.fetch_add(1, std::memory_order_acq_rel);
 }
 
-// whole-tensor read of a G2 / G6 tensor: the device bytes, converted back to the Q4_K / Q6_K layout on the host
+bool ggml_cuda_mmb_range_has_record_locked(const void * base, const size_t size) {
+    if (!base || size == 0) return false;
+    if (mmb_dq_overlaps(base, size)) return true;
+    if (g_r2_records_count.load(std::memory_order_acquire) == 0) return false;
+    const char * lo = (const char *) base, * hi = lo + size;
+    std::lock_guard<std::mutex> lock(g_r2_mutex);
+    return mmb_range_overlaps_map(g_r2_packed, lo, hi, [](size_t b) { return b; }) ||
+           mmb_range_overlaps_map(g_g2_packed, lo, hi, [](const g2_packed_record & r) { return r.bytes; }) ||
+           mmb_set_has_in_range(g_r2_failed, lo, hi) ||
+           mmb_set_has_in_range(g_g2_failed, lo, hi);
+}
+
+void ggml_cuda_mmb_r2_forget(const void * base, const size_t size) {
+    if (!base || size == 0) return;
+    // Fast read-only check under shared lock so writes/frees of unrelated buffers do not stall graph_compute.
+    {
+        std::shared_lock<std::shared_mutex> slock(g_repack_rwlock);
+        if (!ggml_cuda_mmb_range_has_record_locked(base, size)) return;
+    }
+
+    std::unique_lock<std::shared_mutex> repack_lock(g_repack_rwlock);
+    ggml_cuda_mmb_r2_forget_locked(base, size);
+}
+
+// whole-tensor read of a G2 / G6 tensor: the device bytes, converted back to the Q4_K / Q6_K layout on the host.
+// Only handles reads of the exact packed weight itself; views/reshapes and partial reads fall back to restore.
 bool ggml_cuda_mmb_g2_read(const ggml_tensor * t, void * data, const size_t offset, const size_t size) {
-    if (offset != 0 || size != ggml_nbytes(t) || !ggml_cuda_mmb_g2_packed(t)) return false;
-    const bool q6 = t->type == GGML_TYPE_Q6_K;
-    const int M = (int) t->ne[1], NSB = (int) (t->ne[0] / 256), E = (int) t->ne[2];
-    const size_t eb = t->nb[2], bsz = q6 ? 210 : 144, tile = q6 ? G6_TILE : G2_TILE;
+    if (!t || !t->data || t->view_src != nullptr || offset != 0 || size == 0 || size != ggml_nbytes(t) ||
+            !ggml_is_contiguous(t) || t->ne[3] != 1) return false;
+    if (t->type != GGML_TYPE_Q4_K && t->type != GGML_TYPE_Q6_K) return false;
+    std::shared_lock<std::shared_mutex> repack_lock(g_repack_rwlock);
+    g2_packed_record rec{};
+    bool found = false;
+    {
+        std::lock_guard<std::mutex> lock(g_r2_mutex);
+        const char * key = (const char *) t->data;
+        auto it = g_g2_packed.find(key);
+        if (it != g_g2_packed.end()) {
+            rec = it->second;
+            found = true;
+        }
+    }
+    if (!found) return false;
+    const bool q6 = rec.q6;
+    if (size != rec.bytes || (t->type == GGML_TYPE_Q6_K) != q6 ||
+            t->ne[0] != rec.K || t->ne[1] != rec.M || t->ne[2] != rec.E) {
+        return false;
+    }
+    const int M = rec.M, NSB = rec.K / 256, E = rec.E;
+    const size_t bsz = q6 ? 210 : 144, eb = (size_t) M * NSB * bsz, tile = q6 ? G6_TILE : G2_TILE;
+    GGML_ASSERT(size == (size_t) E * eb);
     std::vector<uint8_t> src(size);
-    CUDA_CHECK(cudaMemcpy(src.data(), t->data, size, cudaMemcpyDeviceToHost));
+    CUDA_CHECK(cudaMemcpyAsync(src.data(), t->data, size, cudaMemcpyDeviceToHost, cudaStreamPerThread));
+    CUDA_CHECK(cudaStreamSynchronize(cudaStreamPerThread));
     uint8_t * out = (uint8_t *) data;
+    if (!q6) {
+        for (int e = 0; e < E; ++e) {
+            mmb_host_unpack_q4k_tiles(src.data() + (size_t) e * eb, out + (size_t) e * eb, M / 16, NSB);
+        }
+        return true;
+    }
     auto unswap = [](const uint8_t * b, const int i) { return b[(i & ~3) | ((i & 3) == 1 ? 2 : (i & 3) == 2 ? 1 : (i & 3))]; };
     for (int e = 0; e < E; ++e) for (int row = 0; row < M; ++row) for (int sb = 0; sb < NSB; ++sb) {
         const uint8_t * ti = src.data() + (size_t) e * eb + ((size_t) (row / 16) * NSB + sb) * tile;
         uint8_t * o = out + (size_t) e * eb + ((size_t) row * NSB + sb) * bsz;
         const int r = row % 16;
-        if (!q6) {
-            memcpy(o, ti + r * 16, 16);
-            for (int c = 0; c < 8; ++c) for (int i = 0; i < 16; ++i) o[16 + c * 16 + i] = unswap(ti + 256 + c * 256 + r * 16, i);
-            continue;
-        }
         memset(o, 0, 192);
         memcpy(o + 192, ti + r * 16, 16);
         memcpy(o + 208, ti + G6_D + r * 2, 2);
@@ -4127,11 +4262,12 @@ bool ggml_cuda_mmb_g2_read(const ggml_tensor * t, void * data, const size_t offs
 }
 
 const char * ggml_cuda_mmb_r2_layout(const void * base, const size_t size) {
+    if (!base || size == 0) return nullptr;
     if (mmb_dq_overlaps(base, size)) return "dense R2";
     std::lock_guard<std::mutex> lock(g_r2_mutex);
     const char * lo = (const char *) base, * hi = lo + size;
-    for (const auto & p : g_r2_packed) if (p.first < hi && p.first + p.second > lo) return "down R2";
-    for (const auto & p : g_g2_packed) if (p.first < hi && p.first + p.second > lo) return "GLU R2";
+    if (mmb_range_overlaps_map(g_r2_packed, lo, hi, [](size_t b) { return b; })) return "down R2";
+    if (mmb_range_overlaps_map(g_g2_packed, lo, hi, [](const g2_packed_record & r) { return r.bytes; })) return "GLU R2";
     return nullptr;
 }
 
@@ -4140,7 +4276,7 @@ const char * ggml_cuda_mmb_r2_layout(const void * base, const size_t size) {
 // small temporary buffer and repacked from it back into the tensor's own memory.
 void ggml_cuda_mmb_down_r2_prepare(ggml_backend_cuda_context & ctx, const ggml_tensor * w) {
     if (!mmb_enabled(ctx) || !mmb_r2_eligible(w)) return;
-    std::lock_guard<std::mutex> repack_lock(g_repack_mutex);
+    std::unique_lock<std::shared_mutex> repack_lock(g_repack_rwlock);
     const char * key = (const char *) w->data;
     {
         std::lock_guard<std::mutex> lock(g_r2_mutex);
@@ -4148,6 +4284,9 @@ void ggml_cuda_mmb_down_r2_prepare(ggml_backend_cuda_context & ctx, const ggml_t
     }
     const int M = (int) w->ne[1], NB = (int) (w->ne[0] / 32), E = (int) w->ne[2];
     const size_t eb = w->nb[2], bytes = (size_t) E * eb, nblk = bytes / 24;
+    // Synchronize the device before the check kernel so any queued async weight upload has completed.
+    ggml_cuda_set_device(ctx.device);
+    CUDA_CHECK(cudaDeviceSynchronize());
     cudaStream_t stream = ctx.stream();
     ggml_cuda_pool_alloc<int> bad(ctx.pool(), 1);
     CUDA_CHECK(cudaMemsetAsync(bad.get(), 0, sizeof(int), stream));
@@ -4160,11 +4299,10 @@ void ggml_cuda_mmb_down_r2_prepare(ggml_backend_cuda_context & ctx, const ggml_t
         GGML_LOG_WARN("mmb_down_r2: %s has a Q5_1 scale outside the f16 d*2^19 range; it keeps the Q5_1 layout\n", w->name);
         std::lock_guard<std::mutex> lock(g_r2_mutex);
         g_r2_failed.insert(key);
+        mmb_update_record_counts();
         return;
     }
     constexpr int CHUNK = 16;   // experts per temporary copy (16 x 1.2 MB)
-    ggml_cuda_set_device(ctx.device);
-    CUDA_CHECK(cudaDeviceSynchronize());
     {
         ggml_cuda_pool_alloc<uint8_t> tmp(ctx.pool(), (size_t) CHUNK * eb);
         for (int e0 = 0; e0 < E; e0 += CHUNK) {
@@ -4177,8 +4315,12 @@ void ggml_cuda_mmb_down_r2_prepare(ggml_backend_cuda_context & ctx, const ggml_t
         }
         CUDA_CHECK(cudaStreamSynchronize(stream));
     }
-    std::lock_guard<std::mutex> lock(g_r2_mutex);
-    g_r2_packed[key] = bytes;
+    {
+        std::lock_guard<std::mutex> lock(g_r2_mutex);
+        g_r2_packed[key] = bytes;
+        mmb_update_record_counts();
+    }
+    g_repack_epoch.fetch_add(1, std::memory_order_acq_rel);
 }
 
 // R2 routed down (MMB path). Returns false (nothing launched) only for a tensor that is not repacked.
@@ -4222,6 +4364,8 @@ static void mmb_g2_repack(ggml_backend_cuda_context & ctx, const std::vector<con
     const bool q6 = w0->type == GGML_TYPE_Q6_K;
     const int M = (int) w0->ne[1], NSB = (int) (w0->ne[0] / 256), E = (int) w0->ne[2];
     const size_t bsz = q6 ? 210 : 144, eb = w0->nb[2], bytes = (size_t) E * eb, n = bytes / bsz;
+    ggml_cuda_set_device(ctx.device);
+    CUDA_CHECK(cudaDeviceSynchronize());
     cudaStream_t stream = ctx.stream();
     ggml_cuda_pool_alloc<int> bad(ctx.pool(), 1);
     CUDA_CHECK(cudaMemsetAsync(bad.get(), 0, sizeof(int), stream));
@@ -4238,11 +4382,10 @@ static void mmb_g2_repack(ggml_backend_cuda_context & ctx, const std::vector<con
         GGML_LOG_WARN("mmb_g2: %s has a Q4_K sub-block scale d*sc >= 0.25; it keeps the Q4_K layout\n", w0->name);
         std::lock_guard<std::mutex> lock(g_r2_mutex);
         for (const ggml_tensor * w : ws) g_g2_failed.insert((const char *) w->data);
+        mmb_update_record_counts();
         return;
     }
     constexpr int CHUNK = 16;   // experts per temporary copy
-    ggml_cuda_set_device(ctx.device);
-    CUDA_CHECK(cudaDeviceSynchronize());
     {
         ggml_cuda_pool_alloc<uint8_t> tmp(ctx.pool(), (size_t) CHUNK * eb);
         for (const ggml_tensor * w : ws) {
@@ -4258,18 +4401,24 @@ static void mmb_g2_repack(ggml_backend_cuda_context & ctx, const std::vector<con
         }
         CUDA_CHECK(cudaStreamSynchronize(stream));
     }
-    std::lock_guard<std::mutex> lock(g_r2_mutex);
-    for (const ggml_tensor * w : ws) g_g2_packed[(const char *) w->data] = bytes;
+    {
+        std::lock_guard<std::mutex> lock(g_r2_mutex);
+        const int K = (int) w0->ne[0];
+        for (const ggml_tensor * w : ws) g_g2_packed[(const char *) w->data] = g2_packed_record{bytes, M, K, E, q6};
+        mmb_update_record_counts();
+    }
+    g_repack_epoch.fetch_add(1, std::memory_order_acq_rel);
 }
 
 // GLU R2: a routed Q4_K gate/up pair to the G2 layout; the pair is packed together or not at all
 void ggml_cuda_mmb_glu_r2_prepare(ggml_backend_cuda_context & ctx, const ggml_tensor * gw, const ggml_tensor * uw) {
     if (!mmb_enabled(ctx)) return;
     if (!mmb_g2_eligible(gw) || !mmb_g2_eligible(uw) || gw->data == uw->data || !ggml_are_same_shape(gw, uw) || gw->nb[2] != uw->nb[2]) return;
-    std::lock_guard<std::mutex> repack_lock(g_repack_mutex);
+    std::unique_lock<std::shared_mutex> repack_lock(g_repack_rwlock);
     {
         std::lock_guard<std::mutex> lock(g_r2_mutex);
         const char * kg = (const char *) gw->data, * ku = (const char *) uw->data;
+        const size_t bytes = (size_t) gw->ne[2] * gw->nb[2];
         if (g_g2_failed.count(kg) || g_g2_failed.count(ku)) return;
         if (g_g2_packed.count(kg) && g_g2_packed.count(ku)) return;
         GGML_ASSERT(!g_g2_packed.count(kg) && !g_g2_packed.count(ku));   // a pair is packed together
@@ -4285,10 +4434,12 @@ bool ggml_cuda_mmb_down_g2_wanted(ggml_backend_cuda_context & ctx, const ggml_te
 // G2 down: a routed Q4_K / Q6_K down [768, M, E] to the G2 / G6 layout (mmb_g2_kernel<768, *, false, Q6>)
 void ggml_cuda_mmb_down_g2_prepare(ggml_backend_cuda_context & ctx, const ggml_tensor * w) {
     if (!mmb_enabled(ctx) || !mmb_g2_down_eligible(w)) return;
-    std::lock_guard<std::mutex> repack_lock(g_repack_mutex);
+    std::unique_lock<std::shared_mutex> repack_lock(g_repack_rwlock);
     {
         std::lock_guard<std::mutex> lock(g_r2_mutex);
-        if (g_g2_failed.count((const char *) w->data) || g_g2_packed.count((const char *) w->data)) return;
+        const char * k = (const char *) w->data;
+        const size_t bytes = (size_t) w->ne[2] * w->nb[2];
+        if (g_g2_failed.count(k) || g_g2_packed.count(k)) return;
     }
     mmb_g2_repack(ctx, {w});
 }
@@ -4641,7 +4792,7 @@ void ggml_cuda_mmb_dense_r2_prepare(ggml_backend_cuda_context & ctx, const ggml_
     if (!w || w->type != GGML_TYPE_Q8_0 || w->op != GGML_OP_NONE || w->view_src != nullptr || !w->data || !w->buffer ||
             ggml_backend_buffer_get_usage(w->buffer) != GGML_BACKEND_BUFFER_USAGE_WEIGHTS || !ggml_is_contiguous(w) ||
             w->ne[2] != 1 || w->ne[3] != 1 || !mmb_tq8_shape(w->ne[1], w->ne[0])) return;
-    std::lock_guard<std::mutex> repack_lock(g_repack_mutex);
+    std::unique_lock<std::shared_mutex> repack_lock(g_repack_rwlock);
     const char * key = (const char *) w->data;
     if (ggml_cuda_mmb_dq_packed(w)) return;
     ggml_cuda_set_device(ctx.device);
@@ -4663,7 +4814,14 @@ void ggml_cuda_mmb_dense_r2_prepare(ggml_backend_cuda_context & ctx, const ggml_
         }
         CUDA_CHECK(cudaStreamSynchronize(stream));
     }
-    std::lock_guard<std::mutex> lock(g_dq_mutex);
-    g_dq_packed[key] = bytes;
-    g_dq_count.store((int) g_dq_packed.size());
+    {
+        std::lock_guard<std::mutex> lock(g_dq_mutex);
+        g_dq_packed[key] = bytes;
+        g_dq_count.store((int) g_dq_packed.size(), std::memory_order_release);
+    }
+    g_repack_epoch.fetch_add(1, std::memory_order_acq_rel);
+}
+
+uint64_t ggml_cuda_mmb_repack_epoch() {
+    return g_repack_epoch.load(std::memory_order_acquire);
 }
