@@ -2595,6 +2595,43 @@ static bool ggml_cuda_should_fuse_mul_mat_q(const ggml_tensor * up, const ggml_t
     return ggml_cuda_mmq_fusion_is_efficient(x_up->type, ggml_prec_get_src(up, 1), x_up->ne[1], ncols, nchannels, device);
 }
 
+static constexpr int64_t GGML_CUDA_EXACT_Q8_0_MAX_M = 1LL << 19; // 524288 (> 248320 Qwen3.8 head)
+static constexpr int64_t GGML_CUDA_EXACT_Q8_0_MAX_K = 1LL << 16; // 65536
+static constexpr int64_t GGML_CUDA_EXACT_Q8_0_MAX_N = 2*MMVQ_MAX_BATCH_SIZE; // 16
+
+static constexpr bool ggml_cuda_exact_q8_0_group_ok(
+        const int cc, const ggml_type type0, const bool packed, const ggml_type type1, const ggml_type type_dst,
+        const int64_t ne00, const int64_t ne01, const int64_t ne11,
+        const size_t nb00, const size_t nb01, const size_t nb10, const size_t nb11, const size_t nb0, const size_t nb1,
+        const bool is_2d) {
+    return cc == GGML_CUDA_CC_OFFSET_AMD + 0x1151 &&
+        type0 == GGML_TYPE_Q8_0 && !packed &&
+        type1 == GGML_TYPE_F32 && type_dst == GGML_TYPE_F32 &&
+        is_2d &&
+        ne00 > 0 && ne00 % QK8_0 == 0 && ne00 <= GGML_CUDA_EXACT_Q8_0_MAX_K &&
+        ne01 > 0 && ne01 <= GGML_CUDA_EXACT_Q8_0_MAX_M &&
+        ne11 > MMVQ_MAX_BATCH_SIZE && ne11 <= GGML_CUDA_EXACT_Q8_0_MAX_N &&
+        nb00 == sizeof(block_q8_0) && nb01 == size_t(ne00 / QK8_0)*sizeof(block_q8_0) &&
+        nb10 == sizeof(float) && nb11 == size_t(ne00)*sizeof(float) &&
+        nb0 == sizeof(float) && nb1 == size_t(ne01)*sizeof(float);
+}
+
+static_assert(GGML_CUDA_EXACT_Q8_0_MAX_M*(GGML_CUDA_EXACT_Q8_0_MAX_K / QK8_0) <= INT_MAX);
+static_assert(int64_t(MMVQ_MAX_BATCH_SIZE)*GGML_CUDA_EXACT_Q8_0_MAX_M <= INT_MAX);
+static constexpr bool ggml_cuda_exact_q8_0_shape_ok(const int64_t k, const int64_t m, const int64_t n, const int64_t row_blocks = 0) {
+    const size_t nb01 = size_t(row_blocks ? row_blocks : k / QK8_0)*sizeof(block_q8_0);
+    return ggml_cuda_exact_q8_0_group_ok(GGML_CUDA_CC_OFFSET_AMD + 0x1151, GGML_TYPE_Q8_0, false,
+        GGML_TYPE_F32, GGML_TYPE_F32, k, m, n, sizeof(block_q8_0), nb01,
+        sizeof(float), size_t(k)*sizeof(float), sizeof(float), size_t(m)*sizeof(float), true);
+}
+static_assert( ggml_cuda_exact_q8_0_shape_ok(5120, 248320, 16));
+static_assert( ggml_cuda_exact_q8_0_shape_ok(GGML_CUDA_EXACT_Q8_0_MAX_K, GGML_CUDA_EXACT_Q8_0_MAX_M, 16));
+static_assert(!ggml_cuda_exact_q8_0_shape_ok(5120, GGML_CUDA_EXACT_Q8_0_MAX_M + 1, 16));
+static_assert(!ggml_cuda_exact_q8_0_shape_ok(GGML_CUDA_EXACT_Q8_0_MAX_K + QK8_0, 248320, 16));
+static_assert(!ggml_cuda_exact_q8_0_shape_ok(5120, 248320, 17));
+static_assert(!ggml_cuda_exact_q8_0_shape_ok(512, 4097, 9, 524288));
+static_assert(!ggml_cuda_exact_q8_0_shape_ok(32, 1LL << 30, 9));
+
 static void ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
     GGML_TENSOR_BINARY_OP_LOCALS
 
@@ -2644,12 +2681,22 @@ static void ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
     const int64_t mmvf_ncols = ggml_get_op_params_i32(dst, 1) == GGML_HINT_EXACT_BATCH && src0->type == GGML_TYPE_BF16 ? 1 : ne11;
     if (ggml_get_op_params_i32(dst, 1) == GGML_HINT_EXACT_BATCH && ne11 > MMVQ_MAX_BATCH_SIZE &&
             ggml_cuda_should_use_mmvq(src0->type, cc, 1, src0->ne[1], src0->ne[0])) {
-        // Keep the single-column arithmetic when an exact batch exceeds the matvec limit.
-        for (int64_t col = 0; col < ne11; ++col) {
+        // Keep single-column arithmetic when an exact batch exceeds MMVQ_MAX_BATCH_SIZE.
+        // Radeon 8065S (gfx1151), ROCm 10.2.0, 2026-12-27: contiguous unpacked 2D F32 Q8_0 groups of up to 8
+        // (mul_mat_vec_q and mul_mat_vec_q4_columns: 1 wave, 1 row/block) match the RDNA3.5 fused and generic
+        // n == 1 paths bit for bit; can hit Qwen3.5 NextN 9..16-col head/QKV. Cap M, K and N <= 16 so every
+        // 32-bit block and dst index fits. Recheck if MMVQ_PARAMETERS_RDNA3_5, fused Q8_0 MMVQ, or Q8_0 multi-column kernels change.
+        const bool is_2d = ne02 == 1 && ne03 == 1 && ne12 == 1 && ne13 == 1 && ne2 == 1 && ne3 == 1 &&
+            ne10 == ne00 && ne0 == ne01 && ne1 == ne11;
+        const bool exact_group = ggml_cuda_exact_q8_0_group_ok(
+            cc, src0->type, ggml_cuda_mmb_dq_packed(src0), src1->type, dst->type,
+            ne00, ne01, ne11, nb00, nb01, nb10, nb11, nb0, nb1, is_2d);
+        const int64_t group = exact_group ? MMVQ_MAX_BATCH_SIZE : 1;
+        for (int64_t col = 0; col < ne11; col += group) {
             ggml_tensor src1_col = *src1;
             ggml_tensor dst_col = *dst;
-            src1_col.ne[1] = 1;
-            dst_col.ne[1] = 1;
+            src1_col.ne[1] = std::min(group, ne11 - col);
+            dst_col.ne[1] = src1_col.ne[1];
             src1_col.data = (char *) src1->data + col*nb11;
             dst_col.data = (char *) dst->data + col*nb1;
             dst_col.src[1] = &src1_col;

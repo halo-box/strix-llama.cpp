@@ -8924,50 +8924,82 @@ struct test_mul_mat_group : public test_case {
 
 struct test_mul_mat_exact_batch : public test_case {
     const ggml_type type_a;
-    const int64_t m;
-    const int64_t n;
-    const int64_t k;
+    const int64_t m, n, k, k_v;
+    const bool special_inputs;
+    bool bad_cancel = false;
 
-    test_mul_mat_exact_batch(ggml_type type_a, int64_t m, int64_t n, int64_t k) : type_a(type_a), m(m), n(n), k(k) {}
+    test_mul_mat_exact_batch(ggml_type type_a, int64_t m, int64_t n, int64_t k, int64_t k_v = 0, bool special_inputs = false)
+        : type_a(type_a), m(m), n(n), k(k), k_v(k_v), special_inputs(special_inputs) {}
 
     std::string vars() override {
-        return VARS_TO_STR4(type_a, m, n, k);
+        return VARS_TO_STR4(type_a, m, n, k) + ",exact=1" + (k_v ? ",k_v=" + std::to_string(k_v) : "") + (special_inputs ? ",special=1" : "");
     }
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
-        ggml_tensor * a = ggml_new_tensor_2d(ctx, type_a, k, m);
-        ggml_tensor * b = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k, n);
+        ggml_tensor * a = ggml_new_tensor_2d(ctx, type_a, k_v ? k_v : k, m);
+        ggml_tensor * b = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k_v ? k_v + 2 : k, n);
+        ggml_set_name(a, "a");
+        ggml_set_name(b, "b");
+        if (k_v) {
+            a = ggml_view_2d(ctx, a, k, m, a->nb[1], ggml_type_size(type_a));
+            b = ggml_view_2d(ctx, b, k, n, b->nb[1], 4*sizeof(float));
+        }
         ggml_tensor * batch = ggml_mul_mat(ctx, a, b);
         ggml_mul_mat_set_hint(batch, GGML_HINT_EXACT_BATCH);
 
-        ggml_tensor * diff = nullptr;
+        ggml_tensor * singles = nullptr;
         for (int64_t col = 0; col < n; ++col) {
-            ggml_tensor * b_col = ggml_view_2d(ctx, b, k, 1, b->nb[1], col*b->nb[1]);
-            ggml_tensor * single = ggml_mul_mat(ctx, a, b_col);
-            ggml_tensor * batch_col = ggml_view_2d(ctx, batch, m, 1, batch->nb[1], col*batch->nb[1]);
-            ggml_tensor * col_diff = ggml_sub(ctx, batch_col, single);
-            diff = diff == nullptr ? col_diff : ggml_concat(ctx, diff, col_diff, 1);
+            ggml_tensor * single = ggml_mul_mat(ctx, a, ggml_view_2d(ctx, b, k, 1, b->nb[1], col*b->nb[1]));
+            singles = singles ? ggml_concat(ctx, singles, single, 1) : single;
         }
-        return diff;
+        return ggml_concat(ctx, batch, singles, 1);
     }
 
-    std::string op_desc(ggml_tensor * t) override {
-        GGML_UNUSED(t);
-        return ggml_op_name(GGML_OP_MUL_MAT);
+    void initialize_tensors(ggml_context * ctx) override {
+        test_case::initialize_tensors(ctx);
+        if (!special_inputs || k < 2080) { return; }
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
+            if (std::string(t->name) == "a" && t->type == GGML_TYPE_Q8_0) {
+                std::vector<float> f(t->ne[0], 0.0f); // row 0: -2^24, +2^24, +1 across blocks 0, 8, 64; other rows zero
+                f[0] = -4096.0f; f[31] = 127.0f*4096.0f; f[8*32] = 4096.0f; f[8*32 + 31] = 127.0f*4096.0f; f[64*32] = 1.0f; f[64*32 + 31] = 127.0f;
+                std::vector<uint8_t> q(ggml_nbytes(t), 0);
+                ggml_quantize_chunk(t->type, f.data(), q.data(), 0, 1, t->ne[0], nullptr);
+                ggml_backend_tensor_set(t, q.data(), 0, q.size());
+            } else if (std::string(t->name) == "b" && t->type == GGML_TYPE_F32) {
+                std::vector<float> f(ggml_nelements(t), 0.0f);
+                const int64_t kb = t->ne[0];
+                if (n > 1) { std::fill(f.begin() + kb, f.begin() + 2*kb, -0.0f); } // col 0: +0, col 1: -0
+                for (int64_t c = 2; c < n; ++c) {
+                    f[c*kb] = 4096.0f; f[c*kb + 1] = 127.0f*4096.0f; f[c*kb + 8*32] = 4096.0f; f[c*kb + 8*32 + 1] = 127.0f*4096.0f; f[c*kb + 64*32] = 1.0f; f[c*kb + 64*32 + 1] = 127.0f;
+                }
+                ggml_backend_tensor_set(t, f.data(), 0, ggml_nbytes(t));
+            }
+        }
     }
 
-    double err(const float * a, const float * b, size_t n) override {
+    std::string op_desc(ggml_tensor * t) override { GGML_UNUSED(t); return ggml_op_name(GGML_OP_MUL_MAT); }
+
+    double err(const float * a, const float * b, size_t len) override {
         GGML_UNUSED(b);
-        double max_abs = 0.0;
-        for (size_t i = 0; i < n; ++i) {
-            max_abs = std::max(max_abs, std::abs((double) a[i]));
+        const size_t half = len / 2;
+        bad_cancel = special_inputs && n > 2 && a[2*m] != 1.0f;
+        for (size_t i = 0; i < half; ++i) {
+            if (memcmp(&a[i], &a[half + i], sizeof(float)) != 0) {
+                return std::max(1e-30, std::abs((double) a[i] - (double) a[half + i]));
+            }
         }
-        return max_abs;
+        return 0.0;
     }
 
     double max_err() override { return 0.0; }
-    double max_err(ggml_backend_t backend) override { GGML_UNUSED(backend); return 0.0; }
-
+    double max_err(ggml_backend_t backend) override {
+        ggml_backend_dev_t dev = ggml_backend_get_device(backend);
+        const char * reg = ggml_backend_reg_name(ggml_backend_dev_backend_reg(dev));
+        if (bad_cancel && strcmp(reg, "ROCm") == 0 && ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_IGPU) {
+            return -1.0;
+        }
+        return 0.0;
+    }
     bool run_whole_graph() override { return true; }
 };
 
@@ -18655,6 +18687,19 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         for (int64_t n : {2, 3, 4}) {
             test_cases.emplace_back(new test_mul_mat_exact_batch(GGML_TYPE_Q8_0, m, n, k));
         }
+    }
+    // exact-batch Q8_0 groups on gfx1151: widths 9..16 (and 17 fallback), odd M, K=2048/4096/5120, pitched fallback, order-sensitive cancellation
+    for (int64_t n : {9, 10, 11, 12, 13, 14, 15, 16, 17}) {
+        test_cases.emplace_back(new test_mul_mat_exact_batch(GGML_TYPE_Q8_0, 129, n, 2048));
+    }
+    for (int64_t k : {4096, 5120}) {
+        for (int64_t n : {9, 12, 16, 17}) {
+            test_cases.emplace_back(new test_mul_mat_exact_batch(GGML_TYPE_Q8_0, 129, n, k));
+        }
+    }
+    for (int64_t n : {12, 16}) {
+        test_cases.emplace_back(new test_mul_mat_exact_batch(GGML_TYPE_Q8_0, 129, n, 2048, 2112));
+        test_cases.emplace_back(new test_mul_mat_exact_batch(GGML_TYPE_Q8_0, 129, n, 4096, 0, true));
     }
 
     // m == 1, with n on both sides of MMVF_MAX_BATCH_SIZE (8): mmvf below, operand swap above
