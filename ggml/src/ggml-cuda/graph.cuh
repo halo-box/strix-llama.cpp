@@ -62,6 +62,10 @@ struct ggml_cuda_graph {
         int32_t  node_src_type[GGML_MAX_SRC];
     };
     std::vector<node_properties> node_props;
+#if defined(GGML_USE_HIP)
+    uint64_t fattn_gqa16_plan_gen = 0;
+    uint64_t fattn_gqa16_nodes    = 0;
+#endif
 
     bool is_enabled() const {
         static const bool disable_cuda_graphs_due_to_env = (getenv("GGML_CUDA_DISABLE_GRAPHS") != nullptr);

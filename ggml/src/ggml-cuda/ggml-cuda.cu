@@ -27,6 +27,7 @@
 #include "ggml-cuda/cumsum.cuh"
 #include "ggml-cuda/diag.cuh"
 #include "ggml-cuda/fattn.cuh"
+#include "ggml-cuda/fattn-gqa16.cuh"
 #include "ggml-cuda/fp8.cuh"
 #include "ggml-cuda/fwht.cuh"
 #include "ggml-cuda/getrows.cuh"
@@ -839,6 +840,10 @@ ggml_backend_cuda_context::ggml_backend_cuda_context(int device) :
     device(device),
     name(GGML_CUDA_NAME + std::to_string(device)),
     concurrent_stream_context(std::make_unique<ggml_cuda_stream_context>()) {
+#if defined(GGML_USE_HIP)
+    const char * env_disable = getenv("GGML_CUDA_DISABLE_FATTN_GQA16");
+    fattn_gqa16_disabled = (env_disable != nullptr && std::atoi(env_disable) != 0);
+#endif
 }
 
 #ifdef USE_CUDA_GRAPH
@@ -986,8 +991,24 @@ ggml_backend_cuda_context::~ggml_backend_cuda_context() {
         topk_counter = nullptr;
     }
 
-    if (mmb) {
-        // Queued work and captured graphs can still reference the MMB buffers.
+#if defined(GGML_USE_HIP)
+    if (fattn_gqa16_dispatches > 0 || fattn_gqa16_replays > 0) {
+        GGML_LOG_DEBUG("ggml_cuda_fattn_gqa16: direct=%llu replayed=%llu\n",
+                       (unsigned long long) fattn_gqa16_dispatches,
+                       (unsigned long long) fattn_gqa16_replays);
+    }
+    bool has_gqa16_scratch = false;
+    for (int j = 0; j < GGML_CUDA_MAX_STREAMS; ++j) {
+        if (fattn_gqa16_scratch[j] != nullptr) {
+            has_gqa16_scratch = true;
+            break;
+        }
+    }
+#else
+    bool has_gqa16_scratch = false;
+#endif
+    if (mmb || has_gqa16_scratch) {
+        // Queued work and captured graphs can still reference MMB or GQA16 scratch buffers.
         for (int i = 0; i < GGML_CUDA_MAX_DEVICES; ++i) {
             for (int j = 0; j < GGML_CUDA_MAX_STREAMS; ++j) {
                 if (streams[i][j]) {
@@ -1000,7 +1021,14 @@ ggml_backend_cuda_context::~ggml_backend_cuda_context() {
 #ifdef USE_CUDA_GRAPH
         cuda_graphs.clear();
 #endif
-        ggml_cuda_mmb_release_all(*this);
+        if (mmb) {
+            ggml_cuda_mmb_release_all(*this);
+        }
+#if defined(GGML_USE_HIP)
+        if (has_gqa16_scratch) {
+            ggml_cuda_fattn_gqa16_free_scratch(*this);
+        }
+#endif
     }
 
     if (copy_event != nullptr) {
@@ -8692,6 +8720,10 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
     ggml_cuda_concurrent_event * concurrent_event           = nullptr;
     bool                         should_launch_concurrent_events = false;
 
+#if defined(GGML_USE_HIP)
+    const uint64_t gqa16_dispatches_before = cuda_ctx->fattn_gqa16_dispatches;
+#endif
+
 #ifdef USE_CUDA_GRAPH
     ggml_cuda_graph * graph      = use_cuda_graph ? cuda_ctx->cuda_graph(graph_key) : nullptr;
     const int         chunk_size = ggml_cuda_graph_chunk_size();
@@ -9000,6 +9032,10 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                 CUDA_CHECK(cudaGraphExecDestroy(graph->instances[i]));
             }
             graph->instances.resize(n_chunks);
+#if defined(GGML_USE_HIP)
+            graph->fattn_gqa16_nodes = cuda_ctx->fattn_gqa16_dispatches - gqa16_dispatches_before;
+#endif
+            cuda_ctx->graph_captures++;
             graph_evaluated_or_captured = true; // CUDA graph has been captured
 
             std::lock_guard<std::mutex> lock(ggml_cuda_lock);
@@ -9016,6 +9052,10 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
         for (cudaGraphExec_t instance : graph->instances) {
             CUDA_CHECK(cudaGraphLaunch(instance, cuda_ctx->stream()));
         }
+#if defined(GGML_USE_HIP)
+        cuda_ctx->fattn_gqa16_replays += graph->fattn_gqa16_nodes;
+#endif
+        cuda_ctx->graph_replays++;
 #else
         GGML_UNUSED(graph_key);
         graph_evaluated_or_captured = true;
@@ -9247,11 +9287,20 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
 
     ggml_cuda_graph * graph = cuda_ctx->cuda_graph(graph_key);
     if (graph->is_enabled()) {
+#if defined(GGML_USE_HIP)
+        const bool gqa16_gen_changed = graph->fattn_gqa16_plan_gen != cuda_ctx->fattn_gqa16_plan_gen;
+        if (gqa16_gen_changed) {
+            graph->fattn_gqa16_plan_gen = cuda_ctx->fattn_gqa16_plan_gen;
+            graph->uid = 0;
+        }
+#else
+        const bool gqa16_gen_changed = false;
+#endif
         // graph->uid is set only for a compatible graph (see ggml_cuda_graph_update_required), so a reused graph needs no new check
-        const bool graph_reused     = cgraph->uid != 0 && cgraph->uid == graph->uid;
+        const bool graph_reused     = !gqa16_gen_changed && cgraph->uid != 0 && cgraph->uid == graph->uid;
         const bool graph_compatible = graph_reused || ggml_cuda_graph_check_compability(cgraph);
         if (graph_compatible) {
-            const bool properties_changed = ggml_cuda_graph_update_required(cuda_ctx, cgraph);
+            const bool properties_changed = ggml_cuda_graph_update_required(cuda_ctx, cgraph) || gqa16_gen_changed;
 
             if (!graph->warmup_complete) {
                 // Warmup: need at least 2 calls with no property change on the 2nd call
@@ -9282,6 +9331,14 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
 #endif // USE_CUDA_GRAPH
 
     if (use_cuda_graph && cuda_graph_update_required) {
+#if defined(GGML_USE_HIP)
+        ggml_cuda_fattn_gqa16_preflight(*cuda_ctx, cgraph);
+#ifdef USE_CUDA_GRAPH
+        if (graph != nullptr) {
+            graph->fattn_gqa16_plan_gen = cuda_ctx->fattn_gqa16_plan_gen;
+        }
+#endif
+#endif
         // Start CUDA graph capture
         {
             std::lock_guard<std::mutex> lock(ggml_cuda_lock);
@@ -11553,6 +11610,71 @@ static ggml_backend_feature * ggml_backend_cuda_get_features(ggml_backend_reg_t 
     GGML_UNUSED(reg);
 }
 
+// Debug / test-only hooks (unstable ABI).
+#if defined(GGML_USE_HIP)
+static bool ggml_backend_debug_fattn_gqa16_supported(ggml_backend_t backend) {
+    if (!backend || !ggml_backend_is_cuda(backend)) {
+        return false;
+    }
+    const ggml_backend_cuda_context * ctx = (const ggml_backend_cuda_context *) backend->context;
+    return ggml_cuda_fattn_gqa16_device_supported(ctx->device);
+}
+
+static uint64_t ggml_backend_debug_fattn_gqa16_dispatch_count(ggml_backend_t backend) {
+    if (!backend || !ggml_backend_is_cuda(backend)) {
+        return 0;
+    }
+    const ggml_backend_cuda_context * ctx = (const ggml_backend_cuda_context *) backend->context;
+    return ctx->fattn_gqa16_dispatches;
+}
+
+static void ggml_backend_debug_fattn_gqa16_set_scratch_fail(ggml_backend_t backend, bool fail) {
+    if (!backend || !ggml_backend_is_cuda(backend)) {
+        return;
+    }
+    ggml_backend_cuda_context * ctx = (ggml_backend_cuda_context *) backend->context;
+    for (int i = 0; i < GGML_CUDA_MAX_DEVICES; ++i) {
+        for (int j = 0; j < GGML_CUDA_MAX_STREAMS; ++j) {
+            if (ctx->streams[i][j]) {
+                ggml_cuda_set_device(i);
+                CUDA_CHECK(cudaStreamSynchronize(ctx->streams[i][j]));
+            }
+        }
+    }
+    ggml_cuda_set_device(ctx->device);
+#ifdef USE_CUDA_GRAPH
+    ctx->cuda_graphs.clear();
+#endif
+    ggml_cuda_fattn_gqa16_free_scratch(*ctx);
+    ctx->fattn_gqa16_scratch_inject_fail = fail;
+    ctx->fattn_gqa16_plan_gen++;
+}
+#endif
+
+static void ggml_backend_debug_graph_stats(ggml_backend_t backend, uint64_t * captures, uint64_t * replays) {
+    if (!backend || !ggml_backend_is_cuda(backend)) {
+        if (captures) *captures = 0;
+        if (replays)  *replays  = 0;
+        return;
+    }
+    const ggml_backend_cuda_context * ctx = (const ggml_backend_cuda_context *) backend->context;
+    if (captures) *captures = ctx->graph_captures;
+    if (replays)  *replays  = ctx->graph_replays;
+}
+
+static bool ggml_backend_debug_graphs_enabled(ggml_backend_t backend) {
+    if (!backend || !ggml_backend_is_cuda(backend)) {
+        return false;
+    }
+#ifdef USE_CUDA_GRAPH
+    const ggml_backend_cuda_context * ctx = (const ggml_backend_cuda_context *) backend->context;
+    return ggml_cuda_info().devices[ctx->device].cc >= GGML_CUDA_CC_VOLTA &&
+           ggml_cuda_graph{}.is_enabled();
+#else
+    return false;
+#endif
+}
+
 // opt this backend context in to the BF16 WMMA matmul path (mmb); call before the first graph
 static void ggml_backend_cuda_set_mmb_enabled(ggml_backend_t backend, bool enable) {
     GGML_ASSERT(ggml_backend_is_cuda(backend));
@@ -11669,6 +11791,24 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
     }
     if (strcmp(name, "ggml_backend_get_features") == 0) {
         return (void *)ggml_backend_cuda_get_features;
+    }
+#if defined(GGML_USE_HIP)
+    // Debug / test-only hooks (unstable ABI).
+    if (strcmp(name, "ggml_backend_debug_fattn_gqa16_supported") == 0) {
+        return (void *)ggml_backend_debug_fattn_gqa16_supported;
+    }
+    if (strcmp(name, "ggml_backend_debug_fattn_gqa16_dispatch_count") == 0) {
+        return (void *)ggml_backend_debug_fattn_gqa16_dispatch_count;
+    }
+    if (strcmp(name, "ggml_backend_debug_fattn_gqa16_set_scratch_fail") == 0) {
+        return (void *)ggml_backend_debug_fattn_gqa16_set_scratch_fail;
+    }
+#endif
+    if (strcmp(name, "ggml_backend_debug_graph_stats") == 0) {
+        return (void *)ggml_backend_debug_graph_stats;
+    }
+    if (strcmp(name, "ggml_backend_debug_graphs_enabled") == 0) {
+        return (void *)ggml_backend_debug_graphs_enabled;
     }
     return nullptr;
 }

@@ -1552,6 +1552,20 @@ struct ggml_backend_cuda_context {
     // HC residuals whose remaining readers live in a later split of the same graph on this device: tensor -> uses left
     std::unordered_map<const ggml_tensor *, int> mmb_res16_pending;
 
+#if defined(GGML_USE_HIP)
+    // Fixed per-stream scratch for grouped GQA16 flash attention (allocated before graph capture).
+    void *   fattn_gqa16_scratch[GGML_CUDA_MAX_STREAMS]        = {};
+    size_t   fattn_gqa16_scratch_size[GGML_CUDA_MAX_STREAMS]   = {};
+    bool     fattn_gqa16_scratch_failed[GGML_CUDA_MAX_STREAMS] = {};
+    bool     fattn_gqa16_disabled                              = false;
+    bool     fattn_gqa16_scratch_inject_fail                   = false; // debug hook only
+    uint64_t fattn_gqa16_plan_gen                              = 1;
+    uint64_t fattn_gqa16_dispatches                            = 0;
+    uint64_t fattn_gqa16_replays                               = 0;
+#endif
+    uint64_t graph_captures = 0;
+    uint64_t graph_replays  = 0;
+
 #ifdef USE_CUDA_GRAPH
     // Map from first_node_ptr to cuda_graph - allows multiple graphs per context
     // when the computation is split across CPU/GPU (e.g., with --n-cpu-moe)

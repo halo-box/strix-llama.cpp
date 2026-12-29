@@ -97,7 +97,7 @@ Everything else is upstream `llama.cpp`. The additions currently carried here:
 | ROCm/HIP MoE decode fusion | | Fused routing, weighted expert reduction and shared-expert gate for Qwen3.5/3.6 and Ling style MoE |
 | ROCm/HIP Gated DeltaNet | | DPP reductions and a tiled multi-column kernel for prefill; the whole conv -> norm -> gate -> recurrence -> state copy decode chain as one kernel |
 | ROCm/HIP grouped decode matvecs | | Consecutive single-column matvecs that read the same activation (gate/up pairs, hyper-connection projections) launch as one kernel |
-| ROCm/HIP flash attention on RDNA 3.5 | | WMMA path for D=256 prefill at depth, Q8_0 KV tile kernel for decode |
+| ROCm/HIP flash attention on RDNA 3.5 | `GGML_CUDA_DISABLE_FATTN_GQA16=1` (GQA-16 kernel only) | WMMA path for D=256 prefill at depth, Q8_0 KV tile kernel for decode, GQA-16 flash attention with FP32 accumulation for D=128 at depth |
 | Speculative checkpoints on device | | `llama-server` keeps speculative-decoding checkpoints in device memory instead of copying them to the host |
 | ROCmFPx quant types | `llama-quantize` types `Q4_0_ROCMFP4`, `Q4_0_ROCMFP4_FAST`, `Q2/Q3/Q6/Q8_0_ROCMFPX` and the `_LEAN`/`_COHERENT`/`_STRIX` recipes | Loads the ROCmFP4 GGUFs published for Strix Halo. CPU codecs plus Vulkan dequant, mat-vec, matmul and integer-dot kernels. Weight formats only: not accepted as KV-cache types |
 | Repeatable output at depth | | Freed KV cells are zeroed so masked-out rows never carry stale K/V, and the Vulkan radix top-k assigns output slots deterministically |

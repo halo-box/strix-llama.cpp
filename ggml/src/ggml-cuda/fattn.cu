@@ -4,6 +4,7 @@
 #include "fattn-tile.cuh"
 #include "fattn-vec.cuh"
 #include "fattn.cuh"
+#include "fattn-gqa16.cuh"
 #if defined(GGML_USE_HIP)
 #include "qsa-prefill.cuh"
 #include "qsa-decode.cuh"
@@ -1603,6 +1604,9 @@ void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst
     }
     if (ggml_cuda_fakv_gqa(ctx, dst)) {
         ggml_cuda_fakv(ctx, dst);
+        return;
+    }
+    if (ggml_cuda_fattn_gqa16_try(ctx, dst)) {
         return;
     }
 #endif
