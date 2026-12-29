@@ -24464,6 +24464,1384 @@ static bool run_q4k_tile_test(ggml_backend_dev_t dev, const char * op_names_filt
     return all_ok;
 }
 
+// Grouped GQA16 flash attention (ROCm gfx1151): FP64 oracle, masking, NaN/inf, uneven streams, dispatch/fallback, and graph capture/replay tests.
+static bool run_fattn_gqa16_tests(ggml_backend_dev_t dev, const char * op_names_filter, const char * test_file_path, printer * output_printer,
+        int q4k_tile = -1, size_t * n_ran = nullptr) {
+    if (test_file_path != nullptr ||
+            (!op_names_filter_selects(op_names_filter, "FLASH_ATTN_EXT") &&
+             !op_names_filter_selects(op_names_filter, "FATTN_GQA16"))) {
+        return true;
+    }
+    if (strcmp(ggml_backend_reg_name(ggml_backend_dev_backend_reg(dev)), "ROCm") != 0) {
+        if (op_names_filter != nullptr && op_names_filter_selects(op_names_filter, "FATTN_GQA16")) {
+            output_printer->print_operation(test_operation_info(
+            "FATTN_GQA16", "suite", ggml_backend_dev_name(dev),
+            test_status_t::SKIPPED, "ROCm backend required"));
+        }
+        return true;
+    }
+
+    ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(dev);
+    auto supported_fn = (bool (*)(ggml_backend_t)) ggml_backend_reg_get_proc_address(reg, "ggml_backend_debug_fattn_gqa16_supported");
+    auto dispatch_count_fn = (uint64_t (*)(ggml_backend_t)) ggml_backend_reg_get_proc_address(reg, "ggml_backend_debug_fattn_gqa16_dispatch_count");
+    auto set_scratch_fail_fn = (void (*)(ggml_backend_t, bool)) ggml_backend_reg_get_proc_address(reg, "ggml_backend_debug_fattn_gqa16_set_scratch_fail");
+    auto graph_stats_fn = (void (*)(ggml_backend_t, uint64_t *, uint64_t *)) ggml_backend_reg_get_proc_address(reg, "ggml_backend_debug_graph_stats");
+    auto graphs_enabled_fn = (bool (*)(ggml_backend_t)) ggml_backend_reg_get_proc_address(reg, "ggml_backend_debug_graphs_enabled");
+    if (!supported_fn || !dispatch_count_fn || !set_scratch_fail_fn || !graph_stats_fn || !graphs_enabled_fn) {
+        output_printer->print_test_result(test_result(
+            ggml_backend_dev_name(dev), "FATTN_GQA16", "debug_hooks", "test", true, false,
+            "missing ROCm grouped flash attention debug hooks"));
+        return false;
+    }
+
+    const char * init_disable = getenv("GGML_CUDA_DISABLE_FATTN_GQA16");
+    if (init_disable != nullptr && std::atoi(init_disable) != 0) {
+        output_printer->print_operation(test_operation_info(
+            "FATTN_GQA16", "suite", ggml_backend_dev_name(dev),
+            test_status_t::SKIPPED, "disabled by GGML_CUDA_DISABLE_FATTN_GQA16"));
+        return true;
+    }
+
+    struct EnvGuard {
+        std::string name;
+        bool had = false;
+        std::string old_val;
+        static void apply(const std::string & key, const char * value) {
+#ifdef _WIN32
+            _putenv_s(key.c_str(), value ? value : "");
+#else
+            if (value) {
+                setenv(key.c_str(), value, 1);
+            } else {
+                unsetenv(key.c_str());
+            }
+#endif
+        }
+        EnvGuard(const char * n) : name(n) {
+            const char * v = getenv(n);
+            if (v != nullptr) { had = true; old_val = v; }
+        }
+        ~EnvGuard() { apply(name, had ? old_val.c_str() : nullptr); }
+        void set(const char * v) { apply(name, v); }
+        void unset() { apply(name, nullptr); }
+    };
+
+    EnvGuard disable_guard("GGML_CUDA_DISABLE_FATTN_GQA16");
+
+    constexpr int D = 128;
+    constexpr int NQ = 32;
+    constexpr int NKV = 2;
+    constexpr int GQA = NQ / NKV;
+    constexpr uint32_t SENTINEL_BITS = 0x7fc0deadu;
+    constexpr uint16_t MASK_NEG_INF = 0xfc00u;
+
+    auto fill_sentinel = [&](ggml_tensor * t) {
+        const size_t n = ggml_nelements(t);
+        std::vector<uint32_t> pat(n, SENTINEL_BITS);
+        ggml_backend_tensor_set(t, pat.data(), 0, n * sizeof(uint32_t));
+    };
+
+    auto f16_from_bits = [](uint16_t b) -> ggml_fp16_t { return (ggml_fp16_t) b; };
+
+    // Deterministic RNG data generators.
+    auto gen_qkv = [&](uint32_t seed, int S, int R, int L, int nh_q, int nh_kv, float qs, float ks, float vs,
+                       std::vector<float> & q_host, std::vector<ggml_fp16_t> & k_host, std::vector<ggml_fp16_t> & v_host) {
+        std::mt19937 rng(seed);
+        std::normal_distribution<float> dist(0.0f, 1.0f);
+        q_host.resize((size_t) S * nh_q * R * D);
+        k_host.resize((size_t) S * nh_kv * L * D);
+        v_host.resize((size_t) S * nh_kv * L * D);
+        for (float & x : q_host) { x = dist(rng) * qs; }
+        for (ggml_fp16_t & x : k_host) { x = ggml_fp32_to_fp16(dist(rng) * ks); }
+        for (ggml_fp16_t & x : v_host) { x = ggml_fp32_to_fp16(dist(rng) * vs); }
+    };
+
+    auto gen_qkv_gqa16 = [&](uint32_t seed, int S, int R, int L, float qs, float ks, float vs,
+                             std::vector<float> & q_host, std::vector<ggml_fp16_t> & k_host, std::vector<ggml_fp16_t> & v_host) {
+        gen_qkv(seed, S, R, L, NQ, NKV, qs, ks, vs, q_host, k_host, v_host);
+    };
+
+    // Mask generator: layout [L, R, 1, mask_S] contiguous.
+    enum class MaskKind { CAUSAL, UNEVEN, TREE_BIAS, EMPTY_FIRST_NEG, WHOLLY_EMPTY, PLAIN };
+    auto gen_mask = [&](MaskKind kind, int mask_S, int R, int L, const std::vector<int> & depths, uint32_t seed) {
+        std::vector<ggml_fp16_t> m((size_t) mask_S * R * L, f16_from_bits(MASK_NEG_INF));
+        std::mt19937 rng(seed);
+        std::uniform_real_distribution<float> bias_dist(-0.5f, 0.5f);
+        for (int s = 0; s < mask_S; ++s) {
+            const int dep = (s < (int) depths.size()) ? depths[s] : L;
+            for (int r = 0; r < R; ++r) {
+                ggml_fp16_t * row = m.data() + ((size_t) s * R + r) * L;
+                if (kind == MaskKind::WHOLLY_EMPTY) {
+                    continue;
+                } else if (kind == MaskKind::PLAIN) {
+                    for (int k = 0; k < L; ++k) { row[k] = ggml_fp32_to_fp16(0.0f); }
+                } else if (kind == MaskKind::CAUSAL || kind == MaskKind::UNEVEN) {
+                    const int lim = std::min(L, std::max(0, dep - (R - 1 - r)));
+                    for (int k = 0; k < lim; ++k) { row[k] = ggml_fp32_to_fp16(0.0f); }
+                } else if (kind == MaskKind::TREE_BIAS) {
+                    // Shared prefix + tree sibling holes + finite +/- bias.
+                    const int prefix = std::min(L, dep / 2);
+                    for (int k = 0; k < prefix; ++k) {
+                        if ((k % 37) != 13) {
+                            row[k] = ggml_fp32_to_fp16(((k + r) % 5 == 0) ? bias_dist(rng) : 0.0f);
+                        }
+                    }
+                    const int branch = r & 3;
+                    for (int k = prefix; k < std::min(L, dep); ++k) {
+                        if (((k >> 2) & 3) == branch && (k % 19) != 7) {
+                            row[k] = ggml_fp32_to_fp16(bias_dist(rng));
+                        }
+                    }
+                } else if (kind == MaskKind::EMPTY_FIRST_NEG) {
+                    // First half wholly masked, second half visible with negative bias.
+                    for (int k = L / 2; k < std::min(L, L / 2 + 256); ++k) {
+                        row[k] = ggml_fp32_to_fp16(-6.0f - 0.125f * (float) (k & 7));
+                    }
+                }
+            }
+        }
+        return m;
+    };
+
+    // FP64 reference on selected (s, r) rows.
+    // Input layouts: Q [D, R, NQ, S] (ggml layout: d + D*(r + R*(h + NQ*s))),
+    //                K/V [D, L, NKV, S] (d + D*(k + L*(hkv + NKV*s))),
+    //                mask [L, R, 1, mask_S] (k + L*(r + R*ms)),
+    // Output layout: dst [D, NQ, R, S] (d + D*(h + NQ*(r + R*s))).
+    auto compute_fp64_rows = [&](
+            const std::vector<float> & q, const std::vector<ggml_fp16_t> & k,
+            const std::vector<ggml_fp16_t> & v, const std::vector<ggml_fp16_t> & m,
+            int S, int R, int L, int mask_S, float scale,
+            const std::vector<int> & check_rows, std::vector<double> & ref_out) {
+        ref_out.assign((size_t) S * check_rows.size() * NQ * D, 0.0);
+        const int n_threads = std::min<int>(8, std::max<int>(1, (int) std::thread::hardware_concurrency()));
+        const size_t total_tasks = (size_t) S * check_rows.size();
+        std::vector<std::thread> pool;
+        for (int ti = 0; ti < n_threads; ++ti) {
+            pool.emplace_back([&, ti]() {
+                std::vector<double> scores(L);
+                for (size_t task = (size_t) ti; task < total_tasks; task += (size_t) n_threads) {
+                    const int s = (int) (task / check_rows.size());
+                    const int ri = (int) (task % check_rows.size());
+                    const int r = check_rows[ri];
+                    const int ms = (mask_S == 1) ? 0 : s;
+                    const ggml_fp16_t * m_row = m.data() + ((size_t) ms * R + r) * L;
+                    for (int h = 0; h < NQ; ++h) {
+                        const int hkv = h / GQA;
+                        const float * q_row = q.data() + (((size_t) s * NQ + h) * R + r) * D;
+                        const ggml_fp16_t * k_base = k.data() + ((size_t) s * NKV + hkv) * L * D;
+                        const ggml_fp16_t * v_base = v.data() + ((size_t) s * NKV + hkv) * L * D;
+                        double mx = -INFINITY;
+                        bool any_vis = false;
+                        for (int kv = 0; kv < L; ++kv) {
+                            const uint16_t mb = (uint16_t) m_row[kv];
+                            if (mb == MASK_NEG_INF) {
+                                scores[kv] = -INFINITY;
+                                continue;
+                            }
+                            any_vis = true;
+                            double dot = 0.0;
+                            const ggml_fp16_t * kp = k_base + (size_t) kv * D;
+                            for (int d = 0; d < D; ++d) {
+                                dot += (double) q_row[d] * (double) ggml_fp16_to_fp32(kp[d]);
+                            }
+                            const double sc = dot * (double) scale + (double) ggml_fp16_to_fp32(m_row[kv]);
+                            scores[kv] = sc;
+                            if (sc > mx) { mx = sc; }
+                        }
+                        double * dst_row = ref_out.data() + (((size_t) s * check_rows.size() + ri) * NQ + h) * D;
+                        if (!any_vis) {
+                            for (int d = 0; d < D; ++d) { dst_row[d] = 0.0; }
+                            continue;
+                        }
+                        double lsum = 0.0;
+                        for (int d = 0; d < D; ++d) { dst_row[d] = 0.0; }
+                        for (int kv = 0; kv < L; ++kv) {
+                            if (scores[kv] == -INFINITY) { continue; }
+                            const double w = exp(scores[kv] - mx);
+                            lsum += w;
+                            const ggml_fp16_t * vp = v_base + (size_t) kv * D;
+                            for (int d = 0; d < D; ++d) {
+                                dst_row[d] += w * (double) ggml_fp16_to_fp32(vp[d]);
+                            }
+                        }
+                        const double inv_l = 1.0 / lsum;
+                        for (int d = 0; d < D; ++d) { dst_row[d] *= inv_l; }
+                    }
+                }
+            });
+        }
+        for (auto & th : pool) { th.join(); }
+    };
+
+    struct ErrMetrics { double rms = 0.0; double max_abs = 0.0; double ref_rms = 0.0; bool any_nonfinite = false; };
+    auto eval_err = [&](const std::vector<float> & actual, const std::vector<double> & ref,
+                        int S, int R, const std::vector<int> & check_rows) -> ErrMetrics {
+        ErrMetrics em;
+        double sq = 0.0;
+        double ref_sq = 0.0;
+        size_t cnt = 0;
+        for (int s = 0; s < S; ++s) {
+            for (size_t ri = 0; ri < check_rows.size(); ++ri) {
+                const int r = check_rows[ri];
+                for (int h = 0; h < NQ; ++h) {
+                    const float * ap = actual.data() + (((size_t) s * R + r) * NQ + h) * D;
+                    const double * rp = ref.data() + (((size_t) s * check_rows.size() + ri) * NQ + h) * D;
+                    for (int d = 0; d < D; ++d) {
+                        ref_sq += rp[d] * rp[d];
+                        if (!std::isfinite(ap[d])) { em.any_nonfinite = true; continue; }
+                        const double diff = std::abs((double) ap[d] - rp[d]);
+                        sq += diff * diff;
+                        if (diff > em.max_abs) { em.max_abs = diff; }
+                        cnt++;
+                    }
+                }
+            }
+        }
+        const size_t total = (size_t) S * check_rows.size() * NQ * D;
+        em.rms = cnt > 0 ? std::sqrt(sq / (double) cnt) : 0.0;
+        em.ref_rms = total > 0 ? std::sqrt(ref_sq / (double) total) : 0.0;
+        return em;
+    };
+
+    // Single-op runner on a fresh or supplied backend, supporting optional K/V physical stream gap and mask broadcast.
+    struct RunSpec {
+        int S = 1;
+        int R = 16;
+        int L = 8192;
+        int mask_S = 1;
+        int kv_phys_S = 0;      // if > S, allocate kv_phys_S streams and view with stride kv_gap_stride
+        int kv_gap_stride = 1;  // physical stream step for K/V view
+        float scale = 1.0f / std::sqrt((float) D);
+        float max_bias = 0.0f;
+        float softcap = 0.0f;
+        bool use_sinks = false;
+        ggml_prec prec = GGML_PREC_F32;
+        ggml_type type_kv = GGML_TYPE_F16;
+        int nh_kv = NKV;
+        int nh_q = NQ;
+        size_t mask_offset_bytes = 0; // nonzero (e.g. 16) to test unaligned mask pointer fallback
+    };
+
+    auto run_once = [&](ggml_backend_t be, const RunSpec & sp,
+                        const std::vector<float> & q_host,
+                        const std::vector<ggml_fp16_t> & k_host,
+                        const std::vector<ggml_fp16_t> & v_host,
+                        const std::vector<ggml_fp16_t> & m_host,
+                        std::vector<float> & out_host,
+                        uint64_t & dispatches_delta,
+                        bool poison_inactive_gap = false) -> bool {
+        const size_t ctx_mem = ggml_tensor_overhead() * 32 + ggml_graph_overhead();
+        ggml_context_ptr ctx(ggml_init({ctx_mem, nullptr, true}));
+        ggml_tensor * q = ggml_new_tensor_4d(ctx.get(), GGML_TYPE_F32, D, sp.R, sp.nh_q, sp.S);
+        ggml_tensor * k_base = nullptr;
+        ggml_tensor * v_base = nullptr;
+        ggml_tensor * k = nullptr;
+        ggml_tensor * v = nullptr;
+        const int phys_S = (sp.kv_phys_S > sp.S) ? sp.kv_phys_S : sp.S;
+        if (sp.kv_phys_S > sp.S) {
+            k_base = ggml_new_tensor_4d(ctx.get(), sp.type_kv, D, sp.L, sp.nh_kv, phys_S);
+            v_base = ggml_new_tensor_4d(ctx.get(), sp.type_kv, D, sp.L, sp.nh_kv, phys_S);
+            k = ggml_view_4d(ctx.get(), k_base, D, sp.L, sp.nh_kv, sp.S, k_base->nb[1], k_base->nb[2], k_base->nb[3] * sp.kv_gap_stride, 0);
+            v = ggml_view_4d(ctx.get(), v_base, D, sp.L, sp.nh_kv, sp.S, v_base->nb[1], v_base->nb[2], v_base->nb[3] * sp.kv_gap_stride, 0);
+        } else {
+            k = ggml_new_tensor_4d(ctx.get(), sp.type_kv, D, sp.L, sp.nh_kv, sp.S);
+            v = ggml_new_tensor_4d(ctx.get(), sp.type_kv, D, sp.L, sp.nh_kv, sp.S);
+        }
+        ggml_tensor * m_base = nullptr;
+        ggml_tensor * m = nullptr;
+        if (sp.mask_offset_bytes > 0) {
+            m_base = ggml_new_tensor_1d(ctx.get(), GGML_TYPE_F16, (int64_t) sp.mask_S * sp.R * sp.L + (int64_t) (sp.mask_offset_bytes / 2) + 16);
+            m = ggml_view_4d(ctx.get(), m_base, sp.L, sp.R, 1, sp.mask_S, (size_t) sp.L * 2, (size_t) sp.L * sp.R * 2, (size_t) sp.L * sp.R * 2, sp.mask_offset_bytes);
+        } else {
+            m = ggml_new_tensor_4d(ctx.get(), GGML_TYPE_F16, sp.L, sp.R, 1, sp.mask_S);
+        }
+        ggml_tensor * sinks = sp.use_sinks ? ggml_new_tensor_1d(ctx.get(), GGML_TYPE_F32, sp.nh_q) : nullptr;
+        ggml_tensor * out = ggml_flash_attn_ext(ctx.get(), q, k, v, m, sp.scale, sp.max_bias, sp.softcap);
+        if (sinks) { ggml_flash_attn_ext_add_sinks(out, sinks); }
+        ggml_prec_set_acc(out, sp.prec);
+
+        ggml_cgraph * gf = ggml_new_graph(ctx.get());
+        ggml_build_forward_expand(gf, out);
+        ggml_backend_buffer_ptr buf(ggml_backend_alloc_ctx_tensors(ctx.get(), be));
+        if (!buf) { return false; }
+
+        // Upload Q, K, V, mask, sinks.
+        if (sp.type_kv == GGML_TYPE_F16) {
+            ggml_backend_tensor_set(q, q_host.data(), 0, q_host.size() * sizeof(float));
+            if (k_base) {
+                const size_t s_elems = (size_t) sp.nh_kv * sp.L * D;
+                std::vector<ggml_fp16_t> kp((size_t) phys_S * s_elems, ggml_fp32_to_fp16(poison_inactive_gap ? NAN : 0.0f));
+                std::vector<ggml_fp16_t> vp((size_t) phys_S * s_elems, ggml_fp32_to_fp16(poison_inactive_gap ? NAN : 0.0f));
+                for (int s = 0; s < sp.S; ++s) {
+                    const int ps = s * sp.kv_gap_stride;
+                    memcpy(kp.data() + (size_t) ps * s_elems, k_host.data() + (size_t) s * s_elems, s_elems * sizeof(ggml_fp16_t));
+                    memcpy(vp.data() + (size_t) ps * s_elems, v_host.data() + (size_t) s * s_elems, s_elems * sizeof(ggml_fp16_t));
+                }
+                ggml_backend_tensor_set(k_base, kp.data(), 0, kp.size() * sizeof(ggml_fp16_t));
+                ggml_backend_tensor_set(v_base, vp.data(), 0, vp.size() * sizeof(ggml_fp16_t));
+            } else {
+                ggml_backend_tensor_set(k, k_host.data(), 0, k_host.size() * sizeof(ggml_fp16_t));
+                ggml_backend_tensor_set(v, v_host.data(), 0, v_host.size() * sizeof(ggml_fp16_t));
+            }
+        } else {
+            init_tensor_uniform(q);
+            init_tensor_uniform(k_base ? k_base : k);
+            init_tensor_uniform(v_base ? v_base : v);
+        }
+        ggml_backend_tensor_set(m, m_host.data(), 0, m_host.size() * sizeof(ggml_fp16_t));
+        if (sinks) { init_tensor_uniform(sinks, -2.0f, 2.0f); }
+
+        // Always fill output with NaN sentinel before launch so leftover output fails.
+        fill_sentinel(out);
+        const uint64_t before = dispatch_count_fn(be);
+        if (ggml_backend_graph_compute(be, gf) != GGML_STATUS_SUCCESS) { return false; }
+        ggml_backend_synchronize(be);
+        dispatches_delta = dispatch_count_fn(be) - before;
+
+        out_host.resize(ggml_nelements(out));
+        ggml_backend_tensor_get(out, out_host.data(), 0, out_host.size() * sizeof(float));
+        return true;
+    };
+
+    bool all_ok = true;
+    size_t local_ran = 0;
+    auto record = [&](const std::string & name, bool ok, const std::string & err = "") {
+        if (!ok && !err.empty()) {
+            fprintf(stderr, "  FAIL FATTN_GQA16(%s): %s\n", name.c_str(), err.c_str());
+        }
+        output_printer->print_test_result(test_result(ggml_backend_dev_name(dev), "FATTN_GQA16", name, "test", true, ok, err));
+        all_ok = all_ok && ok;
+        local_ran++;
+    };
+
+    // Probe whether this ROCm device must run the grouped GQA16 kernel (RDNA 3.5 / gfx115x).
+    disable_guard.unset();
+    ggml_backend_ptr be_grouped(ggml_backend_dev_init(dev, nullptr));
+    disable_guard.set("1");
+    ggml_backend_ptr be_stock(ggml_backend_dev_init(dev, nullptr));
+    disable_guard.unset();
+
+    const bool graphs_disabled = !graphs_enabled_fn(be_grouped.get());
+    const bool device_must_support = supported_fn(be_grouped.get());
+    {
+        RunSpec sp; sp.S = 1; sp.R = 8; sp.L = 8192; sp.mask_S = 1;
+        std::vector<float> qh, oh; std::vector<ggml_fp16_t> kh, vh;
+        gen_qkv_gqa16(101, 1, 8, 8192, 1.0f, 1.0f, 1.0f, qh, kh, vh);
+        auto mh = gen_mask(MaskKind::CAUSAL, 1, 8, 8192, {8192}, 101);
+        uint64_t d = 0;
+        if (!run_once(be_grouped.get(), sp, qh, kh, vh, mh, oh, d)) {
+            record("probe", false, "probe execution failed");
+            return false;
+        }
+        if (!device_must_support) {
+            if (d != 0) {
+                record("probe", false, "grouped kernel dispatched on unsupported device");
+                return false;
+            }
+            output_printer->print_operation(test_operation_info(
+            "FATTN_GQA16", "suite", ggml_backend_dev_name(dev),
+            test_status_t::SKIPPED, "unsupported device"));
+            return true;
+        }
+        if (d == 0) {
+            record("probe", false, "grouped kernel did not dispatch on supported RDNA 3.5 device");
+            return false;
+        }
+    }
+
+    // 1. Oracle accuracy cases (grouped vs stock vs FP64).
+    struct OracleCase {
+        const char * name;
+        int S, R, L, mask_S;
+        int kv_phys_S, kv_gap_stride;
+        float qs, ks, vs;
+        MaskKind mkind;
+        std::vector<int> depths;
+        bool check_all_rows;
+        bool poison_gap;
+    };
+    const std::vector<OracleCase> oracle_cases = {
+        {"s1_r8_l8192",           1,   8,  8192, 1, 0, 1, 1.0f,  1.0f, 1.0f, MaskKind::CAUSAL,          {8192},                  true,  false},
+        {"s1_r9_l8192_tail",      1,   9,  8192, 1, 0, 1, 1.0f,  1.0f, 1.0f, MaskKind::CAUSAL,          {8192},                  true,  false},
+        {"s1_r15_l8192_tail",     1,  15,  8192, 1, 0, 1, 1.0f,  1.0f, 1.0f, MaskKind::CAUSAL,          {8192},                  true,  false},
+        {"s1_r16_l8192",          1,  16,  8192, 1, 0, 1, 1.0f,  1.0f, 1.0f, MaskKind::CAUSAL,          {8192},                  true,  false},
+        {"s1_r17_l8192_tail",     1,  17,  8192, 1, 0, 1, 1.0f,  1.0f, 1.0f, MaskKind::CAUSAL,          {8192},                  true,  false},
+        {"s1_r32_l8192",          1,  32,  8192, 1, 0, 1, 1.0f,  1.0f, 1.0f, MaskKind::CAUSAL,          {8192},                  true,  false},
+        {"s1_r508_l8192_tail",    1, 508,  8192, 1, 0, 1, 1.0f,  1.0f, 1.0f, MaskKind::CAUSAL,          {8192},                  false, false},
+        {"s1_r512_l8192_all",     1, 512,  8192, 1, 0, 1, 1.0f,  1.0f, 1.0f, MaskKind::CAUSAL,          {8192},                  true,  false},
+        {"s4_r512_l8192",         4, 512,  8192, 4, 0, 1, 1.0f,  1.0f, 1.0f, MaskKind::CAUSAL,          {8192, 6144, 4096, 2048},false, false},
+        {"s1_r8_l40960",          1,   8, 40960, 1, 0, 1, 1.0f,  1.0f, 1.0f, MaskKind::CAUSAL,          {40960},                 true,  false},
+        {"s1_r16_l40960",         1,  16, 40960, 1, 0, 1, 1.0f,  1.0f, 1.0f, MaskKind::CAUSAL,          {40960},                 true,  false},
+        {"s4_r8_l40960",          4,   8, 40960, 4, 0, 1, 1.0f,  1.0f, 1.0f, MaskKind::CAUSAL,          {40960,40960,40960,40960}, true, false},
+        {"s1_r512_l40960",        1, 512, 40960, 1, 0, 1, 1.0f,  1.0f, 1.0f, MaskKind::CAUSAL,          {40960},                 false, false},
+        // Sharper & flatter Q/K/V score distributions
+        {"sharp_025_r16",         1,  16,  8192, 1, 0, 1, 0.25f, 0.25f, 1.0f, MaskKind::CAUSAL,         {8192},                  true,  false},
+        {"sharp_4_r8",            1,   8,  8192, 1, 0, 1, 4.0f,  1.0f, 1.0f, MaskKind::CAUSAL,          {8192},                  true,  false},
+        {"sharp_8_r16",           1,  16,  8192, 1, 0, 1, 8.0f,  1.0f, 4.0f, MaskKind::CAUSAL,          {8192},                  true,  false},
+        {"sharp_16_s4r8",         4,   8,  8192, 4, 0, 1, 16.0f, 1.0f, 1.0f, MaskKind::CAUSAL,          {8192,8192,8192,8192},   true,  false},
+        {"sharp_32_r16",          1,  16,  8192, 1, 0, 1, 32.0f, 2.0f, 8.0f, MaskKind::CAUSAL,          {8192},                  true,  false},
+        {"sharp_32_r512",         1, 512,  8192, 1, 0, 1, 32.0f, 2.0f, 8.0f, MaskKind::CAUSAL,          {8192},                  false, false},
+        // Gaps, broadcast mask, tree mask, empty-first, uneven streams
+        {"gap02_s2_r8",           2,   8,  8192, 2, 4, 2, 1.0f,  1.0f, 1.0f, MaskKind::CAUSAL,          {8192, 6144},            true,  true},
+        {"gap03_s2_r16",          2,  16,  8192, 2, 4, 3, 1.0f,  1.0f, 1.0f, MaskKind::CAUSAL,          {8192, 4096},            true,  true},
+        {"bcast_mask_s2_r8",      2,   8,  8192, 1, 0, 1, 1.0f,  1.0f, 1.0f, MaskKind::CAUSAL,          {6144},                  true,  false},
+        {"bcast_mask_s4_r16",     4,  16,  8192, 1, 0, 1, 1.0f,  1.0f, 1.0f, MaskKind::TREE_BIAS,       {6144},                  true,  false},
+        {"tree_bias_s2_r16",      2,  16,  8192, 2, 0, 1, 1.0f,  1.0f, 1.0f, MaskKind::TREE_BIAS,       {8192, 5120},            true,  false},
+        {"empty_first_neg_r8",    1,   8,  8192, 1, 0, 1, 1.0f,  1.0f, 1.0f, MaskKind::EMPTY_FIRST_NEG, {8192},                  true,  false},
+        {"empty_first_neg_r16",   1,  16,  8192, 1, 0, 1, 1.0f,  1.0f, 1.0f, MaskKind::EMPTY_FIRST_NEG, {8192},                  true,  false},
+        {"uneven_100_75_50_25",   4,   8,  8192, 4, 0, 1, 1.0f,  1.0f, 1.0f, MaskKind::UNEVEN,          {8192, 6144, 4096, 2048},true,  false},
+        {"uneven_100_10_10_10",   4,   8,  8192, 4, 0, 1, 1.0f,  1.0f, 1.0f, MaskKind::UNEVEN,          {8192,  819,  819,  819},true,  false},
+        {"uneven_empty_mix",      4,   8,  8192, 4, 0, 1, 1.0f,  1.0f, 1.0f, MaskKind::UNEVEN,          {   0, 8192,    0, 2048},true,  false},
+        {"uneven_40k_100_10",     4,   8, 40960, 4, 0, 1, 1.0f,  1.0f, 1.0f, MaskKind::UNEVEN,          {40960,4096, 4096, 4096},true,  false},
+    };
+
+    uint32_t seed_seq = 1000;
+    double worst_rms_ratio = 0.0;
+    double worst_max_ratio = 0.0;
+    double worst_rel_fp64 = 0.0;
+    std::string worst_rms_case;
+    std::string worst_max_case;
+    std::string worst_rel_case;
+    for (const auto & tc : oracle_cases) {
+        seed_seq += 17;
+        RunSpec sp;
+        sp.S = tc.S; sp.R = tc.R; sp.L = tc.L; sp.mask_S = tc.mask_S;
+        sp.kv_phys_S = tc.kv_phys_S; sp.kv_gap_stride = tc.kv_gap_stride;
+
+        std::vector<float> qh, out_grouped, out_stock;
+        std::vector<ggml_fp16_t> kh, vh;
+        gen_qkv_gqa16(seed_seq, tc.S, tc.R, tc.L, tc.qs, tc.ks, tc.vs, qh, kh, vh);
+        auto mh = gen_mask(tc.mkind, tc.mask_S, tc.R, tc.L, tc.depths, seed_seq + 1);
+
+        std::vector<int> rows;
+        if (tc.check_all_rows) {
+            rows.resize(tc.R);
+            for (int r = 0; r < tc.R; ++r) { rows[r] = r; }
+        } else {
+            for (int r : {0, 1, 15, 16, 255, 256, tc.R - 2, tc.R - 1}) {
+                if (r >= 0 && r < tc.R && std::find(rows.begin(), rows.end(), r) == rows.end()) {
+                    rows.push_back(r);
+                }
+            }
+        }
+        std::vector<double> ref;
+        compute_fp64_rows(qh, kh, vh, mh, tc.S, tc.R, tc.L, tc.mask_S, sp.scale, rows, ref);
+
+        uint64_t dg = 0, ds = 0;
+        bool ok = run_once(be_grouped.get(), sp, qh, kh, vh, mh, out_grouped, dg, tc.poison_gap);
+        ok = ok && run_once(be_stock.get(), sp, qh, kh, vh, mh, out_stock, ds, tc.poison_gap);
+
+        std::string err;
+        if (!ok) {
+            err = "execution failed";
+        } else if (dg != 1 || ds != 0) {
+            ok = false;
+            err = "dispatch mismatch: grouped=" + std::to_string(dg) + " stock=" + std::to_string(ds);
+        } else {
+            const ErrMetrics eg = eval_err(out_grouped, ref, tc.S, tc.R, rows);
+            const ErrMetrics es = eval_err(out_stock, ref, tc.S, tc.R, rows);
+            const double abs_rms_limit = std::max(2e-3 * eg.ref_rms, 1e-5);
+            const double rel_fp64 = eg.ref_rms > 0.0 ? (eg.rms / eg.ref_rms) : 0.0;
+            if (rel_fp64 > worst_rel_fp64) { worst_rel_fp64 = rel_fp64; worst_rel_case = tc.name; }
+
+            if (eg.any_nonfinite) {
+                ok = false;
+                err = "grouped kernel produced non-finite output";
+            } else if (eg.rms > abs_rms_limit) {
+                ok = false;
+                char buf[256];
+                snprintf(buf, sizeof(buf), "grouped rms %.3e exceeds FP64 bound %.3e (ref_rms=%.3e)",
+                         eg.rms, abs_rms_limit, eg.ref_rms);
+                err = buf;
+            } else if (strcmp(tc.name, "uneven_empty_mix") == 0) {
+                // Verify empty streams 0 and 2 wrote exact +0.0f over the NaN sentinel.
+                for (int s : {0, 2}) {
+                    const size_t base = (size_t) s * tc.R * NQ * D;
+                    const size_t len  = (size_t) tc.R * NQ * D;
+                    for (size_t i = 0; i < len; ++i) {
+                        uint32_t bits = 0; memcpy(&bits, &out_grouped[base + i], 4);
+                        if (bits != 0u) {
+                            ok = false;
+                            err = "empty stream did not write exact +0.0f";
+                            break;
+                        }
+                    }
+                    if (!ok) { break; }
+                }
+            }
+            if (ok) {
+                if (!es.any_nonfinite && es.rms > 0.0 && es.max_abs > 0.0) {
+                    const double rr = eg.rms / es.rms;
+                    const double mr = eg.max_abs / es.max_abs;
+                    if (rr > worst_rms_ratio) { worst_rms_ratio = rr; worst_rms_case = tc.name; }
+                    if (mr > worst_max_ratio) { worst_max_ratio = mr; worst_max_case = tc.name; }
+                    printf("    [gqa16 oracle] %-22s grouped_rms=%.3e stock_rms=%.3e (%.3fx) rel=%.3e grouped_max=%.3e stock_max=%.3e (%.3fx)\n",
+                           tc.name, eg.rms, es.rms, rr, rel_fp64, eg.max_abs, es.max_abs, mr);
+                } else {
+                    printf("    [gqa16 oracle] %-22s grouped_rms=%.3e ref_rms=%.3e (rel=%.3e) grouped_max=%.3e (stock non-finite)\n",
+                           tc.name, eg.rms, eg.ref_rms, rel_fp64, eg.max_abs);
+                }
+            }
+        }
+        record(std::string("oracle:") + tc.name, ok, err);
+    }
+    printf("  [gqa16 oracle summary] worst grouped/stock rms=%.4fx (%s), max=%.4fx (%s), worst rel_fp64=%.3e (%s)\n",
+           worst_rms_ratio, worst_rms_case.c_str(), worst_max_ratio, worst_max_case.c_str(),
+           worst_rel_fp64, worst_rel_case.c_str());
+
+    // 2. Q range test (large Q where unscaled FP16 overflows 65504, scaled Q*scale fits FP16).
+    for (int R : {16, 512}) {
+        RunSpec sp; sp.S = 1; sp.R = R; sp.L = 8192; sp.mask_S = 1;
+        std::vector<float> qh, out_grouped; std::vector<ggml_fp16_t> kh, vh;
+        gen_qkv_gqa16(2026 + R, 1, R, 8192, 1.0f, 1.0f, 1.0f, qh, kh, vh);
+        // Set huge Q magnitudes (~100000) with small K (~1e-4) so scores are O(1) while unscaled Q overflows FP16.
+        for (float & x : qh) { x *= 100000.0f; }
+        for (ggml_fp16_t & x : kh) { x = ggml_fp32_to_fp16(ggml_fp16_to_fp32(x) * 1.0e-4f); }
+        auto mh = gen_mask(MaskKind::CAUSAL, 1, R, 8192, {8192}, 2026 + R);
+        std::vector<int> rows = {0, 1, R - 1};
+        std::vector<double> ref;
+        compute_fp64_rows(qh, kh, vh, mh, 1, R, 8192, 1, sp.scale, rows, ref);
+        uint64_t dg = 0;
+        bool ok = run_once(be_grouped.get(), sp, qh, kh, vh, mh, out_grouped, dg);
+        std::string err;
+        if (!ok || dg != 1) {
+            ok = false; err = "large Q run/dispatch failed";
+        } else {
+            const ErrMetrics eg = eval_err(out_grouped, ref, 1, R, rows);
+            if (eg.any_nonfinite || eg.rms > 1e-2) {
+                ok = false;
+                char buf[160];
+                snprintf(buf, sizeof(buf), "large Q failed: nonfinite=%d rms=%.3e max=%.3e", (int) eg.any_nonfinite, eg.rms, eg.max_abs);
+                err = buf;
+            }
+        }
+        record("q_range_large_r" + std::to_string(R), ok, err);
+    }
+
+    // 3. Wholly empty rows must write exact +0.0f (0x00000000) over NaN sentinel.
+    for (int R : {8, 16, 512}) {
+        RunSpec sp; sp.S = 1; sp.R = R; sp.L = 8192; sp.mask_S = 1;
+        std::vector<float> qh, out_grouped; std::vector<ggml_fp16_t> kh, vh;
+        gen_qkv_gqa16(3000 + R, 1, R, 8192, 1.0f, 1.0f, 1.0f, qh, kh, vh);
+        auto mh = gen_mask(MaskKind::WHOLLY_EMPTY, 1, R, 8192, {0}, 3000 + R);
+        uint64_t dg = 0;
+        bool ok = run_once(be_grouped.get(), sp, qh, kh, vh, mh, out_grouped, dg);
+        std::string err;
+        if (!ok || dg != 1) {
+            ok = false; err = "empty run/dispatch failed";
+        } else {
+            for (size_t i = 0; i < out_grouped.size(); ++i) {
+                uint32_t bits = 0; memcpy(&bits, &out_grouped[i], 4);
+                if (bits != 0u) {
+                    ok = false;
+                    char buf[128]; snprintf(buf, sizeof(buf), "non-zero bits 0x%08x at %zu", bits, i);
+                    err = buf;
+                    break;
+                }
+            }
+        }
+        record("empty_exact_zero_r" + std::to_string(R), ok, err);
+    }
+
+    // 4. Masked NaN/inf poison (mixed tiles, trailing keys, wrapped-ring hole) must change 0 bits;
+    //    visible NaN/+inf/-inf in K or V (first split, partial-depth last split, and final split) must produce NaN.
+    for (int R : {8, 16, 512}) {
+        const int S = (R == 8) ? 2 : 1;
+        RunSpec sp; sp.S = S; sp.R = R; sp.L = 8192; sp.mask_S = S;
+        std::vector<float> qh, out_clean, out_mp; std::vector<ggml_fp16_t> kh, vh;
+        gen_qkv_gqa16(4000 + R, S, R, 8192, 1.0f, 1.0f, 1.0f, qh, kh, vh);
+        // Make positive Q so K = -inf produces -inf score (strict test of visible -inf).
+        for (float & x : qh) { x = std::abs(x) + 0.1f; }
+        auto mh = gen_mask(MaskKind::TREE_BIAS, S, R, 8192, {4096, 2048}, 4000 + R);
+        // Ensure key 0 is visible to all rows/streams and keys 1 and 4097 are masked for all rows/streams
+        // (covers mixed 16-key tile 0..15 and trailing masked keys).
+        for (int s = 0; s < S; ++s) {
+            for (int r = 0; r < R; ++r) {
+                mh[((size_t) s * R + r) * 8192 + 0] = ggml_fp32_to_fp16(0.0f);
+                mh[((size_t) s * R + r) * 8192 + 1] = f16_from_bits(MASK_NEG_INF);
+                mh[((size_t) s * R + r) * 8192 + 4097] = f16_from_bits(MASK_NEG_INF);
+            }
+        }
+        ggml_backend_ptr be_mp(ggml_backend_dev_init(dev, nullptr));
+        uint64_t dc = 0;
+        bool ok = run_once(be_mp.get(), sp, qh, kh, vh, mh, out_clean, dc);
+        // 4a. Masked poison (NaN, +inf, -inf in K and V at mixed tile key 1 and tail key 4097).
+        auto kp = kh; auto vp = vh;
+        for (int s = 0; s < S; ++s) {
+            for (int hkv = 0; hkv < NKV; ++hkv) {
+                for (int d = 0; d < D; ++d) {
+                    const size_t idx1 = (((size_t) s * NKV + hkv) * 8192 + 1) * D + d;
+                    const size_t idx2 = (((size_t) s * NKV + hkv) * 8192 + 4097) * D + d;
+                    const float bad = (d % 3 == 0) ? NAN : ((d % 3 == 1) ? INFINITY : -INFINITY);
+                    kp[idx1] = ggml_fp32_to_fp16(bad);
+                    vp[idx1] = ggml_fp32_to_fp16(bad);
+                    kp[idx2] = ggml_fp32_to_fp16(bad);
+                    vp[idx2] = ggml_fp32_to_fp16(bad);
+                }
+            }
+        }
+        uint64_t dmp = 0;
+        ggml_backend_ptr be_mp2(ggml_backend_dev_init(dev, nullptr));
+        ok = ok && run_once(be_mp2.get(), sp, qh, kp, vp, mh, out_mp, dmp);
+        bool mp_ok = ok && dc == 1 && dmp == 1 && out_clean.size() == out_mp.size() &&
+                     memcmp(out_clean.data(), out_mp.data(), out_clean.size() * sizeof(float)) == 0;
+        record("masked_poison_r" + std::to_string(R), mp_ok, mp_ok ? "" : "masked NaN/inf altered output bits");
+
+        // 4b. Wrapped-ring hole: visible [0, 1024) and [4096, 8192), masked hole [1024, 4096) filled with NaN/+inf/-inf.
+        {
+            std::vector<ggml_fp16_t> m_ring((size_t) S * R * 8192, f16_from_bits(MASK_NEG_INF));
+            for (int s = 0; s < S; ++s) {
+                for (int r = 0; r < R; ++r) {
+                    ggml_fp16_t * row = m_ring.data() + ((size_t) s * R + r) * 8192;
+                    for (int k = 0; k < 1024; ++k) { row[k] = ggml_fp32_to_fp16(0.0f); }
+                    for (int k = 4096; k < 8192; ++k) { row[k] = ggml_fp32_to_fp16(0.0f); }
+                }
+            }
+            std::vector<float> out_ring_clean, out_ring_poison;
+            uint64_t dr0 = 0, dr1 = 0;
+            ggml_backend_ptr be_r0(ggml_backend_dev_init(dev, nullptr));
+            bool rok = run_once(be_r0.get(), sp, qh, kh, vh, m_ring, out_ring_clean, dr0);
+            auto kr = kh; auto vr = vh;
+            for (int s = 0; s < S; ++s) {
+                for (int hkv = 0; hkv < NKV; ++hkv) {
+                    for (int k = 1024; k < 4096; k += 17) {
+                        for (int d = 0; d < D; ++d) {
+                            const size_t idx = (((size_t) s * NKV + hkv) * 8192 + k) * D + d;
+                            const float bad = ((k + d) % 3 == 0) ? NAN : (((k + d) % 3 == 1) ? INFINITY : -INFINITY);
+                            kr[idx] = ggml_fp32_to_fp16(bad);
+                            vr[idx] = ggml_fp32_to_fp16(bad);
+                        }
+                    }
+                }
+            }
+            ggml_backend_ptr be_r1(ggml_backend_dev_init(dev, nullptr));
+            rok = rok && run_once(be_r1.get(), sp, qh, kr, vr, m_ring, out_ring_poison, dr1);
+            bool ring_ok = rok && dr0 == 1 && dr1 == 1 &&
+                           memcmp(out_ring_clean.data(), out_ring_poison.data(), out_ring_clean.size() * sizeof(float)) == 0;
+            record("ring_hole_poison_r" + std::to_string(R), ring_ok, ring_ok ? "" : "masked ring hole NaN/inf altered output bits");
+        }
+
+        // 4c. Visible NaN, +inf, -inf in K and in V at key 0 (first split, visible to all rows).
+        const float bad_vals[3] = {NAN, INFINITY, -INFINITY};
+        const char * bad_names[3] = {"nan", "pinf", "ninf"};
+        for (int is_v = 0; is_v < 2; ++is_v) {
+            for (int bi = 0; bi < 3; ++bi) {
+                auto kv_k = kh; auto kv_v = vh;
+                for (int s = 0; s < S; ++s) {
+                    for (int hkv = 0; hkv < NKV; ++hkv) {
+                        for (int d = 0; d < D; ++d) {
+                            const size_t idx0 = (((size_t) s * NKV + hkv) * 8192 + 0) * D + d;
+                            if (!is_v) {
+                                // Set only d=0 so Q>0 gives exact +/-inf or NaN dot product without (+inf)+(-inf).
+                                if (d == 0) { kv_k[idx0] = ggml_fp32_to_fp16(bad_vals[bi]); }
+                            } else {
+                                kv_v[idx0] = ggml_fp32_to_fp16(bad_vals[bi]);
+                            }
+                        }
+                    }
+                }
+                std::vector<float> out_vis;
+                uint64_t dv = 0;
+                ggml_backend_ptr be_vis(ggml_backend_dev_init(dev, nullptr));
+                bool vok = run_once(be_vis.get(), sp, qh, kv_k, kv_v, mh, out_vis, dv) && dv == 1;
+                size_t non_nan = 0;
+                float first_bad = 0.0f;
+                size_t first_idx = 0;
+                for (size_t oi = 0; oi < out_vis.size(); ++oi) {
+                    if (!std::isnan(out_vis[oi])) {
+                        if (non_nan == 0) { first_bad = out_vis[oi]; first_idx = oi; }
+                        non_nan++;
+                    }
+                }
+                vok = vok && (non_nan == 0);
+                std::string tname = std::string("visible_") + (is_v ? "v_" : "k_") + bad_names[bi] + "_r" + std::to_string(R);
+                char ebuf[160];
+                snprintf(ebuf, sizeof(ebuf), "expected all NaN, got %zu/%zu non-NaN (first at %zu = %g)", non_nan, out_vis.size(), first_idx, first_bad);
+                record(tname, vok, vok ? "" : ebuf);
+            }
+        }
+
+        // 4d. Visible NaN/+inf/-inf in the very last split (key L - 1) and in the last working split of a partial depth (key 4999 of 8192).
+        for (int depth : {8192, 5000}) {
+            const int poison_k = depth - 1;
+            std::vector<ggml_fp16_t> m_part((size_t) S * R * 8192, f16_from_bits(MASK_NEG_INF));
+            for (int s = 0; s < S; ++s) {
+                for (int r = 0; r < R; ++r) {
+                    ggml_fp16_t * row = m_part.data() + ((size_t) s * R + r) * 8192;
+                    // Stream 0 last row (r == R - 1) sees poison_k; other rows/streams stop earlier to check isolation.
+                    const int lim = (s == 0 && r == R - 1) ? depth : (poison_k - 1);
+                    for (int k = 0; k < lim; ++k) { row[k] = ggml_fp32_to_fp16(0.0f); }
+                }
+            }
+            std::vector<float> out_ref_part;
+            uint64_t dp0 = 0;
+            ggml_backend_ptr be_p0(ggml_backend_dev_init(dev, nullptr));
+            bool pok = run_once(be_p0.get(), sp, qh, kh, vh, m_part, out_ref_part, dp0) && dp0 == 1;
+            for (int is_v = 0; is_v < 2; ++is_v) {
+                auto kv_k = kh; auto kv_v = vh;
+                const float bad = is_v ? INFINITY : ((depth == 8192) ? NAN : -INFINITY);
+                for (int hkv = 0; hkv < NKV; ++hkv) {
+                    for (int d = 0; d < D; ++d) {
+                        const size_t idx = (((size_t) 0 * NKV + hkv) * 8192 + poison_k) * D + d;
+                        if (!is_v) {
+                            if (d == 0) { kv_k[idx] = ggml_fp32_to_fp16(bad); }
+                        } else {
+                            kv_v[idx] = ggml_fp32_to_fp16(bad);
+                        }
+                    }
+                }
+                std::vector<float> out_p;
+                uint64_t dp1 = 0;
+                ggml_backend_ptr be_p(ggml_backend_dev_init(dev, nullptr));
+                bool lok = pok && run_once(be_p.get(), sp, qh, kv_k, kv_v, m_part, out_p, dp1) && dp1 == 1;
+                if (lok) {
+                    for (int s = 0; s < S && lok; ++s) {
+                        for (int r = 0; r < R && lok; ++r) {
+                            const size_t base = ((size_t) s * R + r) * NQ * D;
+                            const size_t len = (size_t) NQ * D;
+                            if (s == 0 && r == R - 1) {
+                                for (size_t i = 0; i < len; ++i) {
+                                    if (!std::isnan(out_p[base + i])) { lok = false; break; }
+                                }
+                            } else {
+                                if (memcmp(out_p.data() + base, out_ref_part.data() + base, len * sizeof(float)) != 0) {
+                                    lok = false;
+                                }
+                            }
+                        }
+                    }
+                }
+                std::string lname = std::string("visible_lastsplit_") + (is_v ? "v_pinf_" : (depth == 8192 ? "k_nan_" : "k_ninf_")) +
+                                    "d" + std::to_string(depth) + "_r" + std::to_string(R);
+                record(lname, lok, lok ? "" : "last-split NaN/inf propagation or row isolation failed");
+            }
+        }
+    }
+
+    // 5. Fallback proof: unsupported shapes/types/alignment/env/scratch-refusal must keep dispatch==0 and match stock bitwise.
+    {
+        struct FbCase { const char * name; RunSpec sp; bool disable_env; bool refuse_scratch; };
+        std::vector<FbCase> fb_cases;
+        { RunSpec s; s.R = 7;  s.L = 8192; fb_cases.push_back({"r7", s, false, false}); }
+        { RunSpec s; s.R = 513; s.L = 8192; fb_cases.push_back({"r513", s, false, false}); }
+        { RunSpec s; s.R = 16; s.L = 7936; fb_cases.push_back({"l7936", s, false, false}); }
+        { RunSpec s; s.R = 16; s.L = 8208; fb_cases.push_back({"l8208_not256", s, false, false}); }
+        { RunSpec s; s.S = 5; s.R = 8; s.L = 8192; s.mask_S = 5; fb_cases.push_back({"s5", s, false, false}); }
+        { RunSpec s; s.R = 16; s.L = 8192; s.nh_kv = 4; s.nh_q = 32; fb_cases.push_back({"gqa8", s, false, false}); }
+        { RunSpec s; s.R = 16; s.L = 8192; s.type_kv = GGML_TYPE_Q8_0; fb_cases.push_back({"kv_q8_0", s, false, false}); }
+        { RunSpec s; s.R = 16; s.L = 8192; s.max_bias = 8.0f; fb_cases.push_back({"alibi", s, false, false}); }
+        { RunSpec s; s.R = 16; s.L = 8192; s.softcap = 30.0f; fb_cases.push_back({"softcap", s, false, false}); }
+        { RunSpec s; s.R = 16; s.L = 8192; s.use_sinks = true; fb_cases.push_back({"sinks", s, false, false}); }
+        { RunSpec s; s.R = 16; s.L = 8192; s.prec = GGML_PREC_UNDEFINED; fb_cases.push_back({"prec_undef", s, false, false}); }
+        { RunSpec s; s.R = 16; s.L = 8192; s.mask_offset_bytes = 16; fb_cases.push_back({"mask_unaligned16", s, false, false}); }
+        { RunSpec s; s.R = 16; s.L = 8192; fb_cases.push_back({"env_switch_off", s, true, false}); }
+        { RunSpec s; s.R = 16; s.L = 8192; fb_cases.push_back({"scratch_refusal", s, false, true}); }
+
+        uint32_t fb_seed = 5000;
+        for (const auto & fc : fb_cases) {
+            fb_seed += 23;
+            std::vector<float> qh;
+            std::vector<ggml_fp16_t> kh, vh;
+            gen_qkv(fb_seed, fc.sp.S, fc.sp.R, fc.sp.L, fc.sp.nh_q, fc.sp.nh_kv, 0.5f, 0.5f, 0.5f, qh, kh, vh);
+            auto mh = gen_mask(MaskKind::CAUSAL, fc.sp.mask_S, fc.sp.R, fc.sp.L, std::vector<int>(fc.sp.mask_S, fc.sp.L), fb_seed + 1);
+
+            std::vector<float> out_test, out_stock;
+            uint64_t dt = 0, ds = 0;
+            if (fc.disable_env) { disable_guard.set("1"); } else { disable_guard.unset(); }
+            ggml_backend_ptr be_t(ggml_backend_dev_init(dev, nullptr));
+            disable_guard.unset();
+            if (fc.refuse_scratch) { set_scratch_fail_fn(be_t.get(), true); }
+            bool ok = run_once(be_t.get(), fc.sp, qh, kh, vh, mh, out_test, dt);
+            ok = ok && run_once(be_stock.get(), fc.sp, qh, kh, vh, mh, out_stock, ds);
+
+            bool pass = ok && dt == 0 && ds == 0;
+            if (pass && fc.sp.type_kv == GGML_TYPE_F16 && !fc.sp.use_sinks) {
+                pass = (out_test.size() == out_stock.size()) &&
+                       memcmp(out_test.data(), out_stock.data(), out_test.size() * sizeof(float)) == 0;
+            }
+            record(std::string("fallback:") + fc.name, pass, pass ? "" : "unexpected dispatch or non-identical fallback");
+        }
+    }
+
+    // 6. Graph capture, 10 replays bit-identical to uncaptured, invalidation on shape/stride/pointer/split/stream changes,
+    //    uneven triple graph, and concurrent multi-context lifecycle.
+    {
+        disable_guard.unset();
+
+        // 6a. 10 replays on T=8 (P=32), T=16 (P=20), T=16 (P=1, R=512) alternating mask & Q contents in place.
+        for (int R : {8, 16, 512}) {
+            ggml_backend_ptr be_cap(ggml_backend_dev_init(dev, nullptr));
+
+            const int S = 1, L = 8192;
+            const size_t ctx_mem = ggml_tensor_overhead() * 32 + ggml_graph_overhead();
+            ggml_context_ptr ctx_c(ggml_init({ctx_mem, nullptr, true}));
+
+            auto build = [&](ggml_context * c, ggml_tensor * & q, ggml_tensor * & k, ggml_tensor * & v, ggml_tensor * & m, ggml_cgraph * & gf) {
+                q = ggml_new_tensor_4d(c, GGML_TYPE_F32, D, R, NQ, S);
+                k = ggml_new_tensor_4d(c, GGML_TYPE_F16, D, L, NKV, S);
+                v = ggml_new_tensor_4d(c, GGML_TYPE_F16, D, L, NKV, S);
+                m = ggml_new_tensor_4d(c, GGML_TYPE_F16, L, R, 1, S);
+                ggml_tensor * out = ggml_flash_attn_ext(c, q, k, v, m, 1.0f / std::sqrt((float) D), 0.0f, 0.0f);
+                ggml_prec_set_acc(out, GGML_PREC_F32);
+                gf = ggml_new_graph(c);
+                ggml_build_forward_expand(gf, out);
+                return out;
+            };
+            ggml_tensor *qc, *kc, *vc, *mc;
+            ggml_cgraph *gfc;
+            ggml_tensor * out_c = build(ctx_c.get(), qc, kc, vc, mc, gfc);
+            ggml_backend_buffer_ptr bc(ggml_backend_alloc_ctx_tensors(ctx_c.get(), be_cap.get()));
+
+            std::vector<float> qh; std::vector<ggml_fp16_t> kh, vh;
+            gen_qkv_gqa16(6000 + R, S, R, L, 1.0f, 1.0f, 1.0f, qh, kh, vh);
+            ggml_backend_tensor_set(kc, kh.data(), 0, kh.size() * sizeof(ggml_fp16_t));
+            ggml_backend_tensor_set(vc, vh.data(), 0, vh.size() * sizeof(ggml_fp16_t));
+
+            bool ok = true;
+            std::string err;
+            uint64_t cap_after_warm = 0, rep_after_warm = 0;
+            for (int iter = 0; iter < 12 && ok; ++iter) {
+                // Alternate mask depths/patterns and Q contents in place on every iteration.
+                const int dep = (iter % 4 == 0) ? L : ((iter % 4 == 1) ? L / 4 : ((iter % 4 == 2) ? 0 : (3 * L) / 4));
+                const MaskKind mk = (iter % 4 == 2) ? MaskKind::WHOLLY_EMPTY : ((iter % 3 == 0) ? MaskKind::TREE_BIAS : MaskKind::CAUSAL);
+                auto mh = gen_mask(mk, 1, R, L, {dep}, 6100 + R + iter);
+                for (size_t i = 0; i < qh.size(); ++i) { qh[i] = (float) (((i + (size_t) iter * 13) % 29) - 14) * 0.07f; }
+                ggml_backend_tensor_set(qc, qh.data(), 0, qh.size() * sizeof(float));
+                ggml_backend_tensor_set(mc, mh.data(), 0, mh.size() * sizeof(ggml_fp16_t));
+                fill_sentinel(out_c);
+
+                ok = (ggml_backend_graph_compute(be_cap.get(), gfc) == GGML_STATUS_SUCCESS);
+                ggml_backend_synchronize(be_cap.get());
+
+                std::vector<float> oc(ggml_nelements(out_c)), ou;
+                ggml_backend_tensor_get(out_c, oc.data(), 0, oc.size() * sizeof(float));
+
+                // Uncaptured reference on a fresh backend (first compute never captures).
+                ggml_backend_ptr be_uncap(ggml_backend_dev_init(dev, nullptr));
+                RunSpec sp_u; sp_u.S = 1; sp_u.R = R; sp_u.L = L; sp_u.mask_S = 1;
+                uint64_t du = 0;
+                ok = ok && run_once(be_uncap.get(), sp_u, qh, kh, vh, mh, ou, du) && du == 1;
+                uint64_t ucap = 0, urep = 0;
+                graph_stats_fn(be_uncap.get(), &ucap, &urep);
+                if (ucap != 0 || urep != 0) {
+                    ok = false; err = "reference unexpectedly captured a graph";
+                } else if (memcmp(oc.data(), ou.data(), oc.size() * sizeof(float)) != 0) {
+                    ok = false;
+                    err = "replay mismatch vs uncaptured at iter " + std::to_string(iter);
+                }
+                if (!graphs_disabled && iter == 1) {
+                    graph_stats_fn(be_cap.get(), &cap_after_warm, &rep_after_warm);
+                    if (cap_after_warm < 1) {
+                        ok = false;
+                        err = "expected graph capture on iter 1, got 0";
+                    }
+                }
+            }
+            uint64_t cap_end = 0, rep_end = 0;
+            graph_stats_fn(be_cap.get(), &cap_end, &rep_end);
+            if (ok && !graphs_disabled && (cap_end != cap_after_warm || rep_end - rep_after_warm != 10)) {
+                ok = false;
+                err = "expected 0 recaptures and 10 replays, got delta_cap=" + std::to_string(cap_end - cap_after_warm) +
+                      " delta_rep=" + std::to_string(rep_end - rep_after_warm);
+            }
+            record("graph_replay_r" + std::to_string(R), ok, err);
+        }
+
+        // 6b. Graph invalidation under the same graph key: pointer, stride, split count, and stream count.
+        {
+            ggml_backend_ptr be_cap(ggml_backend_dev_init(dev, nullptr));
+            const int L = 8192;
+            const size_t ctx_mem = ggml_tensor_overhead() * 64 + ggml_graph_overhead();
+            ggml_context_ptr ctx(ggml_init({ctx_mem, nullptr, true}));
+            ggml_tensor * q_pool = ggml_new_tensor_1d(ctx.get(), GGML_TYPE_F32, (int64_t) 4 * 32 * NQ * D * 2);
+            ggml_tensor * k_pool = ggml_new_tensor_1d(ctx.get(), GGML_TYPE_F16, (int64_t) 4 * NKV * L * D * 2);
+            ggml_tensor * v_pool = ggml_new_tensor_1d(ctx.get(), GGML_TYPE_F16, (int64_t) 4 * NKV * L * D * 2);
+            ggml_tensor * m_pool = ggml_new_tensor_1d(ctx.get(), GGML_TYPE_F16, (int64_t) 4 * 32 * L * 2);
+            ggml_tensor * o_pool = ggml_new_tensor_1d(ctx.get(), GGML_TYPE_F32, (int64_t) 4 * 32 * NQ * D * 2);
+            ggml_backend_buffer_ptr bpool(ggml_backend_alloc_ctx_tensors(ctx.get(), be_cap.get()));
+
+            std::vector<float> qp(ggml_nelements(q_pool));
+            std::vector<ggml_fp16_t> kp(ggml_nelements(k_pool)), vp(ggml_nelements(v_pool)), mp(ggml_nelements(m_pool), ggml_fp32_to_fp16(0.0f));
+            std::mt19937 rng(7070);
+            std::normal_distribution<float> dist(0.0f, 0.5f);
+            for (float & x : qp) { x = dist(rng); }
+            for (ggml_fp16_t & x : kp) { x = ggml_fp32_to_fp16(dist(rng)); }
+            for (ggml_fp16_t & x : vp) { x = ggml_fp32_to_fp16(dist(rng)); }
+            ggml_backend_tensor_set(q_pool, qp.data(), 0, qp.size() * sizeof(float));
+            ggml_backend_tensor_set(k_pool, kp.data(), 0, kp.size() * sizeof(ggml_fp16_t));
+            ggml_backend_tensor_set(v_pool, vp.data(), 0, vp.size() * sizeof(ggml_fp16_t));
+            ggml_backend_tensor_set(m_pool, mp.data(), 0, mp.size() * sizeof(ggml_fp16_t));
+
+            ggml_tensor * qv = ggml_view_4d(ctx.get(), q_pool, D, 16, NQ, 1, (size_t) D * 4, (size_t) D * 16 * 4, (size_t) D * 16 * NQ * 4, 0);
+            ggml_tensor * kv = ggml_view_4d(ctx.get(), k_pool, D, L, NKV, 1, (size_t) D * 2, (size_t) D * L * 2, (size_t) D * L * NKV * 2, 0);
+            ggml_tensor * vv = ggml_view_4d(ctx.get(), v_pool, D, L, NKV, 1, (size_t) D * 2, (size_t) D * L * 2, (size_t) D * L * NKV * 2, 0);
+            ggml_tensor * mv = ggml_view_4d(ctx.get(), m_pool, L, 16, 1, 1, (size_t) L * 2, (size_t) L * 16 * 2, (size_t) L * 16 * 2, 0);
+            ggml_tensor * out = ggml_flash_attn_ext(ctx.get(), qv, kv, vv, mv, 1.0f / std::sqrt((float) D), 0.0f, 0.0f);
+            ggml_prec_set_acc(out, GGML_PREC_F32);
+            out->data = o_pool->data;
+            out->buffer = o_pool->buffer;
+            ggml_cgraph * gf = ggml_new_graph(ctx.get());
+            ggml_build_forward_expand(gf, out);
+
+            auto check_step = [&](const char * label, bool expect_replay) -> bool {
+                fill_sentinel(out);
+                const uint64_t d0 = dispatch_count_fn(be_cap.get());
+                uint64_t c0 = 0, r0 = 0, c1 = 0, r1 = 0;
+                graph_stats_fn(be_cap.get(), &c0, &r0);
+                bool ok = (ggml_backend_graph_compute(be_cap.get(), gf) == GGML_STATUS_SUCCESS);
+                ggml_backend_synchronize(be_cap.get());
+                const uint64_t d1 = dispatch_count_fn(be_cap.get());
+                graph_stats_fn(be_cap.get(), &c1, &r1);
+                std::vector<float> got(ggml_nelements(out));
+                ggml_backend_tensor_get(out, got.data(), 0, got.size() * sizeof(float));
+
+                // Reference on fresh backend (first compute never captures).
+                ggml_backend_ptr be_ref(ggml_backend_dev_init(dev, nullptr));
+                fill_sentinel(out);
+                ok = ok && (ggml_backend_graph_compute(be_ref.get(), gf) == GGML_STATUS_SUCCESS);
+                ggml_backend_synchronize(be_ref.get());
+                uint64_t rcap = 0, rrep = 0;
+                graph_stats_fn(be_ref.get(), &rcap, &rrep);
+                ok = ok && (rcap == 0 && rrep == 0);
+                std::vector<float> exp(ggml_nelements(out));
+                ggml_backend_tensor_get(out, exp.data(), 0, exp.size() * sizeof(float));
+
+                const bool path_ok = graphs_disabled
+                    ? (d1 == d0 + 1)
+                    : (expect_replay ? (r1 == r0 + 1 && c1 == c0) : (r1 == r0 && d1 == d0 + 1));
+                bool match = ok && path_ok &&
+                             memcmp(got.data(), exp.data(), got.size() * sizeof(float)) == 0;
+                record(std::string("graph_inval:") + label, match, match ? "" : "stale or mismatched output after graph property change");
+                return match;
+            };
+
+            // Warm & capture initial S=1, R=16 (P=20).
+            ggml_backend_graph_compute(be_cap.get(), gf);
+            ggml_backend_graph_compute(be_cap.get(), gf);
+            ggml_backend_synchronize(be_cap.get());
+            check_step("baseline_s1_r16", true);
+
+            // 1) Change pointer (shift K/V/Q data to second half of pool).
+            qv->data = (char *) q_pool->data + (size_t) 16 * NQ * D * 4;
+            kv->data = (char *) k_pool->data + (size_t) NKV * L * D * 2;
+            vv->data = (char *) v_pool->data + (size_t) NKV * L * D * 2;
+            check_step("ptr_change", false);
+            ggml_backend_graph_compute(be_cap.get(), gf);
+            ggml_backend_synchronize(be_cap.get());
+
+            // 2) Change stride (double K/V stream stride with S=2).
+            qv->data = q_pool->data; kv->data = k_pool->data; vv->data = v_pool->data;
+            qv->ne[3] = 2; kv->ne[3] = 2; vv->ne[3] = 2; mv->ne[3] = 2; out->ne[3] = 2;
+            kv->nb[3] = (size_t) D * L * NKV * 2 * 2;
+            vv->nb[3] = (size_t) D * L * NKV * 2 * 2;
+            out->nb[3] = (size_t) D * NQ * 16 * 4;
+            check_step("stream_and_stride_s2_r16", false);
+            ggml_backend_graph_compute(be_cap.get(), gf);
+            ggml_backend_synchronize(be_cap.get());
+
+            // 3) Change split count P (R=16 -> R=32, S=1 -> P changes from 20 to 10).
+            qv->ne[1] = 32; qv->ne[3] = 1; qv->nb[2] = (size_t) D * 32 * 4; qv->nb[3] = (size_t) D * 32 * NQ * 4;
+            kv->ne[3] = 1; vv->ne[3] = 1;
+            mv->ne[1] = 32; mv->ne[3] = 1; mv->nb[2] = (size_t) L * 32 * 2; mv->nb[3] = (size_t) L * 32 * 2;
+            out->ne[2] = 32; out->ne[3] = 1; out->nb[3] = (size_t) D * NQ * 32 * 4;
+            check_step("split_count_r32_p10", false);
+            ggml_backend_graph_compute(be_cap.get(), gf);
+            ggml_backend_synchronize(be_cap.get());
+
+            // 4) Change stream count to S=4, R=8 (T=8, P=8).
+            qv->ne[1] = 8; qv->ne[3] = 4; qv->nb[2] = (size_t) D * 8 * 4; qv->nb[3] = (size_t) D * 8 * NQ * 4;
+            kv->ne[3] = 4; kv->nb[3] = (size_t) D * L * NKV * 2;
+            vv->ne[3] = 4; vv->nb[3] = (size_t) D * L * NKV * 2;
+            mv->ne[1] = 8; mv->ne[3] = 4; mv->nb[2] = (size_t) L * 8 * 2; mv->nb[3] = (size_t) L * 8 * 2;
+            out->ne[2] = 8; out->ne[3] = 4; out->nb[3] = (size_t) D * NQ * 8 * 4;
+            check_step("stream_count_s4_r8", false);
+        }
+
+        // 6c. Uneven triple through the real graph path (pair with gap 0/2 + singleton at 3 + ggml_concat).
+        {
+            ggml_backend_ptr be_cap(ggml_backend_dev_init(dev, nullptr));
+
+            const int R = 8, L = 8192;
+            const size_t ctx_mem = ggml_tensor_overhead() * 64 + ggml_graph_overhead();
+            ggml_context_ptr cc(ggml_init({ctx_mem, nullptr, true}));
+
+            auto build_triple = [&](ggml_context * c, ggml_tensor * & q_all, ggml_tensor * & k_all, ggml_tensor * & v_all, ggml_tensor * & m_all, ggml_cgraph * & gf) {
+                q_all = ggml_new_tensor_4d(c, GGML_TYPE_F32, D, R, NQ, 3);
+                k_all = ggml_new_tensor_4d(c, GGML_TYPE_F16, D, L, NKV, 4); // physical slots 0, 2, 3 active; slot 1 is a gap
+                v_all = ggml_new_tensor_4d(c, GGML_TYPE_F16, D, L, NKV, 4);
+                m_all = ggml_new_tensor_4d(c, GGML_TYPE_F16, L, R, 1, 3);
+                ggml_tensor * q_pair = ggml_view_4d(c, q_all, D, R, NQ, 2, q_all->nb[1], q_all->nb[2], q_all->nb[3], 0);
+                ggml_tensor * k_pair = ggml_view_4d(c, k_all, D, L, NKV, 2, k_all->nb[1], k_all->nb[2], k_all->nb[3] * 2, 0);
+                ggml_tensor * v_pair = ggml_view_4d(c, v_all, D, L, NKV, 2, v_all->nb[1], v_all->nb[2], v_all->nb[3] * 2, 0);
+                ggml_tensor * m_pair = ggml_view_4d(c, m_all, L, R, 1, 2, m_all->nb[1], m_all->nb[2], m_all->nb[3], 0);
+                ggml_tensor * a_pair = ggml_flash_attn_ext(c, q_pair, k_pair, v_pair, m_pair, 1.0f / std::sqrt((float) D), 0.0f, 0.0f);
+                ggml_prec_set_acc(a_pair, GGML_PREC_F32);
+
+                ggml_tensor * q_one = ggml_view_4d(c, q_all, D, R, NQ, 1, q_all->nb[1], q_all->nb[2], q_all->nb[3], q_all->nb[3] * 2);
+                ggml_tensor * k_one = ggml_view_4d(c, k_all, D, L, NKV, 1, k_all->nb[1], k_all->nb[2], k_all->nb[3], k_all->nb[3] * 3);
+                ggml_tensor * v_one = ggml_view_4d(c, v_all, D, L, NKV, 1, v_all->nb[1], v_all->nb[2], v_all->nb[3], v_all->nb[3] * 3);
+                ggml_tensor * m_one = ggml_view_4d(c, m_all, L, R, 1, 1, m_all->nb[1], m_all->nb[2], m_all->nb[3], m_all->nb[3] * 2);
+                ggml_tensor * a_one = ggml_flash_attn_ext(c, q_one, k_one, v_one, m_one, 1.0f / std::sqrt((float) D), 0.0f, 0.0f);
+                ggml_prec_set_acc(a_one, GGML_PREC_F32);
+
+                ggml_tensor * out = ggml_concat(c, a_pair, a_one, 3);
+                gf = ggml_new_graph(c);
+                ggml_build_forward_expand(gf, out);
+                return out;
+            };
+            ggml_tensor *qc, *kc, *vc, *mc;
+            ggml_cgraph *gfc;
+            ggml_tensor * oc_t = build_triple(cc.get(), qc, kc, vc, mc, gfc);
+            ggml_backend_buffer_ptr bc(ggml_backend_alloc_ctx_tensors(cc.get(), be_cap.get()));
+
+            std::vector<float> qh; std::vector<ggml_fp16_t> kh3, vh3;
+            gen_qkv_gqa16(8888, 3, R, L, 1.0f, 1.0f, 1.0f, qh, kh3, vh3);
+            const size_t s_elems = (size_t) NKV * L * D;
+            std::vector<ggml_fp16_t> kh4(4 * s_elems, ggml_fp32_to_fp16(NAN)); // slot 1 poisoned with NaN
+            std::vector<ggml_fp16_t> vh4(4 * s_elems, ggml_fp32_to_fp16(NAN));
+            const int slots[3] = {0, 2, 3};
+            for (int i = 0; i < 3; ++i) {
+                memcpy(kh4.data() + (size_t) slots[i] * s_elems, kh3.data() + (size_t) i * s_elems, s_elems * sizeof(ggml_fp16_t));
+                memcpy(vh4.data() + (size_t) slots[i] * s_elems, vh3.data() + (size_t) i * s_elems, s_elems * sizeof(ggml_fp16_t));
+            }
+            ggml_backend_tensor_set(kc, kh4.data(), 0, kh4.size() * sizeof(ggml_fp16_t));
+            ggml_backend_tensor_set(vc, vh4.data(), 0, vh4.size() * sizeof(ggml_fp16_t));
+
+            bool ok = true;
+            std::string err;
+            for (int iter = 0; iter < 6 && ok; ++iter) {
+                auto mh = gen_mask(MaskKind::UNEVEN, 3, R, L, {L, (L * (3 - (iter % 3))) / 4, L / 8}, 8900 + iter);
+                ggml_backend_tensor_set(qc, qh.data(), 0, qh.size() * sizeof(float));
+                ggml_backend_tensor_set(mc, mh.data(), 0, mh.size() * sizeof(ggml_fp16_t));
+                fill_sentinel(oc_t);
+                ok = (ggml_backend_graph_compute(be_cap.get(), gfc) == GGML_STATUS_SUCCESS);
+                ggml_backend_synchronize(be_cap.get());
+                std::vector<float> oc(ggml_nelements(oc_t));
+                ggml_backend_tensor_get(oc_t, oc.data(), 0, oc.size() * sizeof(float));
+
+                // Fresh backend for uncaptured reference (first compute never captures).
+                ggml_backend_ptr be_uncap(ggml_backend_dev_init(dev, nullptr));
+                ggml_context_ptr cu(ggml_init({ctx_mem, nullptr, true}));
+                ggml_tensor *qu, *ku, *vu, *mu;
+                ggml_cgraph *gfu;
+                ggml_tensor * ou_t = build_triple(cu.get(), qu, ku, vu, mu, gfu);
+                ggml_backend_buffer_ptr bu(ggml_backend_alloc_ctx_tensors(cu.get(), be_uncap.get()));
+                ggml_backend_tensor_set(qu, qh.data(), 0, qh.size() * sizeof(float));
+                ggml_backend_tensor_set(ku, kh4.data(), 0, kh4.size() * sizeof(ggml_fp16_t));
+                ggml_backend_tensor_set(vu, vh4.data(), 0, vh4.size() * sizeof(ggml_fp16_t));
+                ggml_backend_tensor_set(mu, mh.data(), 0, mh.size() * sizeof(ggml_fp16_t));
+                fill_sentinel(ou_t);
+                ok = ok && (ggml_backend_graph_compute(be_uncap.get(), gfu) == GGML_STATUS_SUCCESS);
+                ggml_backend_synchronize(be_uncap.get());
+                std::vector<float> ou(ggml_nelements(ou_t));
+                ggml_backend_tensor_get(ou_t, ou.data(), 0, ou.size() * sizeof(float));
+                if (memcmp(oc.data(), ou.data(), oc.size() * sizeof(float)) != 0) {
+                    ok = false; err = "uneven triple mismatch at iter " + std::to_string(iter);
+                }
+                if (ok && iter == 5) {
+                    std::vector<int> rows(R); for (int r = 0; r < R; ++r) rows[r] = r;
+                    std::vector<double> ref;
+                    compute_fp64_rows(qh, kh3, vh3, mh, 3, R, L, 3, 1.0f / std::sqrt((float) D), rows, ref);
+                    const ErrMetrics em = eval_err(oc, ref, 3, R, rows);
+                    if (em.any_nonfinite || em.rms > std::max(2e-3 * em.ref_rms, 1e-5)) {
+                        ok = false; err = "uneven triple FP64 error too high";
+                    }
+                }
+            }
+            uint64_t cap = 0, rep = 0;
+            graph_stats_fn(be_cap.get(), &cap, &rep);
+            if (ok && !graphs_disabled && (cap < 1 || rep < 4)) {
+                ok = false; err = "uneven triple did not capture/replay";
+            }
+            record("graph_uneven_triple", ok, err);
+        }
+
+        // 6d. Two concurrent contexts at once, interleaved async replays checked against independent references,
+        //     then destroy second context and verify first still matches.
+        {
+            struct CtxRunner {
+                ggml_backend_ptr be;
+                ggml_context_ptr ctx;
+                ggml_backend_buffer_ptr buf;
+                ggml_cgraph * gf = nullptr;
+                ggml_tensor * out = nullptr;
+                std::vector<float> ref;
+                CtxRunner(ggml_backend_dev_t d, int S, int R, int L,
+                          const std::vector<float> & qh, const std::vector<ggml_fp16_t> & kh,
+                          const std::vector<ggml_fp16_t> & vh, const std::vector<ggml_fp16_t> & mh,
+                          std::vector<float> expected)
+                    : be(ggml_backend_dev_init(d, nullptr)), ref(std::move(expected)) {
+                    const size_t mem = ggml_tensor_overhead() * 32 + ggml_graph_overhead();
+                    ctx.reset(ggml_init({mem, nullptr, true}));
+                    ggml_tensor * q = ggml_new_tensor_4d(ctx.get(), GGML_TYPE_F32, D, R, NQ, S);
+                    ggml_tensor * k = ggml_new_tensor_4d(ctx.get(), GGML_TYPE_F16, D, L, NKV, S);
+                    ggml_tensor * v = ggml_new_tensor_4d(ctx.get(), GGML_TYPE_F16, D, L, NKV, S);
+                    ggml_tensor * m = ggml_new_tensor_4d(ctx.get(), GGML_TYPE_F16, L, R, 1, S);
+                    out = ggml_flash_attn_ext(ctx.get(), q, k, v, m, 1.0f / std::sqrt((float) D), 0.0f, 0.0f);
+                    ggml_prec_set_acc(out, GGML_PREC_F32);
+                    gf = ggml_new_graph(ctx.get());
+                    ggml_build_forward_expand(gf, out);
+                    buf.reset(ggml_backend_alloc_ctx_tensors(ctx.get(), be.get()));
+                    ggml_backend_tensor_set(q, qh.data(), 0, qh.size() * sizeof(float));
+                    ggml_backend_tensor_set(k, kh.data(), 0, kh.size() * sizeof(ggml_fp16_t));
+                    ggml_backend_tensor_set(v, vh.data(), 0, vh.size() * sizeof(ggml_fp16_t));
+                    ggml_backend_tensor_set(m, mh.data(), 0, mh.size() * sizeof(ggml_fp16_t));
+                }
+                void warm() {
+                    for (int i = 0; i < 3; ++i) {
+                        GGML_ASSERT(ggml_backend_graph_compute(be.get(), gf) == GGML_STATUS_SUCCESS);
+                        ggml_backend_synchronize(be.get());
+                    }
+                }
+                bool matches() {
+                    ggml_backend_synchronize(be.get());
+                    std::vector<float> got(ref.size());
+                    ggml_backend_tensor_get(out, got.data(), 0, got.size() * sizeof(float));
+                    return memcmp(got.data(), ref.data(), ref.size() * sizeof(float)) == 0;
+                }
+            };
+
+            std::vector<float> q1, q2, ref1, ref2;
+            std::vector<ggml_fp16_t> k1, v1, k2, v2;
+            gen_qkv_gqa16(9101, 4, 8, 8192, 1.0f, 1.0f, 1.0f, q1, k1, v1);
+            gen_qkv_gqa16(9202, 1, 16, 8192, 1.0f, 1.0f, 1.0f, q2, k2, v2);
+            auto m1 = gen_mask(MaskKind::UNEVEN, 4, 8, 8192, {8192, 6144, 4096, 2048}, 9101);
+            auto m2 = gen_mask(MaskKind::TREE_BIAS, 1, 16, 8192, {8192}, 9202);
+
+            uint64_t d1 = 0, d2 = 0;
+            {
+                ggml_backend_ptr be_r1(ggml_backend_dev_init(dev, nullptr));
+                RunSpec sp1; sp1.S = 4; sp1.R = 8; sp1.L = 8192; sp1.mask_S = 4;
+                GGML_ASSERT(run_once(be_r1.get(), sp1, q1, k1, v1, m1, ref1, d1) && d1 == 1);
+                ggml_backend_ptr be_r2(ggml_backend_dev_init(dev, nullptr));
+                RunSpec sp2; sp2.S = 1; sp2.R = 16; sp2.L = 8192; sp2.mask_S = 1;
+                GGML_ASSERT(run_once(be_r2.get(), sp2, q2, k2, v2, m2, ref2, d2) && d2 == 1);
+            }
+
+            CtxRunner c1(dev, 4, 8, 8192, q1, k1, v1, m1, std::move(ref1));
+            c1.warm();
+            bool ok = c1.matches();
+            std::string err;
+            {
+                CtxRunner c2(dev, 1, 16, 8192, q2, k2, v2, m2, std::move(ref2));
+                c2.warm();
+                ok = ok && c2.matches();
+                for (int i = 0; i < 8 && ok; ++i) {
+                    fill_sentinel(c1.out);
+                    fill_sentinel(c2.out);
+                    ok = (ggml_backend_graph_compute_async(c1.be.get(), c1.gf) == GGML_STATUS_SUCCESS) &&
+                         (ggml_backend_graph_compute_async(c2.be.get(), c2.gf) == GGML_STATUS_SUCCESS);
+                    if (!c1.matches() || !c2.matches()) {
+                        ok = false; err = "concurrent contexts mismatched independent reference at iter " + std::to_string(i);
+                    }
+                }
+            }
+            if (ok) {
+                fill_sentinel(c1.out);
+                ok = (ggml_backend_graph_compute(c1.be.get(), c1.gf) == GGML_STATUS_SUCCESS) && c1.matches();
+                if (!ok) { err = "ctx1 failed after ctx2 teardown"; }
+            }
+            record("graph_two_contexts", ok, err);
+        }
+
+        // 6e. Combined captured graph: tile-repacked Q4_K matmuls + GQA-16 flash attention, partial-read restore, recapture & replay.
+        {
+            const char * env_disable_tile = getenv("GGML_CUDA_DISABLE_Q4K_TILE");
+            auto set_tile_opt  = (void (*)(ggml_backend_t, bool)) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_set_q4k_tile_enabled");
+            auto tile_packed   = (bool (*)(const ggml_tensor *))  ggml_backend_reg_get_proc_address(reg, "ggml_backend_debug_q4k_tile_is_packed");
+            auto tile_dispatch = (uint64_t (*)(int))              ggml_backend_reg_get_proc_address(reg, "ggml_backend_debug_q4k_tile_dispatch_count");
+
+            const char * skip_reason = nullptr;
+            if (env_disable_tile != nullptr && std::atoi(env_disable_tile) != 0) {
+                skip_reason = "disabled by GGML_CUDA_DISABLE_Q4K_TILE";
+            } else if (q4k_tile == 0) {
+                skip_reason = "disabled by --q4k-tile off";
+            } else if (set_tile_opt == nullptr && tile_packed == nullptr && tile_dispatch == nullptr) {
+                skip_reason = "Q4K_TILE not available";
+            }
+
+            if (skip_reason != nullptr) {
+                output_printer->print_operation(test_operation_info(
+            "FATTN_GQA16", "graph_with_q4k_tile_restore_and_replay", ggml_backend_dev_name(dev),
+            test_status_t::SKIPPED, skip_reason));
+            } else {
+            bool ok = (set_tile_opt != nullptr && tile_packed != nullptr && tile_dispatch != nullptr &&
+                       dispatch_count_fn != nullptr && graph_stats_fn != nullptr);
+            std::string err = ok ? "" : "missing tile or attention debug hooks";
+
+            if (ok) {
+                const int64_t comb_L = 8192, comb_R = 16, comb_K = D * NQ;
+                auto make_q4k = [](int64_t k, int64_t m, uint32_t seed) {
+                    std::mt19937 rng(seed);
+                    std::uniform_real_distribution<float> dist(-0.05f, 0.05f);
+                    std::vector<float> f((size_t) k * m);
+                    for (float & v : f) { v = dist(rng); }
+                    std::vector<uint8_t> q((size_t) m * (k / 256) * 144);
+                    ggml_quantize_chunk(GGML_TYPE_Q4_K, f.data(), q.data(), 0, m, k, nullptr);
+                    return q;
+                };
+                const auto wq_h = make_q4k(comb_K, comb_K, 9301);
+                const auto wo_h = make_q4k(comb_K, comb_K, 9302);
+                std::vector<ggml_fp16_t> kh((size_t) D * comb_L * NKV), vh((size_t) D * comb_L * NKV);
+                {
+                    std::mt19937 rng(9303);
+                    std::normal_distribution<float> dist(0.0f, 1.0f);
+                    for (auto & v : kh) { v = ggml_fp32_to_fp16(dist(rng)); }
+                    for (auto & v : vh) { v = ggml_fp32_to_fp16(dist(rng)); }
+                }
+
+                ggml_backend_ptr w_be(ggml_backend_dev_init(dev, nullptr));
+                ggml_context_ptr wctx(ggml_init({ggml_tensor_overhead() * 8, nullptr, true}));
+                ggml_tensor * wq = ggml_new_tensor_2d(wctx.get(), GGML_TYPE_Q4_K, comb_K, comb_K);
+                ggml_tensor * wo = ggml_new_tensor_2d(wctx.get(), GGML_TYPE_Q4_K, comb_K, comb_K);
+                ggml_tensor * kt = ggml_new_tensor_4d(wctx.get(), GGML_TYPE_F16, D, comb_L, NKV, 1);
+                ggml_tensor * vt = ggml_new_tensor_4d(wctx.get(), GGML_TYPE_F16, D, comb_L, NKV, 1);
+                ggml_backend_buffer_ptr wbuf(ggml_backend_alloc_ctx_tensors(wctx.get(), w_be.get()));
+                ggml_backend_buffer_set_usage(wbuf.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+                ggml_backend_tensor_set(wq, wq_h.data(), 0, wq_h.size());
+                ggml_backend_tensor_set(wo, wo_h.data(), 0, wo_h.size());
+                ggml_backend_tensor_set(kt, kh.data(), 0, kh.size() * sizeof(ggml_fp16_t));
+                ggml_backend_tensor_set(vt, vh.data(), 0, vh.size() * sizeof(ggml_fp16_t));
+
+                struct CombinedRunner {
+                    ggml_backend_ptr gpu, cpu;
+                    ggml_backend_sched_ptr sched;
+                    ggml_context_ptr c;
+                    ggml_cgraph * gf = nullptr;
+                    ggml_tensor * x = nullptr, * m = nullptr, * out = nullptr;
+                    int64_t K = 0, R = 0, L = 0;
+
+                    CombinedRunner(ggml_backend_dev_t d, void (*opt)(ggml_backend_t, bool), bool tile_on,
+                                   ggml_tensor * wq_t, ggml_tensor * wo_t, ggml_tensor * kt_t, ggml_tensor * vt_t,
+                                   int64_t K_, int64_t R_, int64_t L_) : K(K_), R(R_), L(L_) {
+                        gpu.reset(ggml_backend_dev_init(d, nullptr));
+                        cpu.reset(ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_CPU, nullptr));
+                        opt(gpu.get(), tile_on);
+                        c.reset(ggml_init({ggml_tensor_overhead() * 64 + ggml_graph_overhead(), nullptr, true}));
+                        ggml_context * cc = c.get();
+                        x = ggml_new_tensor_2d(cc, GGML_TYPE_F32, K, R);
+                        ggml_set_input(x); ggml_set_output(x);
+                        m = ggml_new_tensor_4d(cc, GGML_TYPE_F16, L, R, 1, 1);
+                        ggml_set_input(m); ggml_set_output(m);
+                        ggml_tensor * q = ggml_cont(cc, ggml_permute(cc, ggml_reshape_3d(cc, ggml_mul_mat(cc, wq_t, x), D, NQ, R), 0, 2, 1, 3));
+                        ggml_tensor * a = ggml_flash_attn_ext(cc, q, kt_t, vt_t, m, 1.0f / std::sqrt((float) D), 0.0f, 0.0f);
+                        ggml_prec_set_acc(a, GGML_PREC_F32);
+                        out = ggml_add(cc, x, ggml_mul_mat(cc, wo_t, ggml_reshape_2d(cc, a, K, R)));
+                        ggml_set_output(out);
+                        gf = ggml_new_graph(cc);
+                        ggml_build_forward_expand(gf, out);
+                        ggml_backend_t bs[] = {gpu.get(), cpu.get()};
+                        sched.reset(ggml_backend_sched_new(bs, nullptr, 2, GGML_DEFAULT_GRAPH_SIZE, false, true));
+                        for (ggml_tensor * t = ggml_get_first_tensor(cc); t; t = ggml_get_next_tensor(cc, t)) {
+                            ggml_backend_sched_set_tensor_backend(sched.get(), t, gpu.get());
+                        }
+                        GGML_ASSERT(ggml_backend_sched_alloc_graph(sched.get(), gf));
+                    }
+
+                    std::vector<float> run(int phase) {
+                        std::vector<float> xi((size_t) K * R);
+                        for (size_t i = 0; i < xi.size(); ++i) {
+                            xi[i] = (float) (((int) ((i * 7 + (size_t) phase * 13) % 31)) - 15) * 0.06f;
+                        }
+                        const int dep = (phase & 1) ? 5000 : (int) L;
+                        std::vector<ggml_fp16_t> mi((size_t) L * R, ggml_fp32_to_fp16(-INFINITY));
+                        for (int64_t r = 0; r < R; ++r) {
+                            for (int k = 0; k < dep - (int) R + (int) r; ++k) {
+                                mi[(size_t) r * L + (size_t) k] = ggml_fp32_to_fp16(0.0f);
+                            }
+                        }
+                        ggml_backend_tensor_set(x, xi.data(), 0, xi.size() * sizeof(float));
+                        ggml_backend_tensor_set(m, mi.data(), 0, mi.size() * sizeof(ggml_fp16_t));
+                        std::vector<float> o((size_t) K * R, NAN);
+                        ggml_backend_tensor_set(out, o.data(), 0, o.size() * sizeof(float));
+                        GGML_ASSERT(ggml_backend_sched_graph_compute(sched.get(), gf) == GGML_STATUS_SUCCESS);
+                        ggml_backend_tensor_get(out, o.data(), 0, o.size() * sizeof(float));
+                        return o;
+                    }
+                };
+
+                // Uncaptured references with both parts active (wq and wo tile-repacked + GQA-16 attention).
+                std::vector<float> ref_pa[2];
+                for (int p = 0; p < 2 && ok; ++p) {
+                    const uint64_t t0 = tile_dispatch(0);
+                    CombinedRunner rr(dev, set_tile_opt, true, wq, wo, kt, vt, comb_K, comb_R, comb_L);
+                    ref_pa[p] = rr.run(p);
+                    if (!tile_packed(wq) || !tile_packed(wo) || dispatch_count_fn(rr.gpu.get()) != 1 || tile_dispatch(0) < t0 + 2) {
+                        ok = false; err = "combined direct run did not engage both tile-repacked Q4_K and GQA-16";
+                    }
+                }
+
+                // Capture once and replay with both parts active.
+                CombinedRunner runner(dev, set_tile_opt, true, wq, wo, kt, vt, comb_K, comb_R, comb_L);
+                for (int i = 0; i < 6 && ok; ++i) {
+                    auto got = runner.run(i & 1);
+                    if (memcmp(got.data(), ref_pa[i & 1].data(), got.size() * sizeof(float)) != 0) {
+                        ok = false; err = "combined replay mismatch before restore at iter " + std::to_string(i);
+                    }
+                }
+                uint64_t c1 = 0, r1 = 0;
+                graph_stats_fn(runner.gpu.get(), &c1, &r1);
+                if (ok && !graphs_disabled && (c1 != 1 || r1 < 4)) {
+                    ok = false; err = "expected 1 capture and >=4 replays before restore, got c=" + std::to_string(c1) + " r=" + std::to_string(r1);
+                }
+
+                // Restore wq via partial read while the graph is captured; verify exact Q4_K bytes and recapture + replay.
+                if (ok) {
+                    uint8_t part[144];
+                    ggml_backend_tensor_get(wq, part, 144, 144);
+                    if (tile_packed(wq) || !tile_packed(wo) || memcmp(part, wq_h.data() + 144, 144) != 0) {
+                        ok = false; err = "partial read did not restore wq cleanly";
+                    }
+                }
+                // First compute after restore runs direct (repack epoch dropped the old capture), second recaptures.
+                std::vector<float> ref_mix[2];
+                for (int p = 0; p < 2 && ok; ++p) {
+                    ref_mix[p] = runner.run(p);
+                }
+                if (ok && (tile_packed(wq) || !tile_packed(wo))) {
+                    ok = false; err = "unexpected packed state after restore";
+                }
+                if (ok) {
+                    // Post-restore output (canonical wq + packed wo) must be finite, differ from packed-both, and stay close.
+                    double se = 0.0, n2 = 0.0;
+                    for (size_t i = 0; i < ref_mix[0].size(); ++i) {
+                        if (!std::isfinite(ref_mix[0][i])) { ok = false; err = "non-finite output after restore"; break; }
+                        const double d = (double) ref_mix[0][i] - (double) ref_pa[0][i];
+                        se += d * d; n2 += (double) ref_pa[0][i] * (double) ref_pa[0][i];
+                    }
+                    const bool same_bits = memcmp(ref_mix[0].data(), ref_pa[0].data(), ref_mix[0].size() * sizeof(float)) == 0;
+                    if (ok && (same_bits || n2 == 0.0 || se / n2 >= 1e-3)) {
+                        ok = false; err = "post-restore output did not switch cleanly to canonical wq";
+                    }
+                }
+                for (int i = 0; i < 6 && ok; ++i) {
+                    auto got = runner.run(i & 1);
+                    if (memcmp(got.data(), ref_mix[i & 1].data(), got.size() * sizeof(float)) != 0) {
+                        ok = false; err = "post-restore replay mismatch at iter " + std::to_string(i);
+                    }
+                }
+                uint64_t c3 = 0, r3 = 0;
+                graph_stats_fn(runner.gpu.get(), &c3, &r3);
+                if (ok && !graphs_disabled && (c3 != c1 + 1 || r3 < r1 + 6)) {
+                    ok = false; err = "expected 1 recapture and >=6 replays after restore, got c=" + std::to_string(c3) + " (was " + std::to_string(c1) + ") r=" + std::to_string(r3);
+                }
+            }
+            record("graph_with_q4k_tile_restore_and_replay", ok, err);
+            }
+        }
+    }
+
+    if (n_ran) { *n_ran += local_ran; }
+    if (local_ran == 0) {
+        output_printer->print_test_result(test_result(
+            ggml_backend_dev_name(dev), "FATTN_GQA16", "suite", "test", true, false,
+            "no FATTN_GQA16 test cases ran on supported device"));
+        return false;
+    }
+    return all_ok;
+}
+
 // Fusion census, over the dispatch census hooks: one minimal graph per fusion label a backend can emit, run through the
 // scheduler, and the exact set of fused dispatches it reports ("LABEL/n" = label and fused node count -> times). A missing,
 // extra or renamed label, a shorter or longer fusion, or a second dispatch fails; "path:NAME" keys are listed, not asserted.
@@ -24820,6 +26198,7 @@ static bool test_backend(ggml_backend_t backend, ggml_backend_dev_t dev, test_mo
         const bool slice_ok = run_fa_vec_slice(backend, backend_cpu.get(), op_names_filter, params_filter, test_file_path);
         const bool context_ok = run_mmb_context_test(dev, op_names_filter, output_printer, &custom_ran);
         const bool q4k_tile_ok = run_q4k_tile_test(dev, op_names_filter, output_printer, q4k_tile, &custom_ran);
+        const bool gqa16_ok = run_fattn_gqa16_tests(dev, op_names_filter, test_file_path, output_printer, q4k_tile, &custom_ran);
 
         bool ran_any = true;
         if (tests_run == 0 && custom_ran == 0 && must_run) {
@@ -24827,7 +26206,7 @@ static bool test_backend(ggml_backend_t backend, ggml_backend_dev_t dev, test_mo
             ran_any = false;
         }
 
-        return n_ok == tests_run && slice_ok && context_ok && q4k_tile_ok && ran_any;
+        return n_ok == tests_run && slice_ok && context_ok && q4k_tile_ok && gqa16_ok && ran_any;
     }
 
     if (mode == MODE_GRAD) {
@@ -25112,7 +26491,7 @@ int main(int argc, char ** argv) {
         }
     }
 
-    if (mode != MODE_CENSUS && !(op_names_filter && (op_names_filter_selects(op_names_filter, "MMB_CONTEXT") || op_names_filter_selects(op_names_filter, "Q4K_TILE"))) && !test_case_selected(mode, op_names_filter, params_filter, test_file_path)) {
+    if (mode != MODE_CENSUS && !(op_names_filter && (op_names_filter_selects(op_names_filter, "MMB_CONTEXT") || op_names_filter_selects(op_names_filter, "Q4K_TILE") || op_names_filter_selects(op_names_filter, "FATTN_GQA16"))) && !test_case_selected(mode, op_names_filter, params_filter, test_file_path)) {
         fprintf(stderr, "error: no test case matches the filters\n");
         return 1;
     }
