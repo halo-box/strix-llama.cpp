@@ -635,7 +635,8 @@ static constexpr bool mmb_quant_type_any(ggml_type type) {
     }
 }
 
-// dense GEMMs: the two types measured faster than MMQ on every arch (#123)
+// dense GEMMs: the two types measured faster than MMQ on every arch (#123).
+// Do not add Q4_K here without updating tile-repacked Q4_K, which reads F32 inputs rather than BF16-only marks.
 static constexpr bool mmb_quant_type_dense_supported(ggml_type type) {
 #ifdef GGML_USE_TRELLIS
     if (ggml_cuda_type_is_tq(type)) return true;

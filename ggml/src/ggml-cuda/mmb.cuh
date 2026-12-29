@@ -103,6 +103,7 @@ bool ggml_cuda_mmb_q4k_tile_shape_eligible(const ggml_tensor * w);
 bool ggml_cuda_mmb_q4k_tile_packed(const ggml_tensor * w);
 bool ggml_cuda_mmb_q4k_tile_any_packed();
 bool ggml_cuda_mmb_q4k_tile_overlaps_range(const void * base, size_t size);
+uint64_t ggml_cuda_mmb_q4k_tile_dispatch_count(int kind);
 uint64_t ggml_cuda_mmb_q4k_tile_verify_stats(int kind);
 #ifdef GGML_CUDA_Q4K_TILE_TEST_HOOKS
 void ggml_cuda_mmb_q4k_tile_set_fault_inject(int mode, size_t byte_off, size_t nbytes, int count);
@@ -110,4 +111,9 @@ void ggml_cuda_mmb_q4k_tile_set_fault_inject(int mode, size_t byte_off, size_t n
 void ggml_cuda_mmb_q4k_tile_prepare(ggml_backend_cuda_context & ctx, const ggml_tensor * w);
 void ggml_cuda_mmb_q4k_tile_restore_range(const void * base, size_t size, bool ban);
 void ggml_cuda_mmb_q4k_tile_restore_range_locked(const void * base, size_t size, bool ban);
+void ggml_cuda_mmb_q4k_tile_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst);
+void ggml_cuda_mmb_q4k_tile_mul_mat_group(ggml_backend_cuda_context & ctx, const ggml_tensor * src1,
+        const ggml_tensor * const * src0s, ggml_tensor * const * dsts, int nseg);
+bool ggml_cuda_mmb_q4k_tile_glu_ok(const ggml_tensor * gw, const ggml_tensor * uw, const ggml_tensor * src1, const ggml_tensor * glu);
+void ggml_cuda_mmb_q4k_tile_mul_mat_glu(ggml_backend_cuda_context & ctx, const ggml_tensor * gw, const ggml_tensor * uw, const ggml_tensor * src1, ggml_tensor * glu);
 void ggml_cuda_mmb_release_all(ggml_backend_cuda_context & ctx);
