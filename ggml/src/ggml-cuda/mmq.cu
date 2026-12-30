@@ -1,4 +1,5 @@
 #include "common.cuh"
+#include "mmb.cuh"
 #include "mmq.cuh"
 #include "quantize.cuh"
 #include "mmid.cuh"
@@ -437,6 +438,8 @@ static void ggml_cuda_mul_mat_q_impl(
     GGML_ASSERT(        nb10       == ts_src1);
     GGML_ASSERT(        nb0        == ts_dst);
     GGML_ASSERT(!ids || ids->nb[0] == ggml_type_size(ids->type));
+    GGML_ASSERT(!ggml_cuda_mmb_q4k_tile_packed(src0));
+    GGML_ASSERT(!(fusion_gate && ggml_cuda_mmb_q4k_tile_packed(fusion_gate)));
 
     const ggml_tensor * gate = swiglu ? swiglu->src[0] : nullptr;
     const ggml_tensor * up   = swiglu ? swiglu->src[1] : nullptr;

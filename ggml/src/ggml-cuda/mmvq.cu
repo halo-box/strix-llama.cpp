@@ -2618,7 +2618,9 @@ void ggml_cuda_mmv_group(ggml_backend_cuda_context & ctx, const ggml_tensor * y,
     for (int i = 0; i < nseg; ++i) {
         GGML_ASSERT(ggml_cuda_mmv_group_seg_ok(segs[i].w, y));
         GGML_ASSERT(segs[i].dst->type == GGML_TYPE_F32 && ggml_is_contiguous(segs[i].dst) && ggml_nelements(segs[i].dst) == segs[i].w->ne[1]);
-        GGML_ASSERT(!segs[i].gate || (!ggml_cuda_mmb_dq_packed(segs[i].gate) && !ggml_cuda_mmb_dq_packed(segs[i].w)));
+        GGML_ASSERT(!ggml_cuda_mmb_q4k_tile_packed(segs[i].w));
+        GGML_ASSERT(!segs[i].gate || (!ggml_cuda_mmb_dq_packed(segs[i].gate) && !ggml_cuda_mmb_dq_packed(segs[i].w) &&
+            !ggml_cuda_mmb_q4k_tile_packed(segs[i].gate)));
         if (segs[i].gate) {
             GGML_ASSERT(segs[i].w->type == GGML_TYPE_Q8_0 && segs[i].gate->type == GGML_TYPE_Q8_0 &&
                 ggml_are_same_shape(segs[i].w, segs[i].gate) && segs[i].gate->nb[0] == sizeof(block_q8_0) &&
@@ -2849,7 +2851,7 @@ bool ggml_cuda_mmvq_kq_group_seg_ok(const ggml_tensor * w, const ggml_tensor * y
         return false;
     }
     return w->ne[2] == 1 && w->ne[3] == 1 && w->nb[0] == ggml_type_size(w->type) && w->ne[1] <= INT32_MAX &&
-        w->nb[1] % ggml_type_size(w->type) == 0 && !ggml_cuda_mmb_dq_packed(w) &&
+        w->nb[1] % ggml_type_size(w->type) == 0 && !ggml_cuda_mmb_dq_packed(w) && !ggml_cuda_mmb_q4k_tile_packed(w) &&
         !(w->buffer && ggml_backend_buffer_get_usage(w->buffer) == GGML_BACKEND_BUFFER_USAGE_COMPUTE);
 }
 
@@ -2891,6 +2893,7 @@ void ggml_cuda_mmvq_kq_group(ggml_backend_cuda_context & ctx, const ggml_tensor 
     int nblocks = 0;
     for (int i = 0; i < nseg; ++i) {
         const ggml_tensor * w = segs[i].w;
+        GGML_ASSERT(!ggml_cuda_mmb_q4k_tile_packed(w));
         GGML_ASSERT(!segs[i].gate && ggml_cuda_mmvq_kq_group_seg_ok(w, y));
         GGML_ASSERT(segs[i].dst->type == GGML_TYPE_F32 && ggml_is_contiguous(segs[i].dst) && ggml_nelements(segs[i].dst) == w->ne[1]);
         mmvq_kq_group_seg_dev & d = args.seg[i];
@@ -3656,6 +3659,10 @@ static bool mul_mat_vec_q_fq_try(
             ne10 % QK8_1 == 0 && (ne10 / QK8_1) * sizeof(block_q8_1) <= 16384)) {
         return false;
     }
+    // Tile-repacked Q4_K weights cannot be read by stock Q4_K matvec kernels
+    if (ggml_cuda_mmb_q4k_tile_packed(src0) || (fusion && fusion->gate && ggml_cuda_mmb_q4k_tile_packed(fusion->gate))) {
+        return false;
+    }
     // MMB_DENSE_R2 packed weight: single matrix only, and never as the fused GLU gate (Q8_0 row addressing)
     const bool x_pk = ggml_cuda_mmb_dq_packed(src0);
     if ((x_pk && (ids || ne02 != 1 || ne03 != 1 || ne2 != 1 || ne3 != 1)) || (fusion && fusion->gate && ggml_cuda_mmb_dq_packed(fusion->gate))) {
@@ -4029,7 +4036,8 @@ void ggml_cuda_mul_mat_vec_q(
         return;
     }
     const bool x_pk = ggml_cuda_mmb_dq_packed(src0);
-    GGML_ASSERT(!(fusion && fusion->gate && ggml_cuda_mmb_dq_packed(fusion->gate)));
+    GGML_ASSERT(!ggml_cuda_mmb_q4k_tile_packed(src0));
+    GGML_ASSERT(!(fusion && fusion->gate && (ggml_cuda_mmb_dq_packed(fusion->gate) || ggml_cuda_mmb_q4k_tile_packed(fusion->gate))));
     GGML_ASSERT(!x_pk || (src0->type == GGML_TYPE_Q8_0 && !ids && !fusion && ggml_is_contiguous(src0) &&
         ne01 % 128 == 0 && ne00 % 64 == 0 && ne02 == 1 && ne03 == 1 && ne2 == 1 && ne3 == 1));
     fusion_local.x_pk = x_pk ? 1 : 0;

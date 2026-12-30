@@ -1097,6 +1097,8 @@ struct llama_model {
     // optional, runs after the scale pass
     virtual void post_arch_tensors(llama_model_loader &) {}
 
+    bool use_extra_bufts() const { return params.use_extra_bufts; }
+
 protected:
     llama_model_params params;
 

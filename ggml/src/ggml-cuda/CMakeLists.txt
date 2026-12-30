@@ -133,6 +133,10 @@ if (CUDAToolkit_FOUND)
                              ${GGML_SOURCES_CUDA}
                             )
 
+    if (GGML_CUDA_Q4K_TILE_FAULT_INJECT)
+        target_compile_definitions(ggml-cuda PRIVATE GGML_CUDA_Q4K_TILE_TEST_HOOKS)
+    endif()
+
     if (GGML_CUDA_GRAPHS)
         add_compile_definitions(GGML_CUDA_USE_GRAPHS)
     endif()

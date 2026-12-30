@@ -608,6 +608,11 @@ llama_context::llama_context(
             if (set_mmb_fn) {
                 set_mmb_fn(backend.get(), true);
             }
+            // Dense models only (n_expert == 0): small MoE models lose their fused one-row attention/residual path.
+            auto * set_q4k_tile_fn = reg ? (void (*)(ggml_backend_t, bool)) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_set_q4k_tile_enabled") : nullptr;
+            if (set_q4k_tile_fn) {
+                set_q4k_tile_fn(backend.get(), model.use_extra_bufts() && model.hparams.n_expert == 0);
+            }
             // 32-511-row GEMMs on mmb too: measured on qwen4exp only (see mmb_min_t)
             auto * set_mmb_small_fn = reg ? (void (*)(ggml_backend_t, bool)) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_set_mmb_small_batch") : nullptr;
             if (set_mmb_small_fn) {
